@@ -31,8 +31,8 @@ pub mod window_mgr;
 
 #[cfg(windows)]
 pub use actions::{
-    focus_scroll_target_root, post_scroll_step, post_wheel_to_window, resolve_scroll_targets,
-    window_at_point, ScrollTargetChain, Win32ActionExecutor,
+    focus_scroll_target_root, focus_window_at_point, post_scroll_step, post_wheel_to_window,
+    resolve_scroll_targets, window_at_point, ScrollTargetChain, Win32ActionExecutor,
 };
 #[cfg(windows)]
 pub use autostart::{is_autostart_enabled, set_autostart_enabled};

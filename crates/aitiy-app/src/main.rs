@@ -28,12 +28,13 @@ use aitiy_ocr::OcrEngine;
 use aitiy_platform::{ActionExecutor, ScreenCapture, WindowManager};
 use aitiy_platform_win32::{
     add_clipboard_listener, clipboard_sequence_number, copy_bgra_to_clipboard,
-    enumerate_visible_windows, format_gb_pair, format_net_speed, get_clipboard_bgra,
-    get_clipboard_text, is_autostart_enabled, remove_clipboard_listener, replay_right_click_at,
-    set_autostart_enabled, set_clipboard_text, shell_open, show_tray_context_menu,
-    DedicatedHookThread, HardwareSnapshot, HookInputMessage, HookSharedFlags, SingleInstanceGuard,
-    SystemMonitorSampler, TrayCommand, Win32ActionExecutor, Win32OcrEngine, Win32ScreenCapture,
-    Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY, WM_CLIPBOARDUPDATE,
+    enumerate_visible_windows, focus_window_at_point, format_gb_pair, format_net_speed,
+    get_clipboard_bgra, get_clipboard_text, is_autostart_enabled, remove_clipboard_listener,
+    replay_right_click_at, set_autostart_enabled, set_clipboard_text, shell_open,
+    show_tray_context_menu, DedicatedHookThread, HardwareSnapshot, HookInputMessage,
+    HookSharedFlags, SingleInstanceGuard, SystemMonitorSampler, TrayCommand, Win32ActionExecutor,
+    Win32OcrEngine, Win32ScreenCapture, Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY,
+    WM_CLIPBOARDUPDATE,
 };
 use aitiy_qr::{decode_qr_from_bgra, generate_qr_bgra};
 use aitiy_remote_screen::{RemoteScreenServer, DEFAULT_PORT};
@@ -157,6 +158,7 @@ struct SharedAppState {
     hook_flags: Arc<HookSharedFlags>,
     bg_tx: mpsc::Sender<BgCompletion>,
     recognizer: GestureRecognizer,
+    gesture_start_pt: Option<Point>,
     key_echo: KeyEchoState,
     find_mouse: FindMouseState,
     virtual_rect: Rect,
@@ -2378,11 +2380,17 @@ impl SettingsWindowDelegate {
     }
 
     fn drain_hook_messages(&mut self, hwnd: HWND) {
+        self.shared
+            .borrow()
+            .hook_flags
+            .notify_pending
+            .store(false, Ordering::Release);
+
         let mut need_gesture_show = false;
         let mut need_gesture_paint = false;
         let mut need_gesture_hide = false;
         let mut replay_rclick_pt: Option<Point> = None;
-        let mut actions_to_run: Vec<ActionId> = Vec::new();
+        let mut actions_to_run: Vec<(Option<Point>, ActionId)> = Vec::new();
         let mut need_find_show = false;
         let mut need_find_paint = false;
         let mut need_keyecho_show = false;
@@ -2392,6 +2400,7 @@ impl SettingsWindowDelegate {
             let mut s = self.shared.borrow_mut();
             match msg {
                 HookInputMessage::RightDown(pt) => {
+                    s.gesture_start_pt = Some(pt);
                     s.recognizer.begin(pt);
                 }
                 HookInputMessage::MouseMove(pt) => {
@@ -2418,6 +2427,7 @@ impl SettingsWindowDelegate {
                 }
                 HookInputMessage::RightUp(pt) => {
                     if s.recognizer.is_active() {
+                        let start_pt = s.gesture_start_pt.take().or(Some(pt));
                         let was_triggered = s.recognizer.finish();
                         if !was_triggered {
                             replay_rclick_pt = Some(pt);
@@ -2430,7 +2440,7 @@ impl SettingsWindowDelegate {
                             let arrows = s.recognizer.arrow_display();
                             if let Some(binding) = matched {
                                 s.last_status = format!("执行 {arrows} → {}", binding.label);
-                                actions_to_run.push(binding.action);
+                                actions_to_run.push((start_pt, binding.action));
                             } else {
                                 s.last_status = format!("未绑定手势: {arrows}");
                             }
@@ -2468,32 +2478,49 @@ impl SettingsWindowDelegate {
         }
 
         // Execute all UI & OS actions cleanly OUTSIDE any `shared` borrow!
-        if need_gesture_show {
-            self.gesture_win.show();
-            self.gesture_win.invalidate();
-        } else if need_gesture_paint {
-            self.gesture_win.invalidate();
-        }
         if need_gesture_hide {
             self.gesture_win.hide();
+        } else if need_gesture_show {
+            self.gesture_win.show();
+            self.gesture_win.paint_now();
+        } else if need_gesture_paint {
+            self.gesture_win.paint_now();
         }
         if let Some(pt) = replay_rclick_pt {
             replay_right_click_at(pt);
         }
-        for act in actions_to_run {
-            let _ = execute_action(&act, &Win32ActionExecutor);
+        for (start_pt, act) in actions_to_run {
+            match act {
+                ActionId::OpenSettings => unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                },
+                ActionId::TogglePaused => {
+                    let mut s = self.shared.borrow_mut();
+                    s.config.paused = !s.config.paused;
+                    s.sync_hook_flags();
+                    s.update_tray_tooltip();
+                    s.save_config();
+                }
+                other => {
+                    if let Some(pt) = start_pt {
+                        focus_window_at_point(pt.x as i32, pt.y as i32);
+                    }
+                    let _ = execute_action(&other, &Win32ActionExecutor);
+                }
+            }
         }
         if need_find_show {
             self.find_mouse_win.show();
             self.find_mouse_win.set_timer(TIMER_FIND_MOUSE, 16);
-            self.find_mouse_win.invalidate();
+            self.find_mouse_win.paint_now();
         } else if need_find_paint {
-            self.find_mouse_win.invalidate();
+            self.find_mouse_win.paint_now();
         }
         if need_keyecho_show {
             self.keyecho_win.show();
             self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
-            self.keyecho_win.invalidate();
+            self.keyecho_win.paint_now();
         }
         if need_settings_paint {
             unsafe {
@@ -4493,6 +4520,7 @@ fn main() {
         hook_flags: Arc::clone(&hook_flags),
         bg_tx: bg_tx.clone(),
         recognizer: GestureRecognizer::new(),
+        gesture_start_pt: None,
         key_echo: KeyEchoState::new(),
         find_mouse: FindMouseState::new(),
         virtual_rect,

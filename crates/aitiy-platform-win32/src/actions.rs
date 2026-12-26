@@ -1,88 +1,116 @@
+use std::thread;
+use std::time::Duration;
+
 use aitiy_platform::{ActionExecutor, PlatformError};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
     GetParent, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,
     SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, HWND_NOTOPMOST,
-    HWND_TOPMOST, SB_BOTTOM, SB_LINEDOWN, SB_LINERIGHT, SB_TOP, SWP_NOMOVE, SWP_NOSIZE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_APPCOMMAND, WM_CLOSE, WM_COPY, WM_HSCROLL,
-    WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_PASTE, WM_VSCROLL, WS_EX_TOPMOST,
+    HWND_TOPMOST, SB_LINEDOWN, SB_LINERIGHT, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, WM_CLOSE, WM_HSCROLL, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_VSCROLL, WS_EX_TOPMOST,
 };
 
-const APPCOMMAND_BROWSER_BACKWARD: usize = 1;
-const APPCOMMAND_BROWSER_FORWARD: usize = 2;
+use crate::hook_thread::AITIY_INJECTED_TAG;
 
 pub struct Win32ActionExecutor;
 
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x21..=0x28 // PageUp, PageDown, End, Home, Left, Up, Right, Down
+        | 0x2D..=0x2E // Insert, Delete
+        | 0x5B..=0x5C // LWin, RWin
+        | 0xA6..=0xA7 // VK_BROWSER_BACK, VK_BROWSER_FORWARD
+    )
+}
+
+fn make_key_input(vk: u16, key_up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: AITIY_INJECTED_TAG,
+            },
+        },
+    }
+}
+
+/// Activates the real top-level application window beneath physical screen point `(x, y)`
+/// (skipping our own overlays, desktop, and taskbar) so gestures executed directly over
+/// an unfocused browser/editor window deliver their hotkey to that exact window.
+pub fn focus_window_at_point(x: i32, y: i32) {
+    let chain = resolve_scroll_targets(x, y);
+    let root = chain.root;
+    if root.0.is_null() {
+        return;
+    }
+    let cls = hwnd_class_name(root);
+    if cls.eq_ignore_ascii_case("Progman")
+        || cls.eq_ignore_ascii_case("WorkerW")
+        || cls.eq_ignore_ascii_case("Shell_TrayWnd")
+        || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+    {
+        return;
+    }
+    unsafe {
+        if GetForegroundWindow() != root {
+            let _ = SetForegroundWindow(root);
+        }
+    }
+}
+
 impl ActionExecutor for Win32ActionExecutor {
-    /// 100% asynchronous hotkey / command dispatch using `PostMessageW` (`WM_APPCOMMAND`,
-    /// `WM_VSCROLL`, `WM_COPY`, `WM_PASTE`, `WM_KEYDOWN`/`WM_KEYUP`).
-    /// NEVER calls `NtUserSendInput` (`SendInput` / `keybd_event`), eliminating kernel deadlocks.
+    /// Dispatches real hardware-scancode keyboard hotkeys (`Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Tab`,
+    /// `Home`, `End`, `VK_BROWSER_BACK/FORWARD`, `Ctrl+C/V`) on a detached background worker thread
+    /// tagged with `AITIY_INJECTED_TAG` so:
+    /// 1. Chromium / Edge / Firefox / Electron / Explorer / VS Code ALL honor modifier state properly.
+    /// 2. Neither the UI thread nor `DedicatedHookThread` ever blocks or deadlocks.
     fn send_hotkey(&self, vk_codes: &[u16]) -> Result<(), PlatformError> {
         if vk_codes.is_empty() {
             return Ok(());
         }
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.0.is_null() {
-            return Ok(());
-        }
+        // Map Alt+Left / Alt+Right to universal VK_BROWSER_BACK / VK_BROWSER_FORWARD so Back/Forward
+        // works even when an input box is focused in Chrome/Edge/Firefox/Explorer.
+        let keys: Vec<u16> = match vk_codes {
+            [0x12, 0x25] => vec![0xA6], // VK_BROWSER_BACK
+            [0x12, 0x27] => vec![0xA7], // VK_BROWSER_FORWARD
+            other => other.to_vec(),
+        };
 
-        unsafe {
-            match vk_codes {
-                // Alt + Left -> Browser / Explorer Back
-                [0x12, 0x25] => {
-                    let lp = LPARAM(((APPCOMMAND_BROWSER_BACKWARD as usize) << 16) as isize);
-                    let _ = PostMessageW(Some(fg), WM_APPCOMMAND, WPARAM(fg.0 as usize), lp);
-                }
-                // Alt + Right -> Browser / Explorer Forward
-                [0x12, 0x27] => {
-                    let lp = LPARAM(((APPCOMMAND_BROWSER_FORWARD as usize) << 16) as isize);
-                    let _ = PostMessageW(Some(fg), WM_APPCOMMAND, WPARAM(fg.0 as usize), lp);
-                }
-                // Home -> Scroll Top
-                [0x24] => {
-                    let _ = PostMessageW(Some(fg), WM_VSCROLL, WPARAM(SB_TOP.0 as usize), LPARAM(0));
-                    let _ = PostMessageW(Some(fg), WM_KEYDOWN, WPARAM(0x24), LPARAM(0x0147_0001));
-                    let _ = PostMessageW(Some(fg), WM_KEYUP, WPARAM(0x24), LPARAM(0xC147_0001u32 as isize));
-                }
-                // End -> Scroll Bottom
-                [0x23] => {
-                    let _ = PostMessageW(
-                        Some(fg),
-                        WM_VSCROLL,
-                        WPARAM(SB_BOTTOM.0 as usize),
-                        LPARAM(0),
-                    );
-                    let _ = PostMessageW(Some(fg), WM_KEYDOWN, WPARAM(0x23), LPARAM(0x014F_0001));
-                    let _ = PostMessageW(Some(fg), WM_KEYUP, WPARAM(0x23), LPARAM(0xC14F_0001u32 as isize));
-                }
-                // Ctrl + C -> WM_COPY
-                [0x11, 0x43] => {
-                    let _ = PostMessageW(Some(fg), WM_COPY, WPARAM(0), LPARAM(0));
-                }
-                // Ctrl + V -> WM_PASTE
-                [0x11, 0x56] => {
-                    let _ = PostMessageW(Some(fg), WM_PASTE, WPARAM(0), LPARAM(0));
-                }
-                // Generic fallback: async WM_KEYDOWN / WM_KEYUP (never calls SendInput)
-                keys => {
-                    for &vk in keys {
-                        let _ = PostMessageW(Some(fg), WM_KEYDOWN, WPARAM(vk as usize), LPARAM(1));
-                    }
-                    for &vk in keys.iter().rev() {
-                        let _ = PostMessageW(
-                            Some(fg),
-                            WM_KEYUP,
-                            WPARAM(vk as usize),
-                            LPARAM(0xC000_0001u32 as isize),
-                        );
-                    }
-                }
+        thread::spawn(move || {
+            // Brief 12ms settle so right-button-up and target window activation complete first.
+            thread::sleep(Duration::from_millis(12));
+            let mut inputs = Vec::with_capacity(keys.len() * 2);
+            for &vk in &keys {
+                inputs.push(make_key_input(vk, false));
             }
-        }
+            for &vk in keys.iter().rev() {
+                inputs.push(make_key_input(vk, true));
+            }
+            unsafe {
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+        });
         Ok(())
     }
 

@@ -18,7 +18,7 @@ use zui_core::Point;
 
 use crate::window_mgr::{is_point_on_own_window, is_point_on_taskbar};
 
-const AITIY_INJECTED_TAG: usize = 0x4149_5449;
+pub const AITIY_INJECTED_TAG: usize = 0x4149_5449;
 /// Posted directly to the active Long Screenshot panel HWND when the global scroll toggle key is pressed.
 pub const WM_AITIY_LONG_TOGGLE: u32 = WM_APP + 211;
 /// Posted directly to the active Long Screenshot panel HWND when Esc is pressed globally.
@@ -56,6 +56,8 @@ pub struct HookSharedFlags {
     pub long_scroll_key_held: AtomicBool,
     /// `true` while waiting for the user to press any key to rebind the Long Screenshot toggle key.
     pub rebinding_scroll_key: AtomicBool,
+    /// Coalescing flag so high-polling-rate mice (500–8000 Hz) never flood the UI queue and starve `WM_PAINT`.
+    pub notify_pending: AtomicBool,
 }
 
 impl HookSharedFlags {
@@ -81,6 +83,7 @@ impl Default for HookSharedFlags {
             long_scroll_toggle_vk: AtomicU32::new(0x20),
             long_scroll_key_held: AtomicBool::new(false),
             rebinding_scroll_key: AtomicBool::new(false),
+            notify_pending: AtomicBool::new(false),
         }
     }
 }
@@ -194,6 +197,19 @@ impl Drop for DedicatedHookThread {
     }
 }
 
+fn notify_ui_coalesced(flags: &HookSharedFlags, hwnd_raw: isize, msg: u32) {
+    if hwnd_raw != 0 && !flags.notify_pending.swap(true, Ordering::AcqRel) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
+                msg,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 fn notify_ui(hwnd_raw: isize, msg: u32) {
     if hwnd_raw != 0 {
         unsafe {
@@ -244,7 +260,7 @@ unsafe extern "system" fn hook_thread_mouse_proc(
                         }
                         ctx.flags.right_button_captured.store(true, Ordering::Relaxed);
                         let _ = ctx.tx.send(HookInputMessage::RightDown(pt));
-                        notify_ui(ctx.notify_hwnd, ctx.notify_msg);
+                        notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
                         true
                     }
                     WM_MOUSEMOVE => {
@@ -252,7 +268,7 @@ unsafe extern "system" fn hook_thread_mouse_proc(
                         let find_on = ctx.flags.find_mouse_enabled.load(Ordering::Relaxed);
                         if capturing || find_on {
                             let _ = ctx.tx.send(HookInputMessage::MouseMove(pt));
-                            notify_ui(ctx.notify_hwnd, ctx.notify_msg);
+                            notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
                         }
                         false
                     }
@@ -263,7 +279,7 @@ unsafe extern "system" fn hook_thread_mouse_proc(
                             .swap(false, Ordering::Relaxed)
                         {
                             let _ = ctx.tx.send(HookInputMessage::RightUp(pt));
-                            notify_ui(ctx.notify_hwnd, ctx.notify_msg);
+                            notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
                             true
                         } else {
                             false
@@ -310,6 +326,10 @@ unsafe extern "system" fn hook_thread_kb_proc(
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
         if is_down || is_up {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            // Immediately bypass our own synthetic keyboard shortcuts (< 50ns, zero deadlock/echo)
+            if kb.dwExtraInfo == AITIY_INJECTED_TAG {
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
             let raw_vk = kb.vkCode;
             let norm_vk = normalize_vk(raw_vk);
 
@@ -388,7 +408,7 @@ unsafe extern "system" fn hook_thread_kb_proc(
                         shift: is_vk_down(VK_SHIFT.0),
                         win: is_vk_down(VK_LWIN.0) || is_vk_down(VK_RWIN.0),
                     });
-                    notify_ui(ctx.notify_hwnd, ctx.notify_msg);
+                    notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
                 }
                 false
             });

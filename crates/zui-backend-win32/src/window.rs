@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use tracing::{error, info, warn};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -317,6 +317,9 @@ impl Win32Window {
     }
 
     pub fn show(&self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            let _ = state.surface.ensure_allocated();
+        }
         unsafe {
             let _ = ShowWindow(
                 self.hwnd,
@@ -341,6 +344,15 @@ impl Win32Window {
                 let _ = SetForegroundWindow(self.hwnd);
             }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Invalidates and immediately pumps `WM_PAINT` synchronously via `UpdateWindow`,
+    /// preventing high-frequency posted hook messages from starving overlay redraws.
+    pub fn paint_now(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let _ = UpdateWindow(self.hwnd);
         }
     }
 

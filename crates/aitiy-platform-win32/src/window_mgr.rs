@@ -181,7 +181,7 @@ pub fn is_point_on_own_window(pt: Point) -> bool {
         if pid != ctx.own_pid {
             return BOOL(1);
         }
-        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
             return BOOL(1);
         }
         let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
@@ -266,7 +266,7 @@ pub fn enumerate_visible_windows(virtual_rect: Rect) -> Vec<DetectedWindow> {
         if ctx.out.len() >= 64 {
             return BOOL(0);
         }
-        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
             return BOOL(1);
         }
         let mut rc = RECT::default();
