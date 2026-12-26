@@ -3382,35 +3382,47 @@ impl WindowDelegate for SettingsWindowDelegate {
 
         // Right-card tab switching, Rack/Monitor settings, & unified 3-column History card interaction
         if let Event::Mouse(m) = event {
+            let is_hot = |p: Point| {
+                r.tab_gestures.contains(p)
+                    || r.tab_history.contains(p)
+                    || r.tab_rack.contains(p)
+                    || r.tab_monitor.contains(p)
+                    || r.title_repo_pill.contains(p)
+                    || r.title_mon_pill.contains(p)
+                    || r.btn_scroll_key.contains(p)
+                    || r.sw_rows.iter().any(|x| x.contains(p))
+            };
             if matches!(m.kind, MouseEventKind::Move) {
+                let prev = self.cursor_pos;
                 self.cursor_pos = Some(m.position);
+                let was_hot = prev.is_some_and(is_hot);
+                let now_hot = is_hot(m.position);
+                let was_right = prev.is_some_and(|p| r.right_card.contains(p));
+                let now_right = r.right_card.contains(m.position);
+
                 if matches!(
                     self.right_tab,
                     RightTab::History | RightTab::Rack | RightTab::Monitor
-                ) && r.right_card.contains(m.position)
+                ) && (was_right || now_right)
                 {
                     repaint = true;
                 }
-                if r.tab_gestures.contains(m.position)
-                    || r.tab_history.contains(m.position)
-                    || r.tab_rack.contains(m.position)
-                    || r.tab_monitor.contains(m.position)
-                    || r.title_repo_pill.contains(m.position)
-                    || r.title_mon_pill.contains(m.position)
-                    || r.btn_scroll_key.contains(m.position)
-                    || r.sw_rows.iter().any(|x| x.contains(m.position))
-                {
-                    ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
+                if was_hot || now_hot {
                     repaint = true;
-                } else if self.right_tab == RightTab::Monitor && r.right_card.contains(m.position) {
+                }
+                if now_hot {
+                    ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
+                } else if self.right_tab == RightTab::Monitor && now_right {
                     let mr = build_monitor_tab_rects(r.right_card);
                     let hit = mr.btn_toggle.contains(m.position)
                         || mr.btn_layout.contains(m.position)
                         || mr.opts.iter().any(|x| x.contains(m.position));
-                    if hit {
-                        ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
-                    }
-                } else if self.right_tab == RightTab::Rack && r.right_card.contains(m.position) {
+                    ctx.push_command(WindowCommand::SetCursor(if hit {
+                        zui_core::CursorIcon::Pointer
+                    } else {
+                        zui_core::CursorIcon::Default
+                    }));
+                } else if self.right_tab == RightTab::Rack && now_right {
                     let rr = build_rack_tab_rects(r.right_card);
                     let hit = rr.btn_toggle.contains(m.position)
                         || rr.btn_clear.contains(m.position)
@@ -3418,10 +3430,12 @@ impl WindowDelegate for SettingsWindowDelegate {
                         || rr.themes.iter().any(|x| x.contains(m.position))
                         || rr.sizes.iter().any(|x| x.contains(m.position))
                         || rr.modes.iter().any(|x| x.contains(m.position));
-                    if hit {
-                        ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
-                    }
-                } else if self.right_tab == RightTab::History && r.right_card.contains(m.position) {
+                    ctx.push_command(WindowCommand::SetCursor(if hit {
+                        zui_core::CursorIcon::Pointer
+                    } else {
+                        zui_core::CursorIcon::Default
+                    }));
+                } else if self.right_tab == RightTab::History && now_right {
                     let items = {
                         let s = self.shared.borrow();
                         collect_unified_items(
@@ -3432,17 +3446,18 @@ impl WindowDelegate for SettingsWindowDelegate {
                         )
                     };
                     let hlayout = build_unified_layout(r.right_card, &items, self.history_page);
-                    if hit_test_unified_history(&hlayout, m.position).is_some() {
-                        ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
-                    }
+                    ctx.push_command(WindowCommand::SetCursor(
+                        if hit_test_unified_history(&hlayout, m.position).is_some() {
+                            zui_core::CursorIcon::Pointer
+                        } else {
+                            zui_core::CursorIcon::Default
+                        },
+                    ));
+                } else if was_hot {
+                    ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Default));
                 }
             } else if matches!(m.kind, MouseEventKind::Leave) {
-                if self.cursor_pos.take().is_some()
-                    && matches!(
-                        self.right_tab,
-                        RightTab::History | RightTab::Rack | RightTab::Monitor
-                    )
-                {
+                if self.cursor_pos.take().is_some() {
                     repaint = true;
                 }
             }
