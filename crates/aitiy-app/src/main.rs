@@ -78,6 +78,7 @@ use zui_core::{
 use zui_render::{CanvasBackend, FontWeight, TextAlign, TextOutline, TextStyle, WindowConfig};
 use zui_widgets::{Button, IconKind, Switch};
 
+const REPO_URL: &str = "https://github.com/X1aoHei/Aitiy";
 const TIMER_KEY_ECHO: usize = 1;
 const TIMER_FIND_MOUSE: usize = 2;
 const TIMER_RACK_EDGE: usize = 5;
@@ -2294,6 +2295,7 @@ impl SettingsWindowDelegate {
         let titlebar = Rect::new(0.0, 0.0, size.width, 50.0);
         let btn_close = Rect::new(size.width - 44.0, 11.0, 32.0, 28.0);
         let btn_min = Rect::new(size.width - 82.0, 11.0, 32.0, 28.0);
+        let title_repo_pill = Rect::new(196.0, 14.0, 92.0, 22.0);
         let title_mon_pill = Rect::new(btn_min.x - 318.0, 12.0, 304.0, 26.0);
 
         let left_card = Rect::new(pad, 58.0, 312.0, size.height - 74.0);
@@ -2341,6 +2343,7 @@ impl SettingsWindowDelegate {
 
         SettingsRects {
             titlebar,
+            title_repo_pill,
             title_mon_pill,
             btn_min,
             btn_close,
@@ -2494,6 +2497,7 @@ impl SettingsWindowDelegate {
 
 struct SettingsRects {
     titlebar: Rect,
+    title_repo_pill: Rect,
     title_mon_pill: Rect,
     btn_min: Rect,
     btn_close: Rect,
@@ -2618,6 +2622,44 @@ impl WindowDelegate for SettingsWindowDelegate {
                 font_size: 10.2,
                 weight: FontWeight::SemiBold,
                 color: status_dot,
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+
+        // Clickable GitHub repository pill right beside status badge
+        let repo_hov = self.cursor_pos.is_some_and(|p| r.title_repo_pill.contains(p));
+        canvas.fill_rounded_rect(
+            r.title_repo_pill,
+            CornerRadius::uniform(11.0),
+            if repo_hov {
+                Color::from_hex(0x0284C7).with_alpha(0.22)
+            } else {
+                row_bg
+            },
+        );
+        canvas.stroke_rounded_rect(
+            r.title_repo_pill,
+            CornerRadius::uniform(11.0),
+            if repo_hov {
+                Color::from_hex(0x38BDF8).with_alpha(0.8)
+            } else {
+                border.with_alpha(0.65)
+            },
+            0.9,
+        );
+        canvas.draw_text(
+            "GitHub 源码 ↗",
+            r.title_repo_pill,
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.2,
+                weight: FontWeight::Medium,
+                color: if repo_hov {
+                    Color::from_hex(0x38BDF8)
+                } else {
+                    text_muted
+                },
                 align: TextAlign::Center,
                 ..Default::default()
             },
@@ -3353,6 +3395,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                     || r.tab_history.contains(m.position)
                     || r.tab_rack.contains(m.position)
                     || r.tab_monitor.contains(m.position)
+                    || r.title_repo_pill.contains(m.position)
                     || r.title_mon_pill.contains(m.position)
                     || r.btn_scroll_key.contains(m.position)
                     || r.sw_rows.iter().any(|x| x.contains(m.position))
@@ -3405,6 +3448,12 @@ impl WindowDelegate for SettingsWindowDelegate {
             }
 
             if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                if r.title_repo_pill.contains(m.position) {
+                    shell_open(REPO_URL);
+                    let hwnd = *self.self_hwnd.borrow();
+                    show_toast(&self.shared, hwnd, "已在浏览器打开 GitHub 源码仓库");
+                    return EventResponse::HANDLED;
+                }
                 if r.title_mon_pill.contains(m.position) {
                     self.right_tab = RightTab::Monitor;
                     return EventResponse::HANDLED;
@@ -4342,6 +4391,9 @@ impl WindowDelegate for SettingsWindowDelegate {
                             unsafe {
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             }
+                        }
+                        TrayCommand::OpenRepo => {
+                            shell_open(REPO_URL);
                         }
                         TrayCommand::Exit => {
                             post_quit();

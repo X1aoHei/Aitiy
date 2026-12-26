@@ -1,5 +1,7 @@
 # Aitiy-RS
 
+> 开源仓库：<https://github.com/X1aoHei/Aitiy>
+
 基于 **Rust + 自研原生 Direct2D / DirectComposition / D3D11 / DXGI 渲染引擎（ZUI）** 重构的 Windows 桌面效率工具，单文件静态编译（`< 2 MB`，零外部运行库依赖，无需管理员权限）。
 
 ## 核心功能

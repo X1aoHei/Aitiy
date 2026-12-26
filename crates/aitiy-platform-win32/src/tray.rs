@@ -22,6 +22,7 @@ const CMD_OPEN_HISTORY: usize = 1005;
 const CMD_OPEN_CLIPBOARD: usize = 1006;
 const CMD_TOGGLE_RACK: usize = 1007;
 const CMD_TOGGLE_MONITOR: usize = 1008;
+const CMD_OPEN_REPO: usize = 1009;
 const CMD_SCREENSHOT: usize = 1004;
 const CMD_TOGGLE_PAUSE: usize = 1002;
 const CMD_EXIT: usize = 1003;
@@ -33,6 +34,7 @@ pub enum TrayCommand {
     OpenClipboard,
     ToggleRack,
     ToggleMonitor,
+    OpenRepo,
     Screenshot,
     TogglePause,
     Exit,
@@ -169,6 +171,7 @@ pub fn show_tray_context_menu(hwnd: HWND, paused: bool) -> Option<TrayCommand> {
         } else {
             "暂停鼠标手势"
         });
+        let s_repo = HSTRING::from("查看源码 (GitHub)");
         let s_exit = HSTRING::from("退出 Aitiy-RS");
 
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_SETTINGS, &s_open);
@@ -179,6 +182,7 @@ pub fn show_tray_context_menu(hwnd: HWND, paused: bool) -> Option<TrayCommand> {
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_SCREENSHOT, &s_shot);
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PAUSE, &s_pause);
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_REPO, &s_repo);
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_EXIT, &s_exit);
 
         let mut pt = POINT::default();
@@ -205,6 +209,7 @@ pub fn show_tray_context_menu(hwnd: HWND, paused: bool) -> Option<TrayCommand> {
             CMD_OPEN_CLIPBOARD => Some(TrayCommand::OpenClipboard),
             CMD_SCREENSHOT => Some(TrayCommand::Screenshot),
             CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
+            CMD_OPEN_REPO => Some(TrayCommand::OpenRepo),
             CMD_EXIT => Some(TrayCommand::Exit),
             _ => None,
         }
