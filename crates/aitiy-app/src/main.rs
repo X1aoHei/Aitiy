@@ -97,6 +97,12 @@ enum AsyncUiTask {
     InvalidateSettings,
     OpenHistoryGallery,
     OpenMonitorTab,
+    SpawnPin {
+        image: ScreenshotImage,
+        screen_x: i32,
+        screen_y: i32,
+        record_history: bool,
+    },
     StartLongScreenshot {
         capture_rect: Rect,
         initial: ScreenshotImage,
@@ -766,14 +772,16 @@ fn launch_screenshot(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
             }
             if let Some((image, screen_x, screen_y)) = pin_req {
                 maybe_auto_hang_image(&finish_shared, settings_hwnd, image.clone());
-                spawn_image_pin(
-                    Rc::clone(&finish_shared),
-                    settings_hwnd,
-                    image,
-                    screen_x,
-                    screen_y,
-                    true,
-                );
+                {
+                    let mut s = finish_shared.borrow_mut();
+                    s.pending_tasks.push_back(AsyncUiTask::SpawnPin {
+                        image,
+                        screen_x,
+                        screen_y,
+                        record_history: true,
+                    });
+                }
+                post_app_msg(settings_hwnd, WM_AITIY_DRAIN_TASKS);
             }
             if let Some(msg) = toast_msg {
                 show_toast(&finish_shared, settings_hwnd, msg);
@@ -4259,6 +4267,22 @@ impl WindowDelegate for SettingsWindowDelegate {
                             let _ = SetForegroundWindow(hwnd);
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
+                    }
+                    AsyncUiTask::SpawnPin {
+                        image,
+                        screen_x,
+                        screen_y,
+                        record_history,
+                    } => {
+                        self.shared.borrow_mut().gc_closed_windows();
+                        spawn_image_pin(
+                            Rc::clone(&self.shared),
+                            hwnd,
+                            image,
+                            screen_x,
+                            screen_y,
+                            record_history,
+                        );
                     }
                     AsyncUiTask::StartLongScreenshot {
                         capture_rect,

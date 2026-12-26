@@ -54,7 +54,8 @@ impl PinWindowDelegate {
             Box::new(delegate),
             false,
         )?;
-        info!(w, h, screen_x, screen_y, "Spawned Aitiy.Pin floating window");
+        win.bring_to_topmost();
+        info!(w, h, screen_x, screen_y, "Spawned Aitiy.Pin floating window (HWND_TOPMOST)");
         Ok(Rc::new(win))
     }
 }

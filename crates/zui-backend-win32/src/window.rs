@@ -18,8 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCAPTION, ICON_BIG, ICON_SMALL,
     IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
+    LR_DEFAULTCOLOR, MSG, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    HWND_TOPMOST, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW,
@@ -84,11 +85,13 @@ struct WindowState {
     tracking_mouse: bool,
     current_cursor: CursorIcon,
     quit_on_destroy: bool,
+    topmost: bool,
 }
 
 pub struct Win32Window {
     hwnd: HWND,
     no_activate: bool,
+    topmost: bool,
     state: Box<RefCell<WindowState>>,
 }
 
@@ -222,15 +225,17 @@ impl Win32Window {
 
             let pos_x = config.x.unwrap_or(220);
             let pos_y = config.y.unwrap_or(140);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                pos_x,
-                pos_y,
-                phys_w,
-                phys_h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            let insert_after = if config.topmost {
+                Some(HWND_TOPMOST)
+            } else {
+                None
+            };
+            let pos_flags = if config.topmost {
+                SWP_NOACTIVATE
+            } else {
+                SWP_NOZORDER | SWP_NOACTIVATE
+            };
+            let _ = SetWindowPos(hwnd, insert_after, pos_x, pos_y, phys_w, phys_h, pos_flags);
 
             let surface = DCompSurface::new(
                 hwnd,
@@ -245,6 +250,7 @@ impl Win32Window {
                 tracking_mouse: false,
                 current_cursor: CursorIcon::Default,
                 quit_on_destroy,
+                topmost: config.topmost,
             }));
 
             let state_ptr = &*state as *const RefCell<WindowState> as isize;
@@ -259,6 +265,17 @@ impl Win32Window {
                         SW_SHOW
                     },
                 );
+                if config.topmost {
+                    let flags = SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_SHOWWINDOW
+                        | if config.no_activate {
+                            SWP_NOACTIVATE
+                        } else {
+                            SET_WINDOW_POS_FLAGS(0)
+                        };
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
 
@@ -274,6 +291,7 @@ impl Win32Window {
             Ok(Self {
                 hwnd,
                 no_activate: config.no_activate,
+                topmost: config.topmost,
                 state,
             })
         }
@@ -281,6 +299,21 @@ impl Win32Window {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// Explicitly raises this window to the top of the `HWND_TOPMOST` Z-order band.
+    pub fn bring_to_topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
     }
 
     pub fn show(&self) {
@@ -293,6 +326,17 @@ impl Win32Window {
                     SW_RESTORE
                 },
             );
+            if self.topmost {
+                let flags = SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_SHOWWINDOW
+                    | if self.no_activate {
+                        SWP_NOACTIVATE
+                    } else {
+                        SET_WINDOW_POS_FLAGS(0)
+                    };
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
             if !self.no_activate {
                 let _ = SetForegroundWindow(self.hwnd);
             }
@@ -531,15 +575,32 @@ unsafe extern "system" fn wnd_proc(
 
             for cmd in commands {
                 match cmd {
-                    WindowCommand::BeginDrag => unsafe {
-                        let _ = ReleaseCapture();
-                        SendMessageW(
-                            hwnd,
-                            WM_NCLBUTTONDOWN,
-                            Some(WPARAM(HTCAPTION as usize)),
-                            Some(LPARAM(0)),
-                        );
-                    },
+                    WindowCommand::BeginDrag => {
+                        let is_topmost = state_cell
+                            .try_borrow()
+                            .map(|s| s.topmost)
+                            .unwrap_or(false);
+                        unsafe {
+                            let _ = ReleaseCapture();
+                            SendMessageW(
+                                hwnd,
+                                WM_NCLBUTTONDOWN,
+                                Some(WPARAM(HTCAPTION as usize)),
+                                Some(LPARAM(0)),
+                            );
+                            if is_topmost {
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    Some(HWND_TOPMOST),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                    }
                     WindowCommand::Minimize => unsafe {
                         let _ = ShowWindow(hwnd, SW_MINIMIZE);
                     },
@@ -552,17 +613,27 @@ unsafe extern "system" fn wnd_proc(
                         }
                         apply_cursor(cursor);
                     }
-                    WindowCommand::ResizePhysical(w, h) => unsafe {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            0,
-                            0,
-                            w as i32,
-                            h as i32,
-                            SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
-                        );
-                    },
+                    WindowCommand::ResizePhysical(w, h) => {
+                        let is_topmost = state_cell
+                            .try_borrow()
+                            .map(|s| s.topmost)
+                            .unwrap_or(false);
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                if is_topmost { Some(HWND_TOPMOST) } else { None },
+                                0,
+                                0,
+                                w as i32,
+                                h as i32,
+                                if is_topmost {
+                                    SWP_NOMOVE | SWP_NOACTIVATE
+                                } else {
+                                    SWP_NOZORDER | SWP_NOMOVE
+                                },
+                            );
+                        }
+                    }
                 }
             }
 
