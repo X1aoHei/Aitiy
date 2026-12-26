@@ -1,0 +1,7 @@
+[package]
+name = "aitiy-selection"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zui-core.workspace = true

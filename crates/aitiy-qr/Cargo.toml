@@ -1,0 +1,10 @@
+[package]
+name = "aitiy-qr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aitiy-screenshot.workspace = true
+qrcode.workspace = true
+rqrr.workspace = true
+thiserror.workspace = true

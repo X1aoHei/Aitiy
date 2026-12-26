@@ -1,0 +1,9 @@
+[package]
+name = "aitiy-editor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zui-core.workspace = true
+zui-render.workspace = true
+aitiy-screenshot.workspace = true

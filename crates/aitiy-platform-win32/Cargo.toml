@@ -1,0 +1,15 @@
+[package]
+name = "aitiy-platform-win32"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aitiy-platform.workspace = true
+aitiy-ocr.workspace = true
+aitiy-screenshot.workspace = true
+zui-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

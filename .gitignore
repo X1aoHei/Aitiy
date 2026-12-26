@@ -1,0 +1,25 @@
+# Build artifacts & compiled binaries
+/target/
+**/*.rs.bk
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.res
+*.d
+
+# Logs, caches, and temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.iml

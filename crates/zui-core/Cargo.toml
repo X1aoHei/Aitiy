@@ -1,0 +1,6 @@
+[package]
+name = "zui-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

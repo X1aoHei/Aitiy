@@ -1,0 +1,8 @@
+[package]
+name = "aitiy-pin"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zui-core.workspace = true
+aitiy-screenshot.workspace = true

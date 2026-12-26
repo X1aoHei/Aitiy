@@ -1,0 +1,11 @@
+[package]
+name = "aitiy-screenshot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zui-core.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

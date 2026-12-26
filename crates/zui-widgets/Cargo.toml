@@ -1,0 +1,8 @@
+[package]
+name = "zui-widgets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zui-core.workspace = true
+zui-render.workspace = true

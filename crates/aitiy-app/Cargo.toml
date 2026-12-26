@@ -1,0 +1,33 @@
+[package]
+name = "aitiy-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aitiy-rs-v6"
+path = "src/main.rs"
+
+[dependencies]
+zui-core.workspace = true
+zui-render.workspace = true
+zui-widgets.workspace = true
+zui-backend-win32.workspace = true
+aitiy-platform.workspace = true
+aitiy-platform-win32.workspace = true
+aitiy-config.workspace = true
+aitiy-actions.workspace = true
+aitiy-gesture.workspace = true
+aitiy-hud.workspace = true
+aitiy-screenshot.workspace = true
+aitiy-editor.workspace = true
+aitiy-pin.workspace = true
+aitiy-qr.workspace = true
+aitiy-ocr.workspace = true
+aitiy-selection.workspace = true
+aitiy-lua.workspace = true
+aitiy-remote-screen.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

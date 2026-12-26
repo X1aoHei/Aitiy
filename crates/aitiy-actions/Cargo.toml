@@ -1,0 +1,9 @@
+[package]
+name = "aitiy-actions"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aitiy-config.workspace = true
+aitiy-platform.workspace = true
+tracing.workspace = true

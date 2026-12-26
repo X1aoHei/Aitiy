@@ -1,0 +1,10 @@
+[package]
+name = "aitiy-lua"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aitiy-selection.workspace = true
+mlua.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

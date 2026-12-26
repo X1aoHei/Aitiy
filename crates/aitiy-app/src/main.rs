@@ -1,0 +1,4744 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod history_ui;
+mod long_preview_ui;
+mod long_screenshot_ui;
+mod monitor_ui;
+mod pin_ui;
+mod rack_ui;
+mod remote_ui;
+mod screenshot_ui;
+mod selection_ui;
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aitiy_actions::execute_action;
+use aitiy_config::{format_vk_short_name, normalize_toggle_vk, ActionId, AppConfig};
+use aitiy_gesture::GestureRecognizer;
+use aitiy_hud::{format_vk_label, FindMouseState, KeyEchoState};
+use aitiy_lua::{run_lua_script, LuaHost, ScriptManager};
+use aitiy_ocr::OcrEngine;
+use aitiy_platform::{ActionExecutor, ScreenCapture, WindowManager};
+use aitiy_platform_win32::{
+    add_clipboard_listener, clipboard_sequence_number, copy_bgra_to_clipboard,
+    enumerate_visible_windows, format_gb_pair, format_net_speed, get_clipboard_bgra,
+    get_clipboard_text, is_autostart_enabled, remove_clipboard_listener, replay_right_click_at,
+    set_autostart_enabled, set_clipboard_text, shell_open, show_tray_context_menu,
+    DedicatedHookThread, HardwareSnapshot, HookInputMessage, HookSharedFlags, SingleInstanceGuard,
+    SystemMonitorSampler, TrayCommand, Win32ActionExecutor, Win32OcrEngine, Win32ScreenCapture,
+    Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY, WM_CLIPBOARDUPDATE,
+};
+use aitiy_qr::{decode_qr_from_bgra, generate_qr_bgra};
+use aitiy_remote_screen::{RemoteScreenServer, DEFAULT_PORT};
+use aitiy_screenshot::{
+    ClipboardEntry, ClipboardEntryKind, ClipboardHistoryStore, HistoryEntry, HistoryKind,
+    HistoryStore, RackItem, RackStore, ScreenshotImage, ScrollDirection,
+};
+use history_ui::{
+    build_unified_layout, collect_unified_items, hit_test_unified_history, paint_unified_history,
+    HistoryCategory, HistoryClickAction, HistoryItemSource,
+};
+use long_preview_ui::{LongPreviewAction, LongPreviewDelegate};
+use long_screenshot_ui::{LongFinishNotice, LongScreenshotDelegate};
+use monitor_ui::{
+    format_temp_short, load_color, paint_sparkline, reset_monitor_position, sync_monitor_window,
+    temp_color, MonitorHostAction, MonitorSharedState, MonitorWindowDelegate,
+};
+use pin_ui::PinWindowDelegate;
+use rack_ui::{RackController, RackHostAction, RackWindowDelegate};
+use remote_ui::RemoteViewerDelegate;
+use screenshot_ui::{ScreenshotOverlayDelegate, ScreenshotResult};
+use selection_ui::{SelectionToolbarDelegate, SelectionToolbarResult};
+use tracing::{info, warn};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    VK_CONTROL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, KillTimer, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE,
+    WM_APP, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
+};
+use zui_backend_win32::{
+    post_quit, run_win32_message_loop, trim_shared_gpu_memory, D2DCanvas, Win32Window,
+    WindowDelegate,
+};
+use zui_core::{
+    Color, CornerRadius, Event, EventCtx, EventResponse, MouseButton, MouseEventKind, Point, Rect,
+    Size, WindowCommand,
+};
+use zui_render::{CanvasBackend, FontWeight, TextAlign, TextOutline, TextStyle, WindowConfig};
+use zui_widgets::{Button, IconKind, Switch};
+
+const TIMER_KEY_ECHO: usize = 1;
+const TIMER_FIND_MOUSE: usize = 2;
+const TIMER_RACK_EDGE: usize = 5;
+const HOTKEY_SCREENSHOT: i32 = 1;
+const HOTKEY_SELECTION: i32 = 2;
+const HOTKEY_CLIPBOARD: i32 = 3;
+const HOTKEY_RACK: i32 = 4;
+const HOTKEY_MONITOR: i32 = 5;
+const WM_AITIY_GC: u32 = WM_APP + 202;
+const WM_AITIY_DRAIN_TASKS: u32 = WM_APP + 203;
+const WM_AITIY_HOOK_MSG: u32 = WM_APP + 204;
+const WM_AITIY_BG_DONE: u32 = WM_APP + 205;
+
+enum AsyncUiTask {
+    ShowKeyEcho,
+    InvalidateSettings,
+    OpenHistoryGallery,
+    OpenMonitorTab,
+    StartLongScreenshot {
+        capture_rect: Rect,
+        initial: ScreenshotImage,
+        direction: ScrollDirection,
+    },
+}
+
+enum BgCompletion {
+    Toast(String),
+    Pin {
+        image: ScreenshotImage,
+        screen_x: i32,
+        screen_y: i32,
+        record_history: bool,
+    },
+    LongPreview {
+        image: ScreenshotImage,
+        direction: ScrollDirection,
+        screen_x: i32,
+        screen_y: i32,
+    },
+    HistoryRecorded {
+        entry: HistoryEntry,
+        thumb: ScreenshotImage,
+    },
+    ClipboardImageRecorded {
+        entry: ClipboardEntry,
+        thumb: ScreenshotImage,
+    },
+    RackImageReady {
+        item: RackItem,
+        thumb: ScreenshotImage,
+    },
+    HardwareSample(HardwareSnapshot),
+}
+
+fn post_app_msg(settings_hwnd: HWND, msg: u32) {
+    if !settings_hwnd.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(Some(settings_hwnd), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn schedule_gc(settings_hwnd: HWND) {
+    post_app_msg(settings_hwnd, WM_AITIY_GC);
+}
+
+struct SharedAppState {
+    config: AppConfig,
+    config_path: PathBuf,
+    hook_flags: Arc<HookSharedFlags>,
+    bg_tx: mpsc::Sender<BgCompletion>,
+    recognizer: GestureRecognizer,
+    key_echo: KeyEchoState,
+    find_mouse: FindMouseState,
+    virtual_rect: Rect,
+    last_status: String,
+    tray: Option<Win32TrayIcon>,
+    active_screenshot: Option<Rc<Win32Window>>,
+    active_long_screenshot: Option<Rc<Win32Window>>,
+    active_long_preview: Option<Rc<Win32Window>>,
+    active_selection: Option<Rc<Win32Window>>,
+    remote_server: Option<RemoteScreenServer>,
+    remote_viewer: Option<Rc<Win32Window>>,
+    scripts: ScriptManager,
+    screenshot_active: bool,
+    gc_screenshot: bool,
+    gc_long_screenshot: bool,
+    gc_long_preview: bool,
+    gc_selection: bool,
+    gc_remote_viewer: bool,
+    pending_tasks: VecDeque<AsyncUiTask>,
+    pins: Vec<(u64, Rc<Win32Window>)>,
+    closed_pin_ids: Vec<u64>,
+    next_pin_id: u64,
+    history: HistoryStore,
+    clipboard_history: ClipboardHistoryStore,
+    last_clip_seq: u32,
+    rack_ctrl: Rc<RefCell<RackController>>,
+    rack_win: Option<Rc<Win32Window>>,
+    monitor_state: Rc<RefCell<MonitorSharedState>>,
+    monitor_win: Option<Rc<Win32Window>>,
+}
+
+impl SharedAppState {
+    fn sync_hook_flags(&self) {
+        self.hook_flags
+            .paused
+            .store(self.config.paused, Ordering::Relaxed);
+        self.hook_flags
+            .gesture_enabled
+            .store(self.config.gesture.enabled, Ordering::Relaxed);
+        self.hook_flags
+            .key_echo_enabled
+            .store(self.config.key_echo_enabled, Ordering::Relaxed);
+        self.hook_flags
+            .find_mouse_enabled
+            .store(self.config.find_mouse_enabled, Ordering::Relaxed);
+        self.hook_flags.long_scroll_toggle_vk.store(
+            normalize_toggle_vk(self.config.long_scroll_toggle_vk),
+            Ordering::Release,
+        );
+        let busy = self.screenshot_active || self.active_long_screenshot.is_some();
+        self.hook_flags.overlay_busy.store(busy, Ordering::Relaxed);
+    }
+
+    fn save_config(&self) {
+        self.sync_hook_flags();
+        if let Err(e) = self.config.save(&self.config_path) {
+            warn!(error = %e, "Failed to save config");
+        }
+    }
+
+    fn update_tray_tooltip(&self) {
+        if let Some(tray) = self.tray.as_ref() {
+            let tip = if self.config.paused {
+                "Aitiy-RS (已暂停)"
+            } else {
+                "Aitiy-RS (运行中 · 手势 / 截图贴图 / 按键回显)"
+            };
+            tray.update_tooltip(tip);
+        }
+    }
+
+    fn gc_closed_windows(&mut self) {
+        if self.gc_screenshot {
+            self.active_screenshot = None;
+            self.gc_screenshot = false;
+        }
+        if self.gc_long_screenshot {
+            self.active_long_screenshot = None;
+            self.gc_long_screenshot = false;
+        }
+        if self.gc_long_preview {
+            self.active_long_preview = None;
+            self.gc_long_preview = false;
+        }
+        if self.gc_selection {
+            self.active_selection = None;
+            self.gc_selection = false;
+        }
+        if self.gc_remote_viewer {
+            self.remote_viewer = None;
+            self.gc_remote_viewer = false;
+        }
+        if !self.closed_pin_ids.is_empty() {
+            let closed = std::mem::take(&mut self.closed_pin_ids);
+            self.pins.retain(|(id, _)| !closed.contains(id));
+        }
+        self.sync_hook_flags();
+    }
+}
+
+fn show_toast(
+    shared: &Rc<RefCell<SharedAppState>>,
+    settings_hwnd: HWND,
+    msg: impl Into<String>,
+) {
+    let text = msg.into();
+    if let Ok(mut s) = shared.try_borrow_mut() {
+        s.last_status = text.clone();
+        s.key_echo.push_key(text, Instant::now());
+        s.pending_tasks.push_back(AsyncUiTask::ShowKeyEcho);
+        s.pending_tasks.push_back(AsyncUiTask::InvalidateSettings);
+    }
+    post_app_msg(settings_hwnd, WM_AITIY_DRAIN_TASKS);
+}
+
+fn send_bg_completion(tx: &mpsc::Sender<BgCompletion>, hwnd_raw: isize, item: BgCompletion) {
+    let _ = tx.send(item);
+    if hwnd_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
+                WM_AITIY_BG_DONE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn record_history_async(
+    tx: mpsc::Sender<BgCompletion>,
+    hwnd_raw: isize,
+    base_dir: PathBuf,
+    kind: HistoryKind,
+    image: ScreenshotImage,
+    screen_pos: Option<(i32, i32)>,
+) {
+    thread::spawn(move || {
+        if let Ok((entry, thumb)) =
+            HistoryStore::write_entry_to_disk(&base_dir, kind, &image, screen_pos)
+        {
+            send_bg_completion(
+                &tx,
+                hwnd_raw,
+                BgCompletion::HistoryRecorded { entry, thumb },
+            );
+        }
+    });
+}
+
+fn hang_image_to_rack_async(
+    tx: mpsc::Sender<BgCompletion>,
+    hwnd_raw: isize,
+    rack_dir: PathBuf,
+    rack_id: u64,
+    image: ScreenshotImage,
+) {
+    thread::spawn(move || {
+        if let Ok((item, thumb)) =
+            RackStore::write_image_files(&rack_dir, rack_id, &image, String::new())
+        {
+            send_bg_completion(&tx, hwnd_raw, BgCompletion::RackImageReady { item, thumb });
+        }
+    });
+}
+
+fn maybe_auto_hang_image(shared: &Rc<RefCell<SharedAppState>>, hwnd: HWND, image: ScreenshotImage) {
+    let job = {
+        let s = shared.borrow();
+        if s.config.rack.enabled && s.config.rack.auto_capture {
+            let mut rc = s.rack_ctrl.borrow_mut();
+            let rack_dir = rc.store.base_dir().to_path_buf();
+            let rack_id = rc.store.alloc_id();
+            Some((s.bg_tx.clone(), rack_dir, rack_id))
+        } else {
+            None
+        }
+    };
+    if let Some((tx, rack_dir, rack_id)) = job {
+        hang_image_to_rack_async(tx, hwnd.0 as isize, rack_dir, rack_id, image);
+    }
+}
+
+fn spawn_image_pin(
+    shared: Rc<RefCell<SharedAppState>>,
+    settings_hwnd: HWND,
+    image: ScreenshotImage,
+    screen_x: i32,
+    screen_y: i32,
+    record_history: bool,
+) {
+    let (w, h) = (image.width, image.height);
+    if record_history {
+        let (tx, hist_dir) = {
+            let s = shared.borrow();
+            (s.bg_tx.clone(), s.history.base_dir().to_path_buf())
+        };
+        record_history_async(
+            tx,
+            settings_hwnd.0 as isize,
+            hist_dir,
+            HistoryKind::Pin,
+            image.clone(),
+            Some((screen_x, screen_y)),
+        );
+    }
+    let pin_id = {
+        let mut s = shared.borrow_mut();
+        s.gc_closed_windows();
+        let id = s.next_pin_id;
+        s.next_pin_id += 1;
+        id
+    };
+    let close_shared = Rc::clone(&shared);
+    if let Ok(pin_win) = PinWindowDelegate::spawn(
+        image,
+        screen_x,
+        screen_y,
+        Box::new(move || {
+            if let Ok(mut st) = close_shared.try_borrow_mut() {
+                st.closed_pin_ids.push(pin_id);
+                st.hook_flags.arm_right_click_cooldown(300);
+            }
+            schedule_gc(settings_hwnd);
+        }),
+    ) {
+        let count = {
+            let mut s = shared.borrow_mut();
+            s.pins.push((pin_id, pin_win));
+            s.pins.len()
+        };
+        show_toast(
+            &shared,
+            settings_hwnd,
+            format!("已贴图 ({w}×{h}) · 当前 {count} 张"),
+        );
+    }
+}
+
+fn launch_long_screenshot(
+    shared: Rc<RefCell<SharedAppState>>,
+    settings_hwnd: HWND,
+    capture_rect: Rect,
+    initial: ScreenshotImage,
+    direction: ScrollDirection,
+) {
+    let work_area = Win32WindowManager
+        .primary_work_area()
+        .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
+    let (bg_tx, hook_flags) = {
+        let s = shared.borrow();
+        (s.bg_tx.clone(), Arc::clone(&s.hook_flags))
+    };
+    let hwnd_raw = settings_hwnd.0 as isize;
+    let close_shared = Rc::clone(&shared);
+
+    match LongScreenshotDelegate::spawn(
+        capture_rect,
+        initial,
+        direction,
+        work_area,
+        hook_flags,
+        move |notice| match notice {
+            LongFinishNotice::Cancelled => {
+                send_bg_completion(&bg_tx, hwnd_raw, BgCompletion::Toast("已退出长截图".into()));
+            }
+            LongFinishNotice::Toast { text, recorded } => {
+                if let Some((entry, thumb)) = recorded {
+                    send_bg_completion(
+                        &bg_tx,
+                        hwnd_raw,
+                        BgCompletion::HistoryRecorded { entry, thumb },
+                    );
+                }
+                send_bg_completion(&bg_tx, hwnd_raw, BgCompletion::Toast(text));
+            }
+            LongFinishNotice::Pin {
+                image,
+                screen_x,
+                screen_y,
+            } => {
+                send_bg_completion(
+                    &bg_tx,
+                    hwnd_raw,
+                    BgCompletion::Pin {
+                        image,
+                        screen_x,
+                        screen_y,
+                        record_history: true,
+                    },
+                );
+            }
+            LongFinishNotice::Preview {
+                image,
+                direction,
+                screen_x,
+                screen_y,
+            } => {
+                send_bg_completion(
+                    &bg_tx,
+                    hwnd_raw,
+                    BgCompletion::LongPreview {
+                        image,
+                        direction,
+                        screen_x,
+                        screen_y,
+                    },
+                );
+            }
+        },
+        Box::new(move || {
+            if let Ok(mut s) = close_shared.try_borrow_mut() {
+                s.gc_long_screenshot = true;
+                s.hook_flags.arm_right_click_cooldown(350);
+            }
+            schedule_gc(settings_hwnd);
+        }),
+    ) {
+        Ok(win) => {
+            let mut s = shared.borrow_mut();
+            s.active_long_screenshot = Some(win);
+            s.sync_hook_flags();
+        }
+        Err(e) => {
+            warn!(error = %e, "Failed to start LongScreenshot panel");
+        }
+    }
+}
+
+fn launch_long_preview(
+    shared: Rc<RefCell<SharedAppState>>,
+    settings_hwnd: HWND,
+    image: ScreenshotImage,
+    direction: ScrollDirection,
+    screen_x: i32,
+    screen_y: i32,
+) {
+    let work_area = Win32WindowManager
+        .primary_work_area()
+        .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
+    let (bg_tx, hist_dir) = {
+        let mut s = shared.borrow_mut();
+        s.gc_closed_windows();
+        s.active_long_preview = None;
+        (s.bg_tx.clone(), s.history.base_dir().to_path_buf())
+    };
+    let hwnd_raw = settings_hwnd.0 as isize;
+    let action_shared = Rc::clone(&shared);
+    let close_shared = Rc::clone(&shared);
+
+    match LongPreviewDelegate::spawn(
+        image,
+        direction,
+        screen_x,
+        screen_y,
+        work_area,
+        Box::new(move |act| match act {
+            LongPreviewAction::Copied(img) => {
+                let (w, h) = (img.width, img.height);
+                maybe_auto_hang_image(&action_shared, settings_hwnd, img.clone());
+                record_history_async(
+                    bg_tx.clone(),
+                    hwnd_raw,
+                    hist_dir.clone(),
+                    HistoryKind::LongScreenshot,
+                    img,
+                    Some((screen_x, screen_y)),
+                );
+                show_toast(&action_shared, settings_hwnd, format!("长截图已复制 ({w}×{h})"));
+            }
+            LongPreviewAction::SavePng(img) => {
+                maybe_auto_hang_image(&action_shared, settings_hwnd, img.clone());
+                let tx = bg_tx.clone();
+                let hd = hist_dir.clone();
+                thread::spawn(move || {
+                    if let Ok((entry, thumb)) = HistoryStore::write_entry_to_disk(
+                        &hd,
+                        HistoryKind::LongScreenshot,
+                        &img,
+                        Some((screen_x, screen_y)),
+                    ) {
+                        send_bg_completion(
+                            &tx,
+                            hwnd_raw,
+                            BgCompletion::HistoryRecorded { entry, thumb },
+                        );
+                    }
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let path = std::env::var_os("USERPROFILE")
+                        .map(|p| PathBuf::from(p).join("Pictures").join("Aitiy-RS"))
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join(format!("Aitiy_Long_{ts}.png"));
+                    let msg = match img.save_png(&path) {
+                        Ok(()) => format!(
+                            "长截图已保存: {}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                        Err(e) => format!("长截图保存失败: {e}"),
+                    };
+                    send_bg_completion(&tx, hwnd_raw, BgCompletion::Toast(msg));
+                });
+            }
+            LongPreviewAction::Pinned {
+                image,
+                screen_x,
+                screen_y,
+            } => {
+                maybe_auto_hang_image(&action_shared, settings_hwnd, image.clone());
+                spawn_image_pin(
+                    Rc::clone(&action_shared),
+                    settings_hwnd,
+                    image,
+                    screen_x,
+                    screen_y,
+                    true,
+                );
+            }
+        }),
+        Box::new(move || {
+            if let Ok(mut s) = close_shared.try_borrow_mut() {
+                s.gc_long_preview = true;
+            }
+            schedule_gc(settings_hwnd);
+        }),
+    ) {
+        Ok(win) => {
+            shared.borrow_mut().active_long_preview = Some(win);
+        }
+        Err(e) => {
+            warn!(error = %e, "Failed to open LongPreview window");
+        }
+    }
+}
+
+fn launch_screenshot(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
+    {
+        let mut s = shared.borrow_mut();
+        s.gc_closed_windows();
+        if s.screenshot_active || s.active_long_screenshot.is_some() {
+            return;
+        }
+        s.active_screenshot = None;
+    }
+
+    let vr = Win32WindowManager
+        .virtual_screen_rect()
+        .unwrap_or_else(|_| shared.borrow().virtual_rect);
+
+    // Snapshot all visible windows in front-to-back Z-order BEFORE showing the overlay
+    // so hovering immediately auto-detects and highlights the exact window under cursor.
+    let detected_windows = enumerate_visible_windows(vr);
+    let initial_cursor_phys = Win32WindowManager.cursor_position().ok();
+
+    let capture = match Win32ScreenCapture.capture_rect_bgra(vr) {
+        Ok((w, h, bgra)) => ScreenshotImage::new(w, h, bgra),
+        Err(e) => {
+            warn!(error = %e, "Screen capture failed");
+            show_toast(&shared, settings_hwnd, format!("截图失败: {e}"));
+            return;
+        }
+    };
+
+    let finish_shared = Rc::clone(&shared);
+    let bg_tx = shared.borrow().bg_tx.clone();
+    let hwnd_raw = settings_hwnd.0 as isize;
+    let uia_notify_hwnd = Arc::new(AtomicIsize::new(0));
+
+    let delegate = ScreenshotOverlayDelegate::new(
+        capture,
+        Point::new(vr.x, vr.y),
+        detected_windows,
+        initial_cursor_phys,
+        Arc::clone(&uia_notify_hwnd),
+        Box::new(move |res| {
+            let mut pin_req: Option<(ScreenshotImage, i32, i32)> = None;
+            let mut toast_msg: Option<String> = None;
+            {
+                let mut s = finish_shared.borrow_mut();
+                s.screenshot_active = false;
+                s.gc_screenshot = true;
+                s.hook_flags.arm_right_click_cooldown(350);
+                s.sync_hook_flags();
+
+                match res {
+                    ScreenshotResult::Cancelled => {
+                        s.last_status = "已取消截图".into();
+                    }
+                    ScreenshotResult::Copied(img) => {
+                        let (w, h) = (img.width, img.height);
+                        let hist_dir = s.history.base_dir().to_path_buf();
+                        if s.config.rack.enabled && s.config.rack.auto_capture {
+                            let mut rc = s.rack_ctrl.borrow_mut();
+                            let rack_dir = rc.store.base_dir().to_path_buf();
+                            let rack_id = rc.store.alloc_id();
+                            hang_image_to_rack_async(
+                                bg_tx.clone(),
+                                hwnd_raw,
+                                rack_dir,
+                                rack_id,
+                                img.clone(),
+                            );
+                        }
+                        record_history_async(
+                            bg_tx.clone(),
+                            hwnd_raw,
+                            hist_dir,
+                            HistoryKind::Screenshot,
+                            img,
+                            None,
+                        );
+                        toast_msg = Some(format!("截图已复制 ({w}×{h})"));
+                    }
+                    ScreenshotResult::SavePng(img) => {
+                        let tx = bg_tx.clone();
+                        let hist_dir = s.history.base_dir().to_path_buf();
+                        if s.config.rack.enabled && s.config.rack.auto_capture {
+                            let mut rc = s.rack_ctrl.borrow_mut();
+                            let rack_dir = rc.store.base_dir().to_path_buf();
+                            let rack_id = rc.store.alloc_id();
+                            hang_image_to_rack_async(
+                                bg_tx.clone(),
+                                hwnd_raw,
+                                rack_dir,
+                                rack_id,
+                                img.clone(),
+                            );
+                        }
+                        thread::spawn(move || {
+                            if let Ok((entry, thumb)) = HistoryStore::write_entry_to_disk(
+                                &hist_dir,
+                                HistoryKind::Screenshot,
+                                &img,
+                                None,
+                            ) {
+                                send_bg_completion(
+                                    &tx,
+                                    hwnd_raw,
+                                    BgCompletion::HistoryRecorded { entry, thumb },
+                                );
+                            }
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let path = std::env::var_os("USERPROFILE")
+                                .map(|p| PathBuf::from(p).join("Pictures").join("Aitiy-RS"))
+                                .unwrap_or_else(|| PathBuf::from("."))
+                                .join(format!("Aitiy_{ts}.png"));
+                            let msg = match img.save_png(&path) {
+                                Ok(()) => format!(
+                                    "已保存 PNG: {}",
+                                    path.file_name().unwrap_or_default().to_string_lossy()
+                                ),
+                                Err(e) => format!("保存 PNG 失败: {e}"),
+                            };
+                            send_bg_completion(&tx, hwnd_raw, BgCompletion::Toast(msg));
+                        });
+                    }
+                    ScreenshotResult::RunOcr(img) => {
+                        let tx = bg_tx.clone();
+                        toast_msg = Some("正在识别文字 (OCR)...".into());
+                        thread::spawn(move || {
+                            let msg = match Win32OcrEngine.recognize(&img) {
+                                Ok(r) if !r.text.trim().is_empty() => {
+                                    let _ = set_clipboard_text(&r.text);
+                                    let preview: String = r.text.chars().take(24).collect();
+                                    format!("OCR 已复制: {preview}")
+                                }
+                                Ok(_) => "OCR: 未识别到文字".into(),
+                                Err(e) => format!("OCR 失败: {e}"),
+                            };
+                            send_bg_completion(&tx, hwnd_raw, BgCompletion::Toast(msg));
+                        });
+                    }
+                    ScreenshotResult::RunQr(img) => {
+                        let tx = bg_tx.clone();
+                        thread::spawn(move || {
+                            let msg = match decode_qr_from_bgra(&img) {
+                                Ok(list) => {
+                                    let joined = list.join("\n");
+                                    let _ = set_clipboard_text(&joined);
+                                    let preview: String = joined.chars().take(24).collect();
+                                    format!("扫码已复制: {preview}")
+                                }
+                                Err(_) => "未检测到二维码".into(),
+                            };
+                            send_bg_completion(&tx, hwnd_raw, BgCompletion::Toast(msg));
+                        });
+                    }
+                    ScreenshotResult::LongScreenshot {
+                        capture_rect,
+                        initial,
+                        direction,
+                    } => {
+                        s.pending_tasks.push_back(AsyncUiTask::StartLongScreenshot {
+                            capture_rect,
+                            initial,
+                            direction,
+                        });
+                        post_app_msg(settings_hwnd, WM_AITIY_DRAIN_TASKS);
+                    }
+                    ScreenshotResult::Pinned {
+                        image,
+                        screen_x,
+                        screen_y,
+                    } => {
+                        pin_req = Some((image, screen_x, screen_y));
+                    }
+                }
+            }
+            if let Some((image, screen_x, screen_y)) = pin_req {
+                maybe_auto_hang_image(&finish_shared, settings_hwnd, image.clone());
+                spawn_image_pin(
+                    Rc::clone(&finish_shared),
+                    settings_hwnd,
+                    image,
+                    screen_x,
+                    screen_y,
+                    true,
+                );
+            }
+            if let Some(msg) = toast_msg {
+                show_toast(&finish_shared, settings_hwnd, msg);
+            } else {
+                unsafe {
+                    let _ = InvalidateRect(Some(settings_hwnd), None, false);
+                }
+            }
+            schedule_gc(settings_hwnd);
+        }),
+    );
+
+    let cfg = WindowConfig {
+        title: "Aitiy Screenshot".into(),
+        class_name: "AitiyRS.Screenshot".into(),
+        x: Some(vr.x as i32),
+        y: Some(vr.y as i32),
+        width: vr.width as u32,
+        height: vr.height as u32,
+        borderless: true,
+        transparent: true,
+        topmost: true,
+        click_through: false,
+        no_activate: false,
+        tool_window: true,
+        initially_visible: true,
+        physical_bounds: true,
+    };
+
+    match Win32Window::create(cfg, Box::new(delegate), false) {
+        Ok(win) => {
+            uia_notify_hwnd.store(win.hwnd().0 as isize, Ordering::Release);
+            win.show();
+            let mut s = shared.borrow_mut();
+            s.virtual_rect = vr;
+            s.screenshot_active = true;
+            s.active_screenshot = Some(Rc::new(win));
+            s.sync_hook_flags();
+        }
+        Err(e) => {
+            warn!(error = %e, "Failed to create Screenshot overlay");
+        }
+    }
+}
+
+fn spawn_qr_popup(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND, text: &str) {
+    let Ok(img) = generate_qr_bgra(text, 7) else {
+        return;
+    };
+    let cursor = Win32WindowManager
+        .cursor_position()
+        .unwrap_or(Point::new(600.0, 360.0));
+    spawn_image_pin(
+        shared,
+        settings_hwnd,
+        img,
+        (cursor.x - 100.0).max(20.0) as i32,
+        (cursor.y - 100.0).max(20.0) as i32,
+        true,
+    );
+}
+
+fn launch_selection_toolbar(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
+    let text = get_clipboard_text()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        show_toast(
+            &shared,
+            settings_hwnd,
+            "剪贴板为空，先复制文本再按 Ctrl+Alt+S",
+        );
+        return;
+    }
+    let anchor = Win32WindowManager
+        .cursor_position()
+        .unwrap_or(Point::new(700.0, 400.0));
+    shared.borrow_mut().active_selection = None;
+
+    let done_shared = Rc::clone(&shared);
+    if let Ok(win) = SelectionToolbarDelegate::spawn(
+        text,
+        anchor,
+        Box::new(move |res| {
+            done_shared.borrow_mut().gc_selection = true;
+            match res {
+                SelectionToolbarResult::Dismissed => {}
+                SelectionToolbarResult::Copied => {
+                    show_toast(&done_shared, settings_hwnd, "划词工具栏: 已复制文本");
+                }
+                SelectionToolbarResult::Searched => {
+                    show_toast(&done_shared, settings_hwnd, "划词工具栏: 已在浏览器搜索");
+                }
+                SelectionToolbarResult::ShowQr(t) => {
+                    spawn_qr_popup(Rc::clone(&done_shared), settings_hwnd, &t);
+                }
+                SelectionToolbarResult::Base64Copied => {
+                    show_toast(&done_shared, settings_hwnd, "划词工具栏: Base64 已复制");
+                }
+            }
+            schedule_gc(settings_hwnd);
+        }),
+    ) {
+        shared.borrow_mut().active_selection = Some(win);
+    }
+}
+
+struct AppLuaHost {
+    shared: Rc<RefCell<SharedAppState>>,
+    settings_hwnd: HWND,
+}
+
+impl LuaHost for AppLuaHost {
+    fn notify(&mut self, msg: &str) {
+        show_toast(&self.shared, self.settings_hwnd, format!("[Lua] {msg}"));
+    }
+    fn show_qrcode(&mut self, text: &str) {
+        spawn_qr_popup(Rc::clone(&self.shared), self.settings_hwnd, text);
+    }
+    fn clipboard_get_text(&mut self) -> Option<String> {
+        get_clipboard_text().ok().flatten()
+    }
+    fn clipboard_set_text(&mut self, text: &str) {
+        let _ = set_clipboard_text(text);
+    }
+    fn shell_open(&mut self, target: &str) {
+        shell_open(target);
+    }
+    fn window_minimize(&mut self) {
+        let _ = Win32ActionExecutor.minimize_foreground_window();
+    }
+    fn window_toggle_maximized(&mut self) {
+        let _ = Win32ActionExecutor.toggle_maximize_foreground_window();
+    }
+    fn window_toggle_topmost(&mut self) {
+        let _ = Win32ActionExecutor.toggle_topmost_foreground_window();
+    }
+    fn window_close(&mut self) {
+        let _ = Win32ActionExecutor.close_foreground_window();
+    }
+    fn app_toggle_paused(&mut self) {
+        let mut s = self.shared.borrow_mut();
+        s.config.paused = !s.config.paused;
+        s.sync_hook_flags();
+        s.update_tray_tooltip();
+        s.save_config();
+    }
+}
+
+struct GestureOverlayDelegate {
+    shared: Rc<RefCell<SharedAppState>>,
+}
+
+impl WindowDelegate for GestureOverlayDelegate {
+    fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, size: Size, dpi_scale: f32) {
+        canvas.clear(Color::TRANSPARENT);
+
+        let state = self.shared.borrow();
+        if !state.recognizer.is_triggered() {
+            return;
+        }
+
+        let origin = state.virtual_rect.origin();
+        let pts: Vec<Point> = state
+            .recognizer
+            .points()
+            .iter()
+            .map(|p| Point::new((p.x - origin.x) / dpi_scale, (p.y - origin.y) / dpi_scale))
+            .collect();
+
+        if pts.len() >= 2 {
+            let trail_color = Color::from_hex(state.config.gesture.trail_color_hex);
+            let width = state.config.gesture.trail_width.max(1.5);
+            canvas.draw_polyline(&pts, trail_color.with_alpha(0.32), width * 2.8);
+            canvas.draw_polyline(&pts, trail_color, width);
+            if let Some(&last) = pts.last() {
+                canvas.fill_circle(last, width * 1.4, Color::WHITE);
+            }
+        }
+
+        if state.config.gesture.show_hud {
+            let arrows = state.recognizer.arrow_display();
+            if !arrows.is_empty() {
+                let matched = state.recognizer.match_binding(&state.config.gesture.bindings);
+                let hud_text = match matched {
+                    Some(b) => format!("{arrows}   {}", b.label),
+                    None => format!("{arrows}   (未绑定动作)"),
+                };
+                let pill_w = 280.0_f32.min(size.width - 40.0);
+                let pill_h = 54.0;
+                let pill = Rect::new(
+                    (size.width - pill_w) * 0.5,
+                    (size.height - pill_h) * 0.5 - 40.0,
+                    pill_w,
+                    pill_h,
+                );
+                canvas.fill_rounded_rect(
+                    pill,
+                    CornerRadius::uniform(14.0),
+                    Color::from_hex(0x0F172A).with_alpha(0.86),
+                );
+                canvas.stroke_rounded_rect(
+                    pill,
+                    CornerRadius::uniform(14.0),
+                    Color::from_hex(state.config.gesture.trail_color_hex).with_alpha(0.85),
+                    1.5,
+                );
+                canvas.draw_text(
+                    &hud_text,
+                    pill,
+                    &TextStyle {
+                        font_family: "Microsoft YaHei UI".into(),
+                        font_size: 18.0,
+                        weight: FontWeight::SemiBold,
+                        color: Color::WHITE,
+                        align: TextAlign::Center,
+                        outline: Some(TextOutline {
+                            color: Color::rgba(0.0, 0.0, 0.0, 0.7),
+                            width: 1.0,
+                        }),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
+    fn on_event(&mut self, _event: &Event, _size: Size, _ctx: &mut EventCtx) -> EventResponse {
+        EventResponse::IGNORED
+    }
+}
+
+struct KeyEchoOverlayDelegate {
+    shared: Rc<RefCell<SharedAppState>>,
+}
+
+impl WindowDelegate for KeyEchoOverlayDelegate {
+    fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, size: Size, _dpi_scale: f32) {
+        canvas.clear(Color::TRANSPARENT);
+
+        let now = Instant::now();
+        let items = self.shared.borrow().key_echo.visible_items(now);
+        if items.is_empty() {
+            return;
+        }
+
+        let style_base = TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 16.0,
+            weight: FontWeight::SemiBold,
+            color: Color::WHITE,
+            align: TextAlign::Center,
+            outline: Some(TextOutline {
+                color: Color::rgba(0.0, 0.0, 0.0, 0.8),
+                width: 1.2,
+            }),
+            ..Default::default()
+        };
+
+        let gap = 10.0;
+        let pad_x = 18.0;
+        let pill_h = 46.0;
+
+        let widths: Vec<f32> = items
+            .iter()
+            .map(|(text, _)| {
+                let m = canvas.measure_text(text, 340.0, &style_base);
+                (m.width + pad_x * 2.0).max(58.0)
+            })
+            .collect();
+        let total_w: f32 =
+            widths.iter().sum::<f32>() + gap * (items.len().saturating_sub(1) as f32);
+        let mut x = ((size.width - total_w) * 0.5).max(8.0);
+        let y = (size.height - pill_h) * 0.5;
+
+        for ((text, alpha), w) in items.iter().zip(widths.iter()) {
+            let rect = Rect::new(x, y, *w, pill_h);
+            canvas.fill_rounded_rect(
+                rect,
+                CornerRadius::uniform(12.0),
+                Color::from_hex(0x0F172A).with_alpha(0.86 * alpha),
+            );
+            canvas.stroke_rounded_rect(
+                rect,
+                CornerRadius::uniform(12.0),
+                Color::from_hex(0x38BDF8).with_alpha(0.75 * alpha),
+                1.4,
+            );
+            let mut st = style_base.clone();
+            st.color = Color::WHITE.with_alpha(*alpha);
+            if let Some(ref mut out) = st.outline {
+                out.color = out.color.with_alpha(0.8 * alpha);
+            }
+            canvas.draw_text(text, rect, &st);
+            x += *w + gap;
+        }
+    }
+
+    fn on_event(&mut self, _event: &Event, _size: Size, _ctx: &mut EventCtx) -> EventResponse {
+        EventResponse::IGNORED
+    }
+
+    fn on_timer(&mut self, hwnd: HWND, timer_id: usize) -> bool {
+        if timer_id != TIMER_KEY_ECHO {
+            return false;
+        }
+        let alive = self.shared.borrow_mut().key_echo.tick(Instant::now());
+        if !alive {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_KEY_ECHO);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            return false;
+        }
+        true
+    }
+}
+
+struct FindMouseOverlayDelegate {
+    shared: Rc<RefCell<SharedAppState>>,
+}
+
+impl WindowDelegate for FindMouseOverlayDelegate {
+    fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, _size: Size, dpi_scale: f32) {
+        canvas.clear(Color::TRANSPARENT);
+
+        let now = Instant::now();
+        let (origin, progress_opt) = {
+            let mut s = self.shared.borrow_mut();
+            (s.virtual_rect.origin(), s.find_mouse.progress(now))
+        };
+
+        let Some((cursor, p)) = progress_opt else {
+            return;
+        };
+
+        let center = Point::new(
+            (cursor.x - origin.x) / dpi_scale,
+            (cursor.y - origin.y) / dpi_scale,
+        );
+
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let fade = if p < 0.7 {
+            1.0
+        } else {
+            ((1.0 - p) / 0.3).clamp(0.0, 1.0)
+        };
+
+        let outer_r = 24.0 + ease * 115.0;
+        let inner_r = 92.0 - ease * 64.0;
+        let accent = Color::from_hex(0x38BDF8);
+
+        canvas.fill_circle(center, inner_r.max(18.0), accent.with_alpha(0.14 * fade));
+        canvas.stroke_circle(center, outer_r, accent.with_alpha(0.65 * fade), 3.5);
+        canvas.stroke_circle(
+            center,
+            inner_r.max(18.0),
+            Color::WHITE.with_alpha(0.92 * fade),
+            2.6,
+        );
+        let tick = 10.0;
+        let gap = 6.0;
+        let c = Color::from_hex(0xFACC15).with_alpha(0.95 * fade);
+        canvas.draw_line(
+            Point::new(center.x - gap - tick, center.y),
+            Point::new(center.x - gap, center.y),
+            c,
+            2.0,
+        );
+        canvas.draw_line(
+            Point::new(center.x + gap, center.y),
+            Point::new(center.x + gap + tick, center.y),
+            c,
+            2.0,
+        );
+        canvas.draw_line(
+            Point::new(center.x, center.y - gap - tick),
+            Point::new(center.x, center.y - gap),
+            c,
+            2.0,
+        );
+        canvas.draw_line(
+            Point::new(center.x, center.y + gap),
+            Point::new(center.x, center.y + gap + tick),
+            c,
+            2.0,
+        );
+    }
+
+    fn on_event(&mut self, _event: &Event, _size: Size, _ctx: &mut EventCtx) -> EventResponse {
+        EventResponse::IGNORED
+    }
+
+    fn on_timer(&mut self, hwnd: HWND, timer_id: usize) -> bool {
+        if timer_id != TIMER_FIND_MOUSE {
+            return false;
+        }
+        let active = self
+            .shared
+            .borrow_mut()
+            .find_mouse
+            .progress(Instant::now())
+            .is_some();
+        if !active {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_FIND_MOUSE);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Gestures,
+    History,
+    Rack,
+    Monitor,
+}
+
+struct MonitorTabRects {
+    btn_toggle: Rect,
+    btn_layout: Rect,
+    cards: [Rect; 4],
+    opts: [Rect; 4],
+}
+
+fn build_monitor_tab_rects(area: Rect) -> MonitorTabRects {
+    let x = area.x + 16.0;
+    let w = area.width - 32.0;
+    let hero_y = area.y + 52.0;
+    let btn_toggle = Rect::new(x, hero_y, (w - 154.0).max(200.0), 40.0);
+    let btn_layout = Rect::new(btn_toggle.right() + 10.0, hero_y, 144.0, 40.0);
+
+    let grid_y = hero_y + 52.0;
+    let gap = 12.0;
+    let cw = (w - gap) * 0.5;
+    let ch = 164.0;
+    let cards = [
+        Rect::new(x, grid_y, cw, ch),
+        Rect::new(x + cw + gap, grid_y, cw, ch),
+        Rect::new(x, grid_y + ch + gap, cw, ch),
+        Rect::new(x + cw + gap, grid_y + ch + gap, cw, ch),
+    ];
+
+    let opt_y = grid_y + ch * 2.0 + gap + 14.0;
+    let opt_gap = 8.0;
+    let ow = (w - opt_gap * 3.0) / 4.0;
+    let oh = 44.0;
+    let opts = [
+        Rect::new(x, opt_y, ow, oh),
+        Rect::new(x + ow + opt_gap, opt_y, ow, oh),
+        Rect::new(x + (ow + opt_gap) * 2.0, opt_y, ow, oh),
+        Rect::new(x + (ow + opt_gap) * 3.0, opt_y, ow, oh),
+    ];
+
+    MonitorTabRects {
+        btn_toggle,
+        btn_layout,
+        cards,
+        opts,
+    }
+}
+
+fn paint_chart_backdrop(
+    canvas: &mut D2DCanvas<'_>,
+    chart_r: Rect,
+    chart_bg: Color,
+    grid_col: Color,
+    top_label: &str,
+    legend_right: &str,
+    text_muted: Color,
+) {
+    canvas.fill_rounded_rect(chart_r, CornerRadius::uniform(7.0), chart_bg);
+    let mid_y = chart_r.y + chart_r.height * 0.5;
+    canvas.draw_line(
+        Point::new(chart_r.x + 6.0, mid_y),
+        Point::new(chart_r.right() - 6.0, mid_y),
+        grid_col,
+        0.8,
+    );
+    canvas.draw_text(
+        top_label,
+        Rect::new(chart_r.x + 6.0, chart_r.y + 3.0, 90.0, 14.0),
+        &TextStyle {
+            font_family: "Consolas".into(),
+            font_size: 9.2,
+            color: text_muted.with_alpha(0.75),
+            ..Default::default()
+        },
+    );
+    if !legend_right.is_empty() {
+        canvas.draw_text(
+            legend_right,
+            Rect::new(chart_r.right() - 140.0, chart_r.y + 3.0, 134.0, 14.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 9.2,
+                color: text_muted.with_alpha(0.80),
+                align: TextAlign::Trailing,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_monitor_settings(
+    canvas: &mut D2DCanvas<'_>,
+    area: Rect,
+    st: &MonitorSharedState,
+    cursor_pos: Option<Point>,
+    dark: bool,
+    row_bg: Color,
+    border: Color,
+    text_primary: Color,
+    text_muted: Color,
+) {
+    let mr = build_monitor_tab_rects(area);
+    let accent = Color::from_hex(0x0284C7);
+    let accent_hi = Color::from_hex(0x38BDF8);
+    let snap = &st.latest;
+
+    // 1. Hero Toggle + Layout Switch Row
+    let tog_hov = cursor_pos.is_some_and(|p| mr.btn_toggle.contains(p));
+    canvas.fill_rounded_rect(
+        mr.btn_toggle,
+        CornerRadius::uniform(10.0),
+        if st.config.enabled {
+            if tog_hov {
+                Color::from_hex(0x047857)
+            } else {
+                Color::from_hex(0x059669)
+            }
+        } else if tog_hov {
+            Color::from_hex(0x0369A1)
+        } else {
+            accent
+        },
+    );
+    canvas.draw_text(
+        if st.config.enabled {
+            "悬浮硬件监控运行中 · 点击隐藏 (Ctrl+Alt+M)"
+        } else {
+            "立即显示桌面硬件监控悬浮窗 (Ctrl+Alt+M)"
+        },
+        mr.btn_toggle,
+        &TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 12.8,
+            weight: FontWeight::Bold,
+            color: Color::WHITE,
+            align: TextAlign::Center,
+            ..Default::default()
+        },
+    );
+
+    let lay_hov = cursor_pos.is_some_and(|p| mr.btn_layout.contains(p));
+    canvas.fill_rounded_rect(
+        mr.btn_layout,
+        CornerRadius::uniform(10.0),
+        if lay_hov {
+            accent.with_alpha(0.24)
+        } else {
+            row_bg
+        },
+    );
+    canvas.stroke_rounded_rect(
+        mr.btn_layout,
+        CornerRadius::uniform(10.0),
+        accent_hi.with_alpha(0.65),
+        1.0,
+    );
+    canvas.draw_text(
+        if st.config.compact_mode {
+            "切换：精致仪表卡"
+        } else {
+            "切换：紧凑悬浮条"
+        },
+        mr.btn_layout,
+        &TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 12.0,
+            weight: FontWeight::SemiBold,
+            color: accent_hi,
+            align: TextAlign::Center,
+            ..Default::default()
+        },
+    );
+
+    let chart_bg = if dark {
+        Color::from_hex(0x020617).with_alpha(0.55)
+    } else {
+        Color::from_hex(0xE2E8F0).with_alpha(0.65)
+    };
+
+    // Card 0: RAM Usage + Sparkline
+    {
+        let rc = mr.cards[0];
+        let col = load_color(snap.ram_usage_pct);
+        canvas.fill_rounded_rect(rc, CornerRadius::uniform(11.0), row_bg);
+        canvas.stroke_rounded_rect(rc, CornerRadius::uniform(11.0), border.with_alpha(0.65), 1.0);
+        canvas.draw_text(
+            "内存占用 (RAM)",
+            Rect::new(rc.x + 14.0, rc.y + 10.0, 150.0, 20.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 12.0,
+                weight: FontWeight::SemiBold,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            &if snap.ram_total_bytes > 0 {
+                format_gb_pair(snap.ram_used_bytes, snap.ram_total_bytes)
+            } else {
+                "--".into()
+            },
+            Rect::new(rc.right() - 146.0, rc.y + 9.0, 132.0, 24.0),
+            &TextStyle {
+                font_family: "Consolas".into(),
+                font_size: 16.0,
+                weight: FontWeight::Bold,
+                color: col,
+                align: TextAlign::Trailing,
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            &format!("使用 / 总计  ·  当前占用率 {:.1}%", snap.ram_usage_pct),
+            Rect::new(rc.x + 14.0, rc.y + 34.0, rc.width - 28.0, 18.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.8,
+                color: text_primary,
+                ..Default::default()
+            },
+        );
+        let chart_r = Rect::new(rc.x + 12.0, rc.y + 60.0, rc.width - 24.0, rc.height - 72.0);
+        paint_chart_backdrop(
+            canvas,
+            chart_r,
+            chart_bg,
+            border.with_alpha(0.35),
+            "100%",
+            "60s 内存趋势",
+            text_muted,
+        );
+        paint_sparkline(canvas, chart_r.inset(zui_core::EdgeInsets::all(6.0)), &st.history_ram, 100.0, col);
+    }
+
+    // Card 1: GPU VRAM Usage + Sparkline
+    {
+        let rc = mr.cards[1];
+        let col = if snap.vram_usage_pct >= 85.0 {
+            Color::from_hex(0xEF4444)
+        } else if snap.vram_usage_pct >= 70.0 {
+            Color::from_hex(0xF59E0B)
+        } else {
+            Color::from_hex(0xA855F7)
+        };
+        canvas.fill_rounded_rect(rc, CornerRadius::uniform(11.0), row_bg);
+        canvas.stroke_rounded_rect(rc, CornerRadius::uniform(11.0), border.with_alpha(0.65), 1.0);
+        canvas.draw_text(
+            "显存占用 (VRAM)",
+            Rect::new(rc.x + 14.0, rc.y + 10.0, 150.0, 20.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 12.0,
+                weight: FontWeight::SemiBold,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            &if snap.vram_total_bytes > 0 {
+                format_gb_pair(snap.vram_used_bytes, snap.vram_total_bytes)
+            } else {
+                "--".into()
+            },
+            Rect::new(rc.right() - 146.0, rc.y + 9.0, 132.0, 24.0),
+            &TextStyle {
+                font_family: "Consolas".into(),
+                font_size: 16.0,
+                weight: FontWeight::Bold,
+                color: col,
+                align: TextAlign::Trailing,
+                ..Default::default()
+            },
+        );
+        let gpu_line = if snap.vram_total_bytes > 0 {
+            format!(
+                "{} · 占用率 {:.1}%",
+                if snap.gpu_name.is_empty() {
+                    "GPU"
+                } else {
+                    &snap.gpu_name
+                },
+                snap.vram_usage_pct
+            )
+        } else {
+            "未检测到独立显存传感器".into()
+        };
+        canvas.draw_text(
+            &gpu_line,
+            Rect::new(rc.x + 14.0, rc.y + 34.0, rc.width - 28.0, 18.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.8,
+                color: text_primary,
+                ..Default::default()
+            },
+        );
+        let chart_r = Rect::new(rc.x + 12.0, rc.y + 60.0, rc.width - 24.0, rc.height - 72.0);
+        paint_chart_backdrop(
+            canvas,
+            chart_r,
+            chart_bg,
+            border.with_alpha(0.35),
+            "100%",
+            "60s 显存趋势",
+            text_muted,
+        );
+        paint_sparkline(canvas, chart_r.inset(zui_core::EdgeInsets::all(6.0)), &st.history_vram, 100.0, col);
+    }
+
+    // Card 2: Network Download & Upload Speed + Dual Sparkline
+    {
+        let rc = mr.cards[2];
+        canvas.fill_rounded_rect(rc, CornerRadius::uniform(11.0), row_bg);
+        canvas.stroke_rounded_rect(rc, CornerRadius::uniform(11.0), border.with_alpha(0.65), 1.0);
+        canvas.draw_text(
+            "网络实时速度",
+            Rect::new(rc.x + 14.0, rc.y + 10.0, 150.0, 20.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 12.0,
+                weight: FontWeight::SemiBold,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            &format!("↓ 下载  {}", format_net_speed(snap.net_down_bps)),
+            Rect::new(rc.x + 14.0, rc.y + 34.0, rc.width * 0.5, 20.0),
+            &TextStyle {
+                font_family: "Consolas".into(),
+                font_size: 12.2,
+                weight: FontWeight::Bold,
+                color: Color::from_hex(0x10B981),
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            &format!("↑ 上传  {}", format_net_speed(snap.net_up_bps)),
+            Rect::new(rc.x + rc.width * 0.48, rc.y + 34.0, rc.width * 0.5 - 12.0, 20.0),
+            &TextStyle {
+                font_family: "Consolas".into(),
+                font_size: 12.2,
+                weight: FontWeight::Bold,
+                color: Color::from_hex(0x38BDF8),
+                align: TextAlign::Trailing,
+                ..Default::default()
+            },
+        );
+        let chart_r = Rect::new(rc.x + 12.0, rc.y + 60.0, rc.width - 24.0, rc.height - 72.0);
+        let max_net = st
+            .history_down_kbs
+            .iter()
+            .chain(st.history_up_kbs.iter())
+            .copied()
+            .fold(64.0_f32, f32::max);
+        paint_chart_backdrop(
+            canvas,
+            chart_r,
+            chart_bg,
+            border.with_alpha(0.35),
+            &format_net_speed(max_net as f64 * 1024.0),
+            "绿:下载  蓝:上传",
+            text_muted,
+        );
+        paint_sparkline(
+            canvas,
+            chart_r.inset(zui_core::EdgeInsets::all(6.0)),
+            &st.history_down_kbs,
+            max_net,
+            Color::from_hex(0x10B981),
+        );
+        paint_sparkline(
+            canvas,
+            chart_r.inset(zui_core::EdgeInsets::all(6.0)),
+            &st.history_up_kbs,
+            max_net,
+            Color::from_hex(0x38BDF8),
+        );
+    }
+
+    // Card 3: CPU & GPU Temperatures + Dual Thermal Sparkline
+    {
+        let rc = mr.cards[3];
+        let cpu_col = temp_color(snap.cpu_temp_c);
+        let gpu_col = temp_color(snap.gpu_temp_c);
+        canvas.fill_rounded_rect(rc, CornerRadius::uniform(11.0), row_bg);
+        canvas.stroke_rounded_rect(rc, CornerRadius::uniform(11.0), border.with_alpha(0.65), 1.0);
+        canvas.draw_text(
+            "CPU / GPU 温度",
+            Rect::new(rc.x + 14.0, rc.y + 10.0, 150.0, 20.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 12.0,
+                weight: FontWeight::SemiBold,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+        let cpu_tag = if snap.cpu_temp_source.is_empty() {
+            format!("CPU {} ({:.0}%)", format_temp_short(snap.cpu_temp_c), snap.cpu_usage_pct)
+        } else {
+            format!(
+                "CPU {} ({})",
+                format_temp_short(snap.cpu_temp_c),
+                snap.cpu_temp_source
+            )
+        };
+        let gpu_tag = match snap.gpu_usage_pct {
+            Some(u) => format!("GPU {} ({u:.0}%)", format_temp_short(snap.gpu_temp_c)),
+            None => format!("GPU {}", format_temp_short(snap.gpu_temp_c)),
+        };
+        canvas.draw_text(
+            &cpu_tag,
+            Rect::new(rc.x + 14.0, rc.y + 34.0, rc.width * 0.52, 20.0),
+            &TextStyle {
+                font_family: "Consolas".into(),
+                font_size: 12.5,
+                weight: FontWeight::Bold,
+                color: cpu_col,
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            &gpu_tag,
+            Rect::new(rc.x + rc.width * 0.50, rc.y + 34.0, rc.width * 0.50 - 12.0, 20.0),
+            &TextStyle {
+                font_family: "Consolas".into(),
+                font_size: 12.5,
+                weight: FontWeight::Bold,
+                color: gpu_col,
+                align: TextAlign::Trailing,
+                ..Default::default()
+            },
+        );
+        let chart_r = Rect::new(rc.x + 12.0, rc.y + 60.0, rc.width - 24.0, rc.height - 72.0);
+        paint_chart_backdrop(
+            canvas,
+            chart_r,
+            chart_bg,
+            border.with_alpha(0.35),
+            "105°C",
+            "橙:CPU  蓝:GPU",
+            text_muted,
+        );
+        paint_sparkline(
+            canvas,
+            chart_r.inset(zui_core::EdgeInsets::all(6.0)),
+            &st.history_cpu_temp,
+            105.0,
+            Color::from_hex(0xF59E0B),
+        );
+        paint_sparkline(
+            canvas,
+            chart_r.inset(zui_core::EdgeInsets::all(6.0)),
+            &st.history_gpu_temp,
+            105.0,
+            Color::from_hex(0x38BDF8),
+        );
+    }
+
+    // Bottom 4 quick option cards: Click-through, Exclude from capture, Opacity, Reset Position
+    let op_label = format!("透明度 {:.0}%", st.config.opacity * 100.0);
+    let opts_meta: [(&str, &str, bool); 4] = [
+        (
+            "鼠标穿透",
+            if st.config.click_through { "已开启" } else { "关闭 · 可拖拽" },
+            st.config.click_through,
+        ),
+        (
+            "截图隐藏",
+            if st.config.exclude_from_capture { "截屏不入画" } else { "截屏时可见" },
+            st.config.exclude_from_capture,
+        ),
+        (
+            &op_label,
+            "点击或滚轮调节",
+            false,
+        ),
+        (
+            "重置位置",
+            "归位至右下角",
+            false,
+        ),
+    ];
+    for (i, (title, sub, active)) in opts_meta.iter().enumerate() {
+        let rc = mr.opts[i];
+        let hov = cursor_pos.is_some_and(|p| rc.contains(p));
+        canvas.fill_rounded_rect(rc, CornerRadius::uniform(9.0), row_bg);
+        canvas.stroke_rounded_rect(
+            rc,
+            CornerRadius::uniform(9.0),
+            if hov {
+                accent_hi
+            } else if *active && i < 2 {
+                Color::from_hex(0x10B981).with_alpha(0.6)
+            } else {
+                border.with_alpha(0.6)
+            },
+            1.0,
+        );
+        canvas.draw_text(
+            title,
+            Rect::new(rc.x + 12.0, rc.y + 6.0, rc.width - 24.0, 17.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 11.8,
+                weight: FontWeight::SemiBold,
+                color: text_primary,
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            sub,
+            Rect::new(rc.x + 12.0, rc.y + 23.0, rc.width - 24.0, 15.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.0,
+                color: if *active && i < 2 {
+                    Color::from_hex(0x10B981)
+                } else {
+                    text_muted
+                },
+                ..Default::default()
+            },
+        );
+    }
+}
+
+struct RackTabRects {
+    btn_toggle: Rect,
+    btn_clear: Rect,
+    toggles: [Rect; 4],
+    themes: [Rect; 4],
+    sizes: [Rect; 3],
+    modes: [Rect; 3],
+}
+
+fn build_rack_tab_rects(area: Rect) -> RackTabRects {
+    let x = area.x + 16.0;
+    let w = area.width - 32.0;
+
+    let hero_y = area.y + 52.0;
+    let btn_toggle = Rect::new(x, hero_y, (w - 128.0).max(200.0), 40.0);
+    let btn_clear = Rect::new(btn_toggle.right() + 10.0, hero_y, 118.0, 40.0);
+
+    let tg_y = hero_y + 52.0;
+    let tg_gap = 10.0;
+    let tg_w = (w - tg_gap) * 0.5;
+    let tg_h = 46.0;
+    let toggles = [
+        Rect::new(x, tg_y, tg_w, tg_h),
+        Rect::new(x + tg_w + tg_gap, tg_y, tg_w, tg_h),
+        Rect::new(x, tg_y + tg_h + 8.0, tg_w, tg_h),
+        Rect::new(x + tg_w + tg_gap, tg_y + tg_h + 8.0, tg_w, tg_h),
+    ];
+
+    let th_y = tg_y + tg_h * 2.0 + 36.0;
+    let th_gap = 10.0;
+    let th_w = (w - th_gap * 3.0) / 4.0;
+    let th_h = 84.0;
+    let themes = [
+        Rect::new(x, th_y, th_w, th_h),
+        Rect::new(x + (th_w + th_gap), th_y, th_w, th_h),
+        Rect::new(x + (th_w + th_gap) * 2.0, th_y, th_w, th_h),
+        Rect::new(x + (th_w + th_gap) * 3.0, th_y, th_w, th_h),
+    ];
+
+    let sz_y = th_y + th_h + 34.0;
+    let sz_gap = 10.0;
+    let sz_w = (w - sz_gap * 2.0) / 3.0;
+    let sz_h = 34.0;
+    let sizes = [
+        Rect::new(x, sz_y, sz_w, sz_h),
+        Rect::new(x + sz_w + sz_gap, sz_y, sz_w, sz_h),
+        Rect::new(x + (sz_w + sz_gap) * 2.0, sz_y, sz_w, sz_h),
+    ];
+
+    let md_y = sz_y + sz_h + 34.0;
+    let modes = [
+        Rect::new(x, md_y, sz_w, sz_h),
+        Rect::new(x + sz_w + sz_gap, md_y, sz_w, sz_h),
+        Rect::new(x + (sz_w + sz_gap) * 2.0, md_y, sz_w, sz_h),
+    ];
+
+    RackTabRects {
+        btn_toggle,
+        btn_clear,
+        toggles,
+        themes,
+        sizes,
+        modes,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_rack_settings(
+    canvas: &mut D2DCanvas<'_>,
+    area: Rect,
+    cfg: &aitiy_config::RackConfig,
+    expanded: bool,
+    item_count: usize,
+    cursor_pos: Option<Point>,
+    dark: bool,
+    row_bg: Color,
+    border: Color,
+    text_primary: Color,
+    text_muted: Color,
+) {
+    let rr = build_rack_tab_rects(area);
+    let accent = Color::from_hex(0x0284C7);
+    let accent_hi = Color::from_hex(0x38BDF8);
+
+    // 1. Hero action row: Toggle Rack + Clear Rack
+    let tog_hov = cursor_pos.is_some_and(|p| rr.btn_toggle.contains(p));
+    canvas.fill_rounded_rect(
+        rr.btn_toggle,
+        CornerRadius::uniform(10.0),
+        if tog_hov {
+            Color::from_hex(0x0369A1)
+        } else {
+            accent
+        },
+    );
+    canvas.draw_text(
+        &format!(
+            "{}悬浮晾衣架 (Ctrl+Alt+R)  ·  当前挂有 {} 张卡片",
+            if expanded { "收起" } else { "立即展开" },
+            item_count
+        ),
+        rr.btn_toggle,
+        &TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 13.0,
+            weight: FontWeight::Bold,
+            color: Color::WHITE,
+            align: TextAlign::Center,
+            ..Default::default()
+        },
+    );
+
+    let clr_hov = cursor_pos.is_some_and(|p| rr.btn_clear.contains(p));
+    canvas.fill_rounded_rect(
+        rr.btn_clear,
+        CornerRadius::uniform(10.0),
+        if clr_hov {
+            Color::from_hex(0xDC2626)
+        } else {
+            Color::from_hex(0xEF4444).with_alpha(if dark { 0.24 } else { 0.14 })
+        },
+    );
+    canvas.stroke_rounded_rect(
+        rr.btn_clear,
+        CornerRadius::uniform(10.0),
+        Color::from_hex(0xEF4444).with_alpha(0.55),
+        1.0,
+    );
+    canvas.draw_text(
+        "清空绳上卡片",
+        rr.btn_clear,
+        &TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 12.0,
+            weight: FontWeight::SemiBold,
+            color: if clr_hov {
+                Color::WHITE
+            } else {
+                Color::from_hex(0xEF4444)
+            },
+            align: TextAlign::Center,
+            ..Default::default()
+        },
+    );
+
+    // 2. 2x2 Switch cards
+    let toggle_items = [
+        ("启用悬浮晾衣架", "按住 Ctrl + 鼠标移至屏幕顶部或热键呼出", cfg.enabled),
+        ("截图完成后自动上绳", "截图 / 长图 / 贴图自动夹上晾衣绳", cfg.auto_capture),
+        ("显示左侧信封", "点击信封快速写彩色便利贴上绳", !cfg.hide_envelope),
+        ("显示右侧收纳篮", "点击收纳篮打开历史与剪贴板画廊", !cfg.hide_basket),
+    ];
+    for (idx, (title, sub, on)) in toggle_items.iter().enumerate() {
+        let rc = rr.toggles[idx];
+        let hov = cursor_pos.is_some_and(|p| rc.contains(p));
+        canvas.fill_rounded_rect(rc, CornerRadius::uniform(9.0), row_bg);
+        canvas.stroke_rounded_rect(
+            rc,
+            CornerRadius::uniform(9.0),
+            if hov { accent_hi } else { border.with_alpha(0.6) },
+            1.0,
+        );
+        canvas.draw_text(
+            title,
+            Rect::new(rc.x + 12.0, rc.y + 7.0, rc.width - 66.0, 18.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 12.2,
+                weight: FontWeight::SemiBold,
+                color: text_primary,
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            sub,
+            Rect::new(rc.x + 12.0, rc.y + 25.0, rc.width - 66.0, 16.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.2,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+        let pill = Rect::new(rc.right() - 48.0, rc.y + 13.0, 36.0, 20.0);
+        canvas.fill_rounded_rect(
+            pill,
+            CornerRadius::uniform(10.0),
+            if *on {
+                Color::from_hex(0x10B981)
+            } else {
+                Color::from_hex(0x64748B).with_alpha(0.55)
+            },
+        );
+        let kx = if *on { pill.right() - 10.0 } else { pill.x + 10.0 };
+        canvas.fill_circle(Point::new(kx, pill.y + 10.0), 7.5, Color::WHITE);
+    }
+
+    // 3. 4 Curated Material Themes with live miniature clothesline swatches
+    canvas.draw_text(
+        "外观主题 (4 套精选材质配色)",
+        Rect::new(area.x + 16.0, rr.themes[0].y - 22.0, 320.0, 18.0),
+        &TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 11.8,
+            weight: FontWeight::Bold,
+            color: text_muted,
+            ..Default::default()
+        },
+    );
+    let themes_meta: [(&str, &str, u32, u32, u32, u32); 4] = [
+        ("银灰", "金属丝网", 0xE2E8F0, 0xAEB8C4, 0xF7F1E8, 0x94A3B8),
+        ("奶白", "温润奶油", 0xFAF7F2, 0xE8E1D5, 0xFBF8F3, 0xEFE9DF),
+        ("木棉", "暖木藤编", 0xF5EFE6, 0xD6B083, 0xECD4B4, 0xDDA96F),
+        ("深沉", "暗夜磨砂", 0x1E293B, 0x64748B, 0x475569, 0x374151),
+    ];
+    for (i, (name, desc, bg_hex, rope_hex, card_hex, bsk_hex)) in themes_meta.iter().enumerate() {
+        let rc = rr.themes[i];
+        let active = cfg.theme == i as u8;
+        let hov = cursor_pos.is_some_and(|p| rc.contains(p));
+        canvas.fill_rounded_rect(rc, CornerRadius::uniform(10.0), row_bg);
+        canvas.stroke_rounded_rect(
+            rc,
+            CornerRadius::uniform(10.0),
+            if active {
+                accent_hi
+            } else if hov {
+                accent_hi.with_alpha(0.55)
+            } else {
+                border.with_alpha(0.6)
+            },
+            if active { 2.0 } else { 1.0 },
+        );
+        // Miniature clothesline preview banner
+        let prev = Rect::new(rc.x + 8.0, rc.y + 8.0, rc.width - 16.0, 36.0);
+        canvas.fill_rounded_rect(prev, CornerRadius::uniform(6.0), Color::from_hex(*bg_hex));
+        canvas.draw_line(
+            Point::new(prev.x + 4.0, prev.y + 10.0),
+            Point::new(prev.right() - 4.0, prev.y + 10.0),
+            Color::from_hex(*rope_hex),
+            2.2,
+        );
+        // Mini envelope + card + basket
+        canvas.fill_rounded_rect(
+            Rect::new(prev.x + 8.0, prev.y + 13.0, 16.0, 16.0),
+            CornerRadius::uniform(2.0),
+            Color::from_hex(*card_hex),
+        );
+        canvas.fill_rounded_rect(
+            Rect::new(prev.x + prev.width * 0.5 - 12.0, prev.y + 12.0, 24.0, 18.0),
+            CornerRadius::uniform(2.5),
+            Color::from_hex(*card_hex),
+        );
+        canvas.fill_rounded_rect(
+            Rect::new(prev.right() - 24.0, prev.y + 13.0, 16.0, 16.0),
+            CornerRadius::uniform(3.0),
+            Color::from_hex(*bsk_hex),
+        );
+        canvas.draw_text(
+            name,
+            Rect::new(rc.x + 8.0, rc.y + 48.0, rc.width - 16.0, 17.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 12.2,
+                weight: FontWeight::Bold,
+                color: if active { accent_hi } else { text_primary },
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            desc,
+            Rect::new(rc.x + 8.0, rc.y + 64.0, rc.width - 16.0, 15.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.0,
+                color: text_muted,
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+    }
+
+    // 4. Size selector
+    canvas.draw_text(
+        "晾衣架尺寸",
+        Rect::new(area.x + 16.0, rr.sizes[0].y - 21.0, 200.0, 18.0),
+        &TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 11.8,
+            weight: FontWeight::Bold,
+            color: text_muted,
+            ..Default::default()
+        },
+    );
+    for (i, lbl) in ["小 (80%)", "中 (100% 推荐)", "大 (118%)"].iter().enumerate() {
+        let rc = rr.sizes[i];
+        let active = cfg.size == i as u8;
+        let hov = cursor_pos.is_some_and(|p| rc.contains(p));
+        canvas.fill_rounded_rect(
+            rc,
+            CornerRadius::uniform(8.0),
+            if active {
+                accent
+            } else if hov {
+                accent.with_alpha(0.18)
+            } else {
+                row_bg
+            },
+        );
+        canvas.stroke_rounded_rect(
+            rc,
+            CornerRadius::uniform(8.0),
+            if active { accent_hi } else { border.with_alpha(0.6) },
+            1.0,
+        );
+        canvas.draw_text(
+            lbl,
+            rc,
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 12.0,
+                weight: if active {
+                    FontWeight::Bold
+                } else {
+                    FontWeight::Medium
+                },
+                color: if active { Color::WHITE } else { text_primary },
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+    }
+
+    // 5. Display mode selector
+    canvas.draw_text(
+        "呼出与显示方式",
+        Rect::new(area.x + 16.0, rr.modes[0].y - 21.0, 240.0, 18.0),
+        &TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 11.8,
+            weight: FontWeight::Bold,
+            color: text_muted,
+            ..Default::default()
+        },
+    );
+    for (i, lbl) in [
+        "按住 Ctrl + 屏幕顶部触发",
+        "常驻屏幕顶部显示",
+        "仅快捷键 Ctrl+Alt+R",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rc = rr.modes[i];
+        let active = cfg.display_mode == i as u8;
+        let hov = cursor_pos.is_some_and(|p| rc.contains(p));
+        canvas.fill_rounded_rect(
+            rc,
+            CornerRadius::uniform(8.0),
+            if active {
+                accent
+            } else if hov {
+                accent.with_alpha(0.18)
+            } else {
+                row_bg
+            },
+        );
+        canvas.stroke_rounded_rect(
+            rc,
+            CornerRadius::uniform(8.0),
+            if active { accent_hi } else { border.with_alpha(0.6) },
+            1.0,
+        );
+        canvas.draw_text(
+            lbl,
+            rc,
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 11.6,
+                weight: if active {
+                    FontWeight::Bold
+                } else {
+                    FontWeight::Medium
+                },
+                color: if active { Color::WHITE } else { text_primary },
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+    }
+
+    // 6. Compact interaction guide footer
+    let foot = Rect::new(
+        area.x + 16.0,
+        rr.modes[0].bottom() + 18.0,
+        area.width - 32.0,
+        (area.bottom() - rr.modes[0].bottom() - 32.0).max(58.0),
+    );
+    canvas.fill_rounded_rect(foot, CornerRadius::uniform(9.0), row_bg);
+    canvas.stroke_rounded_rect(foot, CornerRadius::uniform(9.0), border.with_alpha(0.55), 1.0);
+    canvas.draw_text(
+        "交互说明：  单击卡片即刻复制并弹出「复制成功」  ·  双击截图置顶贴图 / 双击便签编辑\n横向拖拽卡片让位排序  ·  向下拖出晾衣绳直接贴图  ·  滚轮横向滚动  ·  右键更多批量取下与主题切换",
+        Rect::new(foot.x + 14.0, foot.y + 10.0, foot.width - 28.0, foot.height - 16.0),
+        &TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 11.2,
+            color: text_muted,
+            top_aligned: true,
+            ..Default::default()
+        },
+    );
+}
+
+struct SettingsWindowDelegate {
+    shared: Rc<RefCell<SharedAppState>>,
+    hook_rx: mpsc::Receiver<HookInputMessage>,
+    bg_rx: mpsc::Receiver<BgCompletion>,
+    gesture_win: Rc<Win32Window>,
+    keyecho_win: Rc<Win32Window>,
+    find_mouse_win: Rc<Win32Window>,
+    self_hwnd: Rc<RefCell<HWND>>,
+    right_tab: RightTab,
+    history_category: HistoryCategory,
+    history_only_pinned: bool,
+    history_page: usize,
+    cursor_pos: Option<Point>,
+    sw_gesture: Switch,
+    sw_keyecho: Switch,
+    sw_findmouse: Switch,
+    sw_paused: Switch,
+    sw_autostart: Switch,
+    btn_screenshot: Button,
+    btn_lua_demo: Button,
+    btn_remote_host: Button,
+    btn_test_find: Button,
+    btn_theme: Button,
+    btn_quit: Button,
+    btn_min: Button,
+    btn_close: Button,
+}
+
+impl SettingsWindowDelegate {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        shared: Rc<RefCell<SharedAppState>>,
+        hook_rx: mpsc::Receiver<HookInputMessage>,
+        bg_rx: mpsc::Receiver<BgCompletion>,
+        gesture_win: Rc<Win32Window>,
+        keyecho_win: Rc<Win32Window>,
+        find_mouse_win: Rc<Win32Window>,
+        self_hwnd: Rc<RefCell<HWND>>,
+    ) -> Self {
+        let (gesture_on, keyecho_on, findmouse_on, paused) = {
+            let s = shared.borrow();
+            (
+                s.config.gesture.enabled,
+                s.config.key_echo_enabled,
+                s.config.find_mouse_enabled,
+                s.config.paused,
+            )
+        };
+        let blue = Color::from_hex(0x3B82F6);
+        let green = Color::from_hex(0x10B981);
+        let cyan = Color::from_hex(0x06B6D4);
+        let amber = Color::from_hex(0xF59E0B);
+        let muted = Color::from_hex(0x475569);
+        Self {
+            shared,
+            hook_rx,
+            bg_rx,
+            gesture_win,
+            keyecho_win,
+            find_mouse_win,
+            self_hwnd,
+            right_tab: RightTab::History,
+            history_category: HistoryCategory::All,
+            history_only_pinned: false,
+            history_page: 0,
+            cursor_pos: None,
+            sw_gesture: Switch::new(gesture_on, blue, muted),
+            sw_keyecho: Switch::new(keyecho_on, green, muted),
+            sw_findmouse: Switch::new(findmouse_on, cyan, muted),
+            sw_paused: Switch::new(paused, amber, muted),
+            sw_autostart: Switch::new(is_autostart_enabled(), Color::from_hex(0x8B5CF6), muted),
+            btn_screenshot: Button::new(
+                "屏幕截图 & 滚动长图",
+                Color::from_hex(0x0F172A),
+                Color::from_hex(0x1E293B),
+                Color::WHITE,
+            )
+            .with_icon(IconKind::Camera)
+            .with_icon_badge(Color::from_hex(0x059669))
+            .with_subtitle("Ctrl+Alt+A · 标注 / 纵横长图 / OCR / 贴图")
+            .with_border(Color::from_hex(0x10B981).with_alpha(0.45))
+            .with_radius(10.0),
+            btn_lua_demo: Button::new(
+                "运行 Lua 扩展脚本",
+                Color::from_hex(0x0F172A),
+                Color::from_hex(0x1E293B),
+                Color::WHITE,
+            )
+            .with_icon(IconKind::Code)
+            .with_icon_badge(Color::from_hex(0x7C3AED))
+            .with_subtitle("执行 hello_qrcode.lua 并弹出二维码")
+            .with_border(Color::from_hex(0x8B5CF6).with_alpha(0.35))
+            .with_radius(10.0),
+            btn_remote_host: Button::new(
+                "局域网远程屏幕",
+                Color::from_hex(0x0F172A),
+                Color::from_hex(0x1E293B),
+                Color::WHITE,
+            )
+            .with_icon(IconKind::ScreenShare)
+            .with_icon_badge(Color::from_hex(0x0284C7))
+            .with_subtitle("端口 :19725 实时共享与本机预览")
+            .with_border(Color::from_hex(0x38BDF8).with_alpha(0.35))
+            .with_radius(10.0),
+            btn_test_find: Button::new(
+                "查找鼠标聚光灯",
+                Color::from_hex(0x0F172A),
+                Color::from_hex(0x1E293B),
+                Color::WHITE,
+            )
+            .with_icon(IconKind::Spotlight)
+            .with_icon_badge(Color::from_hex(0x0891B2))
+            .with_subtitle("快速左右晃动鼠标高亮指针位置")
+            .with_border(Color::from_hex(0x06B6D4).with_alpha(0.35))
+            .with_radius(10.0),
+            btn_theme: Button::new(
+                "深浅主题",
+                Color::from_hex(0x1E293B),
+                Color::from_hex(0x2563EB),
+                Color::WHITE,
+            )
+            .with_icon(IconKind::Theme)
+            .with_border(Color::from_hex(0x334155))
+            .with_radius(9.0),
+            btn_quit: Button::new(
+                "退出程序",
+                Color::from_hex(0x1E293B),
+                Color::from_hex(0xDC2626),
+                Color::WHITE,
+            )
+            .with_icon(IconKind::Power)
+            .with_border(Color::from_hex(0x334155))
+            .with_radius(9.0),
+            btn_min: Button::new(
+                "",
+                Color::TRANSPARENT,
+                Color::rgba(1.0, 1.0, 1.0, 0.12),
+                Color::from_hex(0xCBD5E1),
+            )
+            .with_icon(IconKind::Minimize)
+            .with_radius(7.0),
+            btn_close: Button::new(
+                "",
+                Color::TRANSPARENT,
+                Color::from_hex(0xEF4444),
+                Color::from_hex(0xCBD5E1),
+            )
+            .with_icon(IconKind::Close)
+            .with_radius(7.0),
+        }
+    }
+
+    fn layout_rects(&self, size: Size) -> SettingsRects {
+        let pad = 16.0;
+        let titlebar = Rect::new(0.0, 0.0, size.width, 50.0);
+        let btn_close = Rect::new(size.width - 44.0, 11.0, 32.0, 28.0);
+        let btn_min = Rect::new(size.width - 82.0, 11.0, 32.0, 28.0);
+        let title_mon_pill = Rect::new(btn_min.x - 318.0, 12.0, 304.0, 26.0);
+
+        let left_card = Rect::new(pad, 58.0, 312.0, size.height - 74.0);
+        let right_card = Rect::new(
+            left_card.right() + 14.0,
+            58.0,
+            (size.width - left_card.right() - 14.0 - pad).max(200.0),
+            size.height - 74.0,
+        );
+
+        let sw_x = left_card.right() - 56.0;
+        let sw_gesture = Rect::new(sw_x, left_card.y + 44.0, 42.0, 22.0);
+        let sw_keyecho = Rect::new(sw_x, left_card.y + 80.0, 42.0, 22.0);
+        let sw_findmouse = Rect::new(sw_x, left_card.y + 116.0, 42.0, 22.0);
+        let sw_paused = Rect::new(sw_x, left_card.y + 152.0, 42.0, 22.0);
+        let sw_autostart = Rect::new(sw_x, left_card.y + 188.0, 42.0, 22.0);
+        let sw_rows = [
+            Rect::new(left_card.x + 8.0, left_card.y + 37.0, left_card.width - 16.0, 35.0),
+            Rect::new(left_card.x + 8.0, left_card.y + 73.0, left_card.width - 16.0, 35.0),
+            Rect::new(left_card.x + 8.0, left_card.y + 109.0, left_card.width - 16.0, 35.0),
+            Rect::new(left_card.x + 8.0, left_card.y + 145.0, left_card.width - 16.0, 35.0),
+            Rect::new(left_card.x + 8.0, left_card.y + 181.0, left_card.width - 16.0, 35.0),
+        ];
+
+        let btn_x = left_card.x + 14.0;
+        let btn_w = left_card.width - 28.0;
+        let card_h = 48.0;
+        let gap = 8.0;
+        let bottom_row_h = 34.0;
+        let bottom_y = left_card.bottom() - bottom_row_h - 14.0;
+        let btn_test_find = Rect::new(btn_x, bottom_y - gap - card_h, btn_w, card_h);
+        let btn_remote_host = Rect::new(btn_x, btn_test_find.y - gap - card_h, btn_w, card_h);
+        let btn_lua_demo = Rect::new(btn_x, btn_remote_host.y - gap - card_h, btn_w, card_h);
+        let btn_screenshot = Rect::new(btn_x, btn_lua_demo.y - gap - card_h, btn_w, card_h);
+
+        let half_w = (btn_w - 8.0) * 0.5;
+        let btn_theme = Rect::new(btn_x, bottom_y, half_w, bottom_row_h);
+        let btn_quit = Rect::new(btn_x + half_w + 8.0, bottom_y, half_w, bottom_row_h);
+        let btn_scroll_key = Rect::new(left_card.right() - 14.0 - 126.0, btn_screenshot.y - 26.0, 126.0, 22.0);
+
+        let tab_history = Rect::new(right_card.x + 14.0, right_card.y + 11.0, 108.0, 28.0);
+        let tab_gestures = Rect::new(tab_history.right() + 6.0, right_card.y + 11.0, 74.0, 28.0);
+        let tab_rack = Rect::new(tab_gestures.right() + 6.0, right_card.y + 11.0, 88.0, 28.0);
+        let tab_monitor = Rect::new(tab_rack.right() + 6.0, right_card.y + 11.0, 82.0, 28.0);
+
+        SettingsRects {
+            titlebar,
+            title_mon_pill,
+            btn_min,
+            btn_close,
+            left_card,
+            right_card,
+            sw_gesture,
+            sw_keyecho,
+            sw_findmouse,
+            sw_paused,
+            sw_autostart,
+            sw_rows,
+            btn_screenshot,
+            btn_lua_demo,
+            btn_remote_host,
+            btn_test_find,
+            btn_theme,
+            btn_quit,
+            btn_scroll_key,
+            tab_gestures,
+            tab_history,
+            tab_rack,
+            tab_monitor,
+        }
+    }
+
+    fn drain_hook_messages(&mut self, hwnd: HWND) {
+        let mut need_gesture_show = false;
+        let mut need_gesture_paint = false;
+        let mut need_gesture_hide = false;
+        let mut replay_rclick_pt: Option<Point> = None;
+        let mut actions_to_run: Vec<ActionId> = Vec::new();
+        let mut need_find_show = false;
+        let mut need_find_paint = false;
+        let mut need_keyecho_show = false;
+        let mut need_settings_paint = false;
+
+        while let Ok(msg) = self.hook_rx.try_recv() {
+            let mut s = self.shared.borrow_mut();
+            match msg {
+                HookInputMessage::RightDown(pt) => {
+                    s.recognizer.begin(pt);
+                }
+                HookInputMessage::MouseMove(pt) => {
+                    let now = Instant::now();
+                    if s.config.find_mouse_enabled && !s.recognizer.is_active() {
+                        if s.find_mouse.on_mouse_move(pt, now) {
+                            s.last_status = "晃动触发查找鼠标聚光灯".into();
+                            need_find_show = true;
+                        } else if s.find_mouse.is_active() {
+                            need_find_paint = true;
+                        }
+                    }
+                    if s.recognizer.is_active() {
+                        let was_triggered = s.recognizer.is_triggered();
+                        let cfg = s.config.gesture.clone();
+                        if s.recognizer.push_point(pt, &cfg) {
+                            if !was_triggered {
+                                need_gesture_show = true;
+                            } else {
+                                need_gesture_paint = true;
+                            }
+                        }
+                    }
+                }
+                HookInputMessage::RightUp(pt) => {
+                    if s.recognizer.is_active() {
+                        let was_triggered = s.recognizer.finish();
+                        if !was_triggered {
+                            replay_rclick_pt = Some(pt);
+                        } else {
+                            need_gesture_hide = true;
+                            let matched = s
+                                .recognizer
+                                .match_binding(&s.config.gesture.bindings)
+                                .cloned();
+                            let arrows = s.recognizer.arrow_display();
+                            if let Some(binding) = matched {
+                                s.last_status = format!("执行 {arrows} → {}", binding.label);
+                                actions_to_run.push(binding.action);
+                            } else {
+                                s.last_status = format!("未绑定手势: {arrows}");
+                            }
+                            need_settings_paint = true;
+                        }
+                    }
+                }
+                HookInputMessage::KeyDown {
+                    vk_code,
+                    ctrl,
+                    alt,
+                    shift,
+                    win,
+                } => {
+                    if let Some(label) = format_vk_label(vk_code, ctrl, alt, shift, win) {
+                        s.key_echo.push_key(label, Instant::now());
+                        need_keyecho_show = true;
+                    }
+                }
+                HookInputMessage::ScrollKeyRebound(vk) => {
+                    if vk != 0 {
+                        let norm = normalize_toggle_vk(vk);
+                        s.config.long_scroll_toggle_vk = norm;
+                        s.save_config();
+                        let name = format_vk_short_name(norm);
+                        s.last_status = format!("长图启停热键已改为: {name}");
+                        s.key_echo.push_key(format!("长图热键: {name}"), Instant::now());
+                        need_keyecho_show = true;
+                    } else {
+                        s.last_status = "已取消修改长图启停热键".into();
+                    }
+                    need_settings_paint = true;
+                }
+            }
+        }
+
+        // Execute all UI & OS actions cleanly OUTSIDE any `shared` borrow!
+        if need_gesture_show {
+            self.gesture_win.show();
+            self.gesture_win.invalidate();
+        } else if need_gesture_paint {
+            self.gesture_win.invalidate();
+        }
+        if need_gesture_hide {
+            self.gesture_win.hide();
+        }
+        if let Some(pt) = replay_rclick_pt {
+            replay_right_click_at(pt);
+        }
+        for act in actions_to_run {
+            let _ = execute_action(&act, &Win32ActionExecutor);
+        }
+        if need_find_show {
+            self.find_mouse_win.show();
+            self.find_mouse_win.set_timer(TIMER_FIND_MOUSE, 16);
+            self.find_mouse_win.invalidate();
+        } else if need_find_paint {
+            self.find_mouse_win.invalidate();
+        }
+        if need_keyecho_show {
+            self.keyecho_win.show();
+            self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
+            self.keyecho_win.invalidate();
+        }
+        if need_settings_paint {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+}
+
+struct SettingsRects {
+    titlebar: Rect,
+    title_mon_pill: Rect,
+    btn_min: Rect,
+    btn_close: Rect,
+    left_card: Rect,
+    right_card: Rect,
+    sw_gesture: Rect,
+    sw_keyecho: Rect,
+    sw_findmouse: Rect,
+    sw_paused: Rect,
+    sw_autostart: Rect,
+    sw_rows: [Rect; 5],
+    btn_screenshot: Rect,
+    btn_lua_demo: Rect,
+    btn_remote_host: Rect,
+    btn_test_find: Rect,
+    btn_theme: Rect,
+    btn_quit: Rect,
+    btn_scroll_key: Rect,
+    tab_gestures: Rect,
+    tab_history: Rect,
+    tab_rack: Rect,
+    tab_monitor: Rect,
+}
+
+impl WindowDelegate for SettingsWindowDelegate {
+    fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, size: Size, dpi_scale: f32) {
+        let r = self.layout_rects(size);
+        let mut state = self.shared.borrow_mut();
+        let dark = state.config.dark_mode;
+
+        self.sw_gesture.checked = state.config.gesture.enabled;
+        self.sw_keyecho.checked = state.config.key_echo_enabled;
+        self.sw_findmouse.checked = state.config.find_mouse_enabled;
+        self.sw_paused.checked = state.config.paused;
+
+        canvas.clear(Color::TRANSPARENT);
+
+        let (bg, card_bg, row_bg, border, text_primary, text_muted) = if dark {
+            (
+                Color::from_hex(0x0F172A).with_alpha(0.96),
+                Color::from_hex(0x1E293B).with_alpha(0.92),
+                Color::from_hex(0x0F172A).with_alpha(0.65),
+                Color::from_hex(0x334155),
+                Color::from_hex(0xF8FAFC),
+                Color::from_hex(0x94A3B8),
+            )
+        } else {
+            (
+                Color::from_hex(0xF8FAFC).with_alpha(0.97),
+                Color::from_hex(0xFFFFFF).with_alpha(0.96),
+                Color::from_hex(0xF1F5F9),
+                Color::from_hex(0xCBD5E1),
+                Color::from_hex(0x0F172A),
+                Color::from_hex(0x475569),
+            )
+        };
+
+        let window_rect = Rect::new(1.0, 1.0, size.width - 2.0, size.height - 2.0);
+        canvas.fill_rounded_rect(window_rect, CornerRadius::uniform(14.0), bg);
+        canvas.stroke_rounded_rect(window_rect, CornerRadius::uniform(14.0), border, 1.2);
+
+        // Native vector Aitiy-RS app logo badge in the title bar + live status dot
+        let logo_rect = Rect::new(16.0, 11.0, 26.0, 26.0);
+        canvas.fill_rounded_rect(
+            logo_rect,
+            CornerRadius::uniform(7.0),
+            Color::from_hex(0x0284C7),
+        );
+        canvas.stroke_rounded_rect(
+            logo_rect,
+            CornerRadius::uniform(7.0),
+            Color::from_hex(0x7DD3FC).with_alpha(0.85),
+            1.1,
+        );
+        // Geometric "A" + cyan swoop crossbar matching the embedded Windows .ico
+        canvas.draw_line(
+            Point::new(29.0, 16.5),
+            Point::new(22.5, 31.5),
+            Color::WHITE,
+            2.1,
+        );
+        canvas.draw_line(
+            Point::new(29.0, 16.5),
+            Point::new(35.5, 31.5),
+            Color::WHITE,
+            2.1,
+        );
+        canvas.draw_line(
+            Point::new(24.5, 27.0),
+            Point::new(35.0, 25.0),
+            Color::from_hex(0x7DD3FC),
+            1.7,
+        );
+        let status_dot = if state.config.paused {
+            Color::from_hex(0xF59E0B)
+        } else {
+            Color::from_hex(0x10B981)
+        };
+        canvas.fill_circle(Point::new(40.0, 35.0), 4.2, bg);
+        canvas.fill_circle(Point::new(40.0, 35.0), 3.0, status_dot);
+
+        canvas.draw_text(
+            "Aitiy-RS",
+            Rect::new(50.0, 8.0, 82.0, 32.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 14.5,
+                weight: FontWeight::Bold,
+                color: text_primary,
+                ..Default::default()
+            },
+        );
+        // Clean live service state pill beside brand name
+        let st_pill = Rect::new(132.0, 15.0, 56.0, 20.0);
+        canvas.fill_rounded_rect(st_pill, CornerRadius::uniform(10.0), status_dot.with_alpha(0.16));
+        canvas.stroke_rounded_rect(st_pill, CornerRadius::uniform(10.0), status_dot.with_alpha(0.45), 0.9);
+        canvas.draw_text(
+            if state.config.paused { "已暂停" } else { "运行中" },
+            st_pill,
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.2,
+                weight: FontWeight::SemiBold,
+                color: status_dot,
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+
+        // Clickable live hardware mini-pill in the title bar (jumps straight to 硬件监控 tab!)
+        let mon_pill_hov = self.cursor_pos.is_some_and(|p| r.title_mon_pill.contains(p));
+        let (mon_summary, mon_cpu_col) = {
+            let ms = state.monitor_state.borrow();
+            let sn = &ms.latest;
+            let ram_s = if sn.ram_total_bytes > 0 {
+                format_gb_pair(sn.ram_used_bytes, sn.ram_total_bytes)
+            } else {
+                "--".into()
+            };
+            (
+                format!(
+                    "内存 {} · CPU {} · GPU {}",
+                    ram_s,
+                    format_temp_short(sn.cpu_temp_c),
+                    format_temp_short(sn.gpu_temp_c),
+                ),
+                temp_color(sn.cpu_temp_c),
+            )
+        };
+        canvas.fill_rounded_rect(
+            r.title_mon_pill,
+            CornerRadius::uniform(13.0),
+            if mon_pill_hov {
+                Color::from_hex(0x0284C7).with_alpha(0.20)
+            } else {
+                row_bg
+            },
+        );
+        canvas.stroke_rounded_rect(
+            r.title_mon_pill,
+            CornerRadius::uniform(13.0),
+            if mon_pill_hov {
+                Color::from_hex(0x38BDF8).with_alpha(0.75)
+            } else {
+                border.with_alpha(0.65)
+            },
+            1.0,
+        );
+        canvas.fill_circle(
+            Point::new(r.title_mon_pill.x + 12.0, r.title_mon_pill.y + 13.0),
+            3.2,
+            mon_cpu_col,
+        );
+        canvas.draw_text(
+            &mon_summary,
+            Rect::new(
+                r.title_mon_pill.x + 20.0,
+                r.title_mon_pill.y,
+                r.title_mon_pill.width - 28.0,
+                r.title_mon_pill.height,
+            ),
+            &TextStyle {
+                font_family: "Consolas".into(),
+                font_size: 10.6,
+                weight: FontWeight::SemiBold,
+                color: text_primary,
+                ..Default::default()
+            },
+        );
+        self.btn_min.paint_at(canvas, r.btn_min);
+        self.btn_close.paint_at(canvas, r.btn_close);
+
+        // Sync light/dark theme colors onto action card buttons
+        let (action_bg, action_hover, action_text, action_sub, sec_bg, win_icon_col) = if dark {
+            (
+                Color::from_hex(0x0F172A).with_alpha(0.82),
+                Color::from_hex(0x1E293B),
+                Color::from_hex(0xF8FAFC),
+                Color::from_hex(0x94A3B8),
+                Color::from_hex(0x0F172A).with_alpha(0.85),
+                Color::from_hex(0xCBD5E1),
+            )
+        } else {
+            (
+                Color::from_hex(0xF8FAFC),
+                Color::from_hex(0xE2E8F0),
+                Color::from_hex(0x0F172A),
+                Color::from_hex(0x64748B),
+                Color::from_hex(0xF1F5F9),
+                Color::from_hex(0x475569),
+            )
+        };
+        for btn in [
+            &mut self.btn_screenshot,
+            &mut self.btn_lua_demo,
+            &mut self.btn_remote_host,
+            &mut self.btn_test_find,
+        ] {
+            btn.bg = action_bg;
+            btn.bg_hover = action_hover;
+            btn.text_color = action_text;
+            btn.subtitle_color = action_sub;
+        }
+        self.btn_theme.bg = sec_bg;
+        self.btn_theme.text_color = if self.btn_theme.hovered { Color::WHITE } else { action_text };
+        self.btn_theme.label = if dark { "浅色外观".into() } else { "深色外观".into() };
+        self.btn_quit.bg = sec_bg;
+        self.btn_quit.text_color = if self.btn_quit.hovered { Color::WHITE } else { action_text };
+        self.btn_min.text_color = win_icon_col;
+        self.btn_close.text_color = if self.btn_close.hovered { Color::WHITE } else { win_icon_col };
+        self.btn_remote_host.label = if state.remote_server.is_some() {
+            "停止远程屏幕共享".into()
+        } else {
+            "局域网远程屏幕".into()
+        };
+
+        canvas.fill_rounded_rect(r.left_card, CornerRadius::uniform(12.0), card_bg);
+        canvas.stroke_rounded_rect(r.left_card, CornerRadius::uniform(12.0), border, 1.0);
+
+        canvas.draw_text(
+            "核心服务开关",
+            Rect::new(r.left_card.x + 14.0, r.left_card.y + 12.0, 200.0, 24.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 13.5,
+                weight: FontWeight::Bold,
+                color: text_primary,
+                ..Default::default()
+            },
+        );
+
+        let label_style = TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 12.8,
+            weight: FontWeight::Medium,
+            color: text_primary,
+            ..Default::default()
+        };
+        let sub_style = TextStyle {
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 10.5,
+            color: text_muted,
+            ..Default::default()
+        };
+        let lx = r.left_card.x + 14.0;
+        let sw_rows = [
+            (r.left_card.y + 39.0, "全局右键手势", "按住右键滑动触发常用操作"),
+            (r.left_card.y + 75.0, "按键回显 (KeyEcho)", "屏幕底部悬浮展示快捷键"),
+            (r.left_card.y + 111.0, "晃动查找鼠标", "快速左右晃动高亮光标位置"),
+            (r.left_card.y + 147.0, "临时暂停全部服务", "游戏或演示时一键静默放行"),
+            (r.left_card.y + 183.0, "开机自动启动", "随系统静默启动至托盘"),
+        ];
+        for (i, (ry, title, desc)) in sw_rows.iter().enumerate() {
+            let row_r = r.sw_rows[i];
+            if self.cursor_pos.is_some_and(|p| row_r.contains(p)) {
+                canvas.fill_rounded_rect(row_r, CornerRadius::uniform(8.0), row_bg);
+            }
+            canvas.draw_text(title, Rect::new(lx, *ry, 224.0, 16.0), &label_style);
+            canvas.draw_text(desc, Rect::new(lx, *ry + 16.0, 224.0, 15.0), &sub_style);
+        }
+        self.sw_gesture.paint_at(canvas, r.sw_gesture);
+        self.sw_keyecho.paint_at(canvas, r.sw_keyecho);
+        self.sw_findmouse.paint_at(canvas, r.sw_findmouse);
+        self.sw_paused.paint_at(canvas, r.sw_paused);
+        self.sw_autostart.paint_at(canvas, r.sw_autostart);
+
+        // Live status pill banner
+        let status_box = Rect::new(lx, r.left_card.y + 224.0, r.left_card.width - 28.0, 42.0);
+        canvas.fill_rounded_rect(status_box, CornerRadius::uniform(9.0), row_bg);
+        canvas.stroke_rounded_rect(
+            status_box,
+            CornerRadius::uniform(9.0),
+            border.with_alpha(0.6),
+            1.0,
+        );
+        canvas.fill_circle(
+            Point::new(status_box.x + 12.0, status_box.y + 14.0),
+            3.5,
+            status_dot,
+        );
+        canvas.draw_text(
+            &state.last_status,
+            Rect::new(status_box.x + 22.0, status_box.y + 4.0, status_box.width - 30.0, 20.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 11.5,
+                weight: FontWeight::Medium,
+                color: Color::from_hex(0x38BDF8),
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            &format!("DPI {:.0}% · 按 ✕ 隐藏至托盘 · 原生渲染引擎", dpi_scale * 100.0),
+            Rect::new(status_box.x + 22.0, status_box.y + 23.0, status_box.width - 30.0, 16.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.2,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+
+        canvas.draw_text(
+            "快捷功能",
+            Rect::new(lx, r.btn_screenshot.y - 24.0, 100.0, 20.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 12.0,
+                weight: FontWeight::Bold,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+
+        // Clickable pill to rebind the Long Screenshot start/pause key (default: Space -> Shift/Ctrl/etc.)
+        let rebinding = state.hook_flags.rebinding_scroll_key.load(Ordering::Acquire);
+        let sk_name = format_vk_short_name(state.config.long_scroll_toggle_vk);
+        let sk_hov = self.cursor_pos.is_some_and(|p| r.btn_scroll_key.contains(p));
+        let sk_bg = if rebinding {
+            Color::from_hex(0xD97706)
+        } else if sk_hov {
+            Color::from_hex(0x0284C7).with_alpha(0.24)
+        } else {
+            row_bg
+        };
+        let sk_border = if rebinding {
+            Color::from_hex(0xF59E0B)
+        } else {
+            Color::from_hex(0x38BDF8).with_alpha(0.55)
+        };
+        canvas.fill_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(6.0), sk_bg);
+        canvas.stroke_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(6.0), sk_border, 1.0);
+        canvas.draw_text(
+            &if rebinding {
+                "请按任意键...".into()
+            } else {
+                format!("长图启停: {sk_name}")
+            },
+            r.btn_scroll_key,
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.6,
+                weight: FontWeight::SemiBold,
+                color: if rebinding {
+                    Color::WHITE
+                } else {
+                    Color::from_hex(0x38BDF8)
+                },
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+
+        self.btn_screenshot.paint_at(canvas, r.btn_screenshot);
+        self.btn_lua_demo.paint_at(canvas, r.btn_lua_demo);
+        self.btn_remote_host.paint_at(canvas, r.btn_remote_host);
+        self.btn_test_find.paint_at(canvas, r.btn_test_find);
+        self.btn_theme.paint_at(canvas, r.btn_theme);
+        self.btn_quit.paint_at(canvas, r.btn_quit);
+
+        canvas.fill_rounded_rect(r.right_card, CornerRadius::uniform(12.0), card_bg);
+        canvas.stroke_rounded_rect(r.right_card, CornerRadius::uniform(12.0), border, 1.0);
+
+        // Right-card top tabs: unified modern segmented pill track [历史 | 手势 | 悬浮晾衣架 | 硬件监控]
+        let tab_track = Rect::new(
+            r.tab_history.x - 3.0,
+            r.tab_history.y - 3.0,
+            r.tab_monitor.right() - r.tab_history.x + 6.0,
+            r.tab_history.height + 6.0,
+        );
+        canvas.fill_rounded_rect(tab_track, CornerRadius::uniform(10.0), row_bg);
+        canvas.stroke_rounded_rect(tab_track, CornerRadius::uniform(10.0), border.with_alpha(0.55), 0.9);
+
+        let total_hist = state.history.len() + state.clipboard_history.len();
+        let tab_items = [
+            (
+                r.tab_history,
+                format!("历史 ({total_hist})"),
+                self.right_tab == RightTab::History,
+            ),
+            (
+                r.tab_gestures,
+                "手势".to_string(),
+                self.right_tab == RightTab::Gestures,
+            ),
+            (
+                r.tab_rack,
+                "悬浮晾衣架".to_string(),
+                self.right_tab == RightTab::Rack,
+            ),
+            (
+                r.tab_monitor,
+                "硬件监控".to_string(),
+                self.right_tab == RightTab::Monitor,
+            ),
+        ];
+        for (rect, label, active) in tab_items {
+            let hovered = self.cursor_pos.is_some_and(|p| rect.contains(p));
+            if active {
+                let fill = if dark {
+                    Color::from_hex(0x0284C7)
+                } else {
+                    Color::from_hex(0x111827)
+                };
+                canvas.fill_rounded_rect(rect, CornerRadius::uniform(7.5), fill);
+            } else if hovered {
+                canvas.fill_rounded_rect(
+                    rect,
+                    CornerRadius::uniform(7.5),
+                    border.with_alpha(0.32),
+                );
+            }
+            canvas.draw_text(
+                &label,
+                rect,
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 12.0,
+                    weight: if active {
+                        FontWeight::Bold
+                    } else {
+                        FontWeight::Medium
+                    },
+                    color: if active { Color::WHITE } else { text_primary },
+                    align: TextAlign::Center,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Right-aligned shortcut hint chip
+        let chip = Rect::new(r.right_card.right() - 236.0, r.right_card.y + 13.0, 222.0, 24.0);
+        let chip_col = if dark {
+            Color::from_hex(0x38BDF8)
+        } else {
+            Color::from_hex(0x0369A1)
+        };
+        canvas.fill_rounded_rect(chip, CornerRadius::uniform(6.0), chip_col.with_alpha(0.12));
+        canvas.stroke_rounded_rect(chip, CornerRadius::uniform(6.0), chip_col.with_alpha(0.38), 1.0);
+        canvas.draw_text(
+            "Ctrl+Alt+ A截图 · R晾衣架 · M监控",
+            chip,
+            &TextStyle {
+                font_family: "Consolas".into(),
+                font_size: 10.2,
+                weight: FontWeight::SemiBold,
+                color: chip_col,
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+
+        if self.right_tab == RightTab::Gestures {
+
+            let cols = 2;
+            let gap = 10.0;
+            let cell_w = (r.right_card.width - 32.0 - gap) / cols as f32;
+            let cell_h = 68.0;
+            for (i, b) in state.config.gesture.bindings.iter().enumerate() {
+                let col = i % cols;
+                let row = i / cols;
+                let cx = r.right_card.x + 16.0 + col as f32 * (cell_w + gap);
+                let cy = r.right_card.y + 52.0 + row as f32 * (cell_h + gap);
+                if cy + cell_h > r.right_card.bottom() - 10.0 {
+                    break;
+                }
+                let cell = Rect::new(cx, cy, cell_w, cell_h);
+                canvas.fill_rounded_rect(cell, CornerRadius::uniform(10.0), row_bg);
+                canvas.stroke_rounded_rect(
+                    cell,
+                    CornerRadius::uniform(10.0),
+                    border.with_alpha(0.55),
+                    1.0,
+                );
+
+                let arrow_str: String = b
+                    .sequence
+                    .chars()
+                    .map(|c| match c {
+                        'U' => '↑',
+                        'D' => '↓',
+                        'L' => '←',
+                        'R' => '→',
+                        other => other,
+                    })
+                    .collect();
+
+                let pill = Rect::new(cell.x + 10.0, cell.y + 15.0, 58.0, 38.0);
+                canvas.fill_rounded_rect(
+                    pill,
+                    CornerRadius::uniform(8.0),
+                    Color::from_hex(0x0284C7).with_alpha(0.18),
+                );
+                canvas.stroke_rounded_rect(
+                    pill,
+                    CornerRadius::uniform(8.0),
+                    Color::from_hex(0x38BDF8).with_alpha(0.45),
+                    1.0,
+                );
+                canvas.draw_text(
+                    &arrow_str,
+                    pill,
+                    &TextStyle {
+                        font_family: "Segoe UI".into(),
+                        font_size: 17.0,
+                        weight: FontWeight::Bold,
+                        color: Color::from_hex(0x38BDF8),
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+                canvas.draw_text(
+                    &b.label,
+                    Rect::new(pill.right() + 12.0, cell.y + 14.0, cell.width - 88.0, 22.0),
+                    &TextStyle {
+                        font_family: "Microsoft YaHei UI".into(),
+                        font_size: 13.0,
+                        weight: FontWeight::SemiBold,
+                        color: text_primary,
+                        ..Default::default()
+                    },
+                );
+                let hint = match b.action {
+                    ActionId::BrowserBack => "浏览器 / 资源管理器后退",
+                    ActionId::BrowserForward => "浏览器 / 资源管理器前进",
+                    ActionId::ScrollTop => "快速滚动到页面顶部",
+                    ActionId::ScrollBottom => "快速滚动到页面底部",
+                    ActionId::CloseTab => "发送关闭标签页命令",
+                    ActionId::ReopenTab => "恢复刚关闭的标签页",
+                    ActionId::PrevTab => "切换到上一个标签页",
+                    ActionId::NextTab => "切换到下一个标签页",
+                    ActionId::ToggleMaximizeWindow => "最大化或还原前台窗口",
+                    ActionId::MinimizeWindow => "最小化当前前台窗口",
+                    ActionId::ToggleTopmost => "切换当前窗口置顶状态",
+                    ActionId::CloseWindow => "向当前前台窗口发送关闭",
+                    ActionId::Copy => "复制选中内容",
+                    ActionId::Paste => "粘贴剪贴板内容",
+                    ActionId::OpenSettings => "打开控制中心",
+                    ActionId::TogglePaused => "暂停或恢复服务",
+                };
+                canvas.draw_text(
+                    hint,
+                    Rect::new(pill.right() + 12.0, cell.y + 37.0, cell.width - 88.0, 18.0),
+                    &TextStyle {
+                        font_family: "Microsoft YaHei UI".into(),
+                        font_size: 10.5,
+                        color: text_muted,
+                        ..Default::default()
+                    },
+                );
+            }
+        } else if self.right_tab == RightTab::Monitor {
+            let ms = state.monitor_state.borrow();
+            paint_monitor_settings(
+                canvas,
+                r.right_card,
+                &ms,
+                self.cursor_pos,
+                dark,
+                row_bg,
+                border,
+                text_primary,
+                text_muted,
+            );
+        } else if self.right_tab == RightTab::Rack {
+            let (rack_cfg, rack_exp, rack_cnt) = {
+                let rc = state.rack_ctrl.borrow();
+                (state.config.rack.clone(), rc.expanded, rc.store.items().len())
+            };
+            paint_rack_settings(
+                canvas,
+                r.right_card,
+                &rack_cfg,
+                rack_exp,
+                rack_cnt,
+                self.cursor_pos,
+                dark,
+                row_bg,
+                border,
+                text_primary,
+                text_muted,
+            );
+        } else {
+            let items = collect_unified_items(
+                &state.history,
+                &state.clipboard_history,
+                self.history_category,
+                self.history_only_pinned,
+            );
+            let hlayout = build_unified_layout(r.right_card, &items, self.history_page);
+            let st = &mut *state;
+            paint_unified_history(
+                canvas,
+                r.right_card,
+                &hlayout,
+                self.history_category,
+                self.history_only_pinned,
+                self.cursor_pos,
+                &mut st.history,
+                &mut st.clipboard_history,
+                dark,
+            );
+        }
+    }
+
+    fn on_event(&mut self, event: &Event, size: Size, ctx: &mut EventCtx) -> EventResponse {
+        let r = self.layout_rects(size);
+        let mut repaint = false;
+
+        let (close_clicked, rp) = self.btn_close.handle_event(event, r.btn_close, ctx);
+        repaint |= rp;
+        if close_clicked {
+            ctx.push_command(WindowCommand::Close);
+            return EventResponse::HANDLED;
+        }
+
+        let (min_clicked, rp) = self.btn_min.handle_event(event, r.btn_min, ctx);
+        repaint |= rp;
+        if min_clicked {
+            ctx.push_command(WindowCommand::Minimize);
+            return EventResponse::HANDLED;
+        }
+
+        let (shot_clicked, rp) = self.btn_screenshot.handle_event(event, r.btn_screenshot, ctx);
+        repaint |= rp;
+        if shot_clicked {
+            let hwnd = *self.self_hwnd.borrow();
+            launch_screenshot(Rc::clone(&self.shared), hwnd);
+            return EventResponse::HANDLED;
+        }
+
+        let (lua_clicked, rp) = self.btn_lua_demo.handle_event(event, r.btn_lua_demo, ctx);
+        repaint |= rp;
+        if lua_clicked {
+            let hwnd = *self.self_hwnd.borrow();
+            let first_script = self.shared.borrow().scripts.list_scripts().into_iter().next();
+            if let Some(path) = first_script {
+                match std::fs::read_to_string(&path) {
+                    Ok(src) => {
+                        let host = Rc::new(RefCell::new(AppLuaHost {
+                            shared: Rc::clone(&self.shared),
+                            settings_hwnd: hwnd,
+                        }));
+                        if let Err(e) = run_lua_script(&src, host) {
+                            show_toast(&self.shared, hwnd, format!("Lua 错误: {e}"));
+                        }
+                    }
+                    Err(e) => {
+                        show_toast(&self.shared, hwnd, format!("读取脚本失败: {e}"));
+                    }
+                }
+            }
+            return EventResponse::HANDLED;
+        }
+
+        let (remote_clicked, rp) = self
+            .btn_remote_host
+            .handle_event(event, r.btn_remote_host, ctx);
+        repaint |= rp;
+        if remote_clicked {
+            let (is_running, vr) = {
+                let s = self.shared.borrow();
+                (s.remote_server.is_some(), s.virtual_rect)
+            };
+            if is_running {
+                let mut s = self.shared.borrow_mut();
+                s.remote_viewer = None;
+                s.remote_server = None;
+                s.last_status = "已停止局域网远程屏幕共享".into();
+            } else {
+                let bind = format!("0.0.0.0:{DEFAULT_PORT}");
+                match RemoteScreenServer::start(&bind, move || {
+                    Win32ScreenCapture
+                        .capture_rect_bgra(vr)
+                        .ok()
+                        .map(|(w, h, bgra)| ScreenshotImage::new(w, h, bgra))
+                }) {
+                    Ok(srv) => {
+                        let local = format!("127.0.0.1:{DEFAULT_PORT}");
+                        let viewer_shared = Rc::clone(&self.shared);
+                        let hwnd = *self.self_hwnd.borrow();
+                        let viewer = RemoteViewerDelegate::spawn(
+                            &local,
+                            Box::new(move || {
+                                if let Ok(mut st) = viewer_shared.try_borrow_mut() {
+                                    st.gc_remote_viewer = true;
+                                }
+                                schedule_gc(hwnd);
+                            }),
+                        )
+                        .ok();
+                        let mut s = self.shared.borrow_mut();
+                        s.remote_server = Some(srv);
+                        s.remote_viewer = viewer;
+                        s.last_status = format!("远程屏幕已开启 (:{DEFAULT_PORT})");
+                    }
+                    Err(e) => {
+                        self.shared.borrow_mut().last_status = format!("远程屏幕启动失败: {e}");
+                    }
+                }
+            }
+            return EventResponse::HANDLED;
+        }
+
+        let (test_find, rp) = self.btn_test_find.handle_event(event, r.btn_test_find, ctx);
+        repaint |= rp;
+        if test_find {
+            let pt = Win32WindowManager
+                .cursor_position()
+                .unwrap_or(Point::new(960.0, 540.0));
+            {
+                let mut s = self.shared.borrow_mut();
+                s.find_mouse.trigger(pt, Instant::now());
+                s.last_status = "已触发查找鼠标聚光灯".into();
+            }
+            self.find_mouse_win.show();
+            self.find_mouse_win.set_timer(TIMER_FIND_MOUSE, 16);
+            self.find_mouse_win.invalidate();
+            repaint = true;
+        }
+
+        let (theme_clicked, rp) = self.btn_theme.handle_event(event, r.btn_theme, ctx);
+        repaint |= rp;
+        if theme_clicked {
+            let mut s = self.shared.borrow_mut();
+            s.config.dark_mode = !s.config.dark_mode;
+            let dm = s.config.dark_mode;
+            s.monitor_state.borrow_mut().dark_mode = dm;
+            if let Some(ref mwin) = s.monitor_win {
+                mwin.invalidate();
+            }
+            s.save_config();
+            repaint = true;
+        }
+
+        let (quit_clicked, rp) = self.btn_quit.handle_event(event, r.btn_quit, ctx);
+        repaint |= rp;
+        if quit_clicked {
+            post_quit();
+            return EventResponse::HANDLED;
+        }
+
+        let (gesture_toggled, rp) = self.sw_gesture.handle_event(event, r.sw_gesture, ctx);
+        repaint |= rp;
+        if gesture_toggled {
+            let mut s = self.shared.borrow_mut();
+            s.config.gesture.enabled = self.sw_gesture.checked;
+            s.sync_hook_flags();
+            s.save_config();
+        }
+
+        let (keyecho_toggled, rp) = self.sw_keyecho.handle_event(event, r.sw_keyecho, ctx);
+        repaint |= rp;
+        if keyecho_toggled {
+            let mut s = self.shared.borrow_mut();
+            s.config.key_echo_enabled = self.sw_keyecho.checked;
+            s.sync_hook_flags();
+            s.save_config();
+        }
+
+        let (findmouse_toggled, rp) = self.sw_findmouse.handle_event(event, r.sw_findmouse, ctx);
+        repaint |= rp;
+        if findmouse_toggled {
+            let mut s = self.shared.borrow_mut();
+            s.config.find_mouse_enabled = self.sw_findmouse.checked;
+            s.sync_hook_flags();
+            s.save_config();
+        }
+
+        let (pause_toggled, rp) = self.sw_paused.handle_event(event, r.sw_paused, ctx);
+        repaint |= rp;
+        if pause_toggled {
+            let mut s = self.shared.borrow_mut();
+            s.config.paused = self.sw_paused.checked;
+            s.sync_hook_flags();
+            s.update_tray_tooltip();
+            s.save_config();
+        }
+
+        let (autostart_toggled, rp) = self.sw_autostart.handle_event(event, r.sw_autostart, ctx);
+        repaint |= rp;
+        if autostart_toggled {
+            let want = self.sw_autostart.checked;
+            let hwnd = *self.self_hwnd.borrow();
+            match set_autostart_enabled(want) {
+                Ok(()) => show_toast(
+                    &self.shared,
+                    hwnd,
+                    if want {
+                        "已开启开机自启动（将静默启动至托盘）"
+                    } else {
+                        "已关闭开机自启动"
+                    },
+                ),
+                Err(e) => {
+                    self.sw_autostart.checked = is_autostart_enabled();
+                    show_toast(&self.shared, hwnd, e);
+                }
+            }
+        }
+
+        // Mouse wheel turns pages smoothly inside unified History grid
+        if let Event::Wheel(w) = event {
+            if self.right_tab == RightTab::History && r.right_card.contains(w.position) {
+                let total_pages = {
+                    let s = self.shared.borrow();
+                    let items = collect_unified_items(
+                        &s.history,
+                        &s.clipboard_history,
+                        self.history_category,
+                        self.history_only_pinned,
+                    );
+                    items.len().div_ceil(9).max(1)
+                };
+                if w.delta_y < 0.0 && self.history_page + 1 < total_pages {
+                    self.history_page += 1;
+                    return EventResponse::HANDLED;
+                } else if w.delta_y > 0.0 && self.history_page > 0 {
+                    self.history_page -= 1;
+                    return EventResponse::HANDLED;
+                }
+            }
+        }
+
+        // Right-card tab switching, Rack/Monitor settings, & unified 3-column History card interaction
+        if let Event::Mouse(m) = event {
+            if matches!(m.kind, MouseEventKind::Move) {
+                self.cursor_pos = Some(m.position);
+                if matches!(
+                    self.right_tab,
+                    RightTab::History | RightTab::Rack | RightTab::Monitor
+                ) && r.right_card.contains(m.position)
+                {
+                    repaint = true;
+                }
+                if r.tab_gestures.contains(m.position)
+                    || r.tab_history.contains(m.position)
+                    || r.tab_rack.contains(m.position)
+                    || r.tab_monitor.contains(m.position)
+                    || r.title_mon_pill.contains(m.position)
+                    || r.btn_scroll_key.contains(m.position)
+                    || r.sw_rows.iter().any(|x| x.contains(m.position))
+                {
+                    ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
+                    repaint = true;
+                } else if self.right_tab == RightTab::Monitor && r.right_card.contains(m.position) {
+                    let mr = build_monitor_tab_rects(r.right_card);
+                    let hit = mr.btn_toggle.contains(m.position)
+                        || mr.btn_layout.contains(m.position)
+                        || mr.opts.iter().any(|x| x.contains(m.position));
+                    if hit {
+                        ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
+                    }
+                } else if self.right_tab == RightTab::Rack && r.right_card.contains(m.position) {
+                    let rr = build_rack_tab_rects(r.right_card);
+                    let hit = rr.btn_toggle.contains(m.position)
+                        || rr.btn_clear.contains(m.position)
+                        || rr.toggles.iter().any(|x| x.contains(m.position))
+                        || rr.themes.iter().any(|x| x.contains(m.position))
+                        || rr.sizes.iter().any(|x| x.contains(m.position))
+                        || rr.modes.iter().any(|x| x.contains(m.position));
+                    if hit {
+                        ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
+                    }
+                } else if self.right_tab == RightTab::History && r.right_card.contains(m.position) {
+                    let items = {
+                        let s = self.shared.borrow();
+                        collect_unified_items(
+                            &s.history,
+                            &s.clipboard_history,
+                            self.history_category,
+                            self.history_only_pinned,
+                        )
+                    };
+                    let hlayout = build_unified_layout(r.right_card, &items, self.history_page);
+                    if hit_test_unified_history(&hlayout, m.position).is_some() {
+                        ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
+                    }
+                }
+            } else if matches!(m.kind, MouseEventKind::Leave) {
+                if self.cursor_pos.take().is_some()
+                    && matches!(
+                        self.right_tab,
+                        RightTab::History | RightTab::Rack | RightTab::Monitor
+                    )
+                {
+                    repaint = true;
+                }
+            }
+
+            if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                if r.title_mon_pill.contains(m.position) {
+                    self.right_tab = RightTab::Monitor;
+                    return EventResponse::HANDLED;
+                }
+                // Click anywhere on a left-sidebar switch row to toggle (not just the tiny switch knob!)
+                if r.sw_rows[0].contains(m.position) && !r.sw_gesture.contains(m.position) {
+                    let mut s = self.shared.borrow_mut();
+                    s.config.gesture.enabled = !s.config.gesture.enabled;
+                    s.sync_hook_flags();
+                    s.save_config();
+                    return EventResponse::HANDLED;
+                }
+                if r.sw_rows[1].contains(m.position) && !r.sw_keyecho.contains(m.position) {
+                    let mut s = self.shared.borrow_mut();
+                    s.config.key_echo_enabled = !s.config.key_echo_enabled;
+                    s.sync_hook_flags();
+                    s.save_config();
+                    return EventResponse::HANDLED;
+                }
+                if r.sw_rows[2].contains(m.position) && !r.sw_findmouse.contains(m.position) {
+                    let mut s = self.shared.borrow_mut();
+                    s.config.find_mouse_enabled = !s.config.find_mouse_enabled;
+                    s.sync_hook_flags();
+                    s.save_config();
+                    return EventResponse::HANDLED;
+                }
+                if r.sw_rows[3].contains(m.position) && !r.sw_paused.contains(m.position) {
+                    let mut s = self.shared.borrow_mut();
+                    s.config.paused = !s.config.paused;
+                    s.sync_hook_flags();
+                    s.update_tray_tooltip();
+                    s.save_config();
+                    return EventResponse::HANDLED;
+                }
+                if r.sw_rows[4].contains(m.position) && !r.sw_autostart.contains(m.position) {
+                    let want = !self.sw_autostart.checked;
+                    let hwnd = *self.self_hwnd.borrow();
+                    match set_autostart_enabled(want) {
+                        Ok(()) => {
+                            self.sw_autostart.checked = want;
+                            show_toast(
+                                &self.shared,
+                                hwnd,
+                                if want {
+                                    "已开启开机自启动（将静默启动至托盘）"
+                                } else {
+                                    "已关闭开机自启动"
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            self.sw_autostart.checked = is_autostart_enabled();
+                            show_toast(&self.shared, hwnd, e);
+                        }
+                    }
+                    return EventResponse::HANDLED;
+                }
+                if r.btn_scroll_key.contains(m.position) {
+                    let mut s = self.shared.borrow_mut();
+                    let next = !s.hook_flags.rebinding_scroll_key.load(Ordering::Acquire);
+                    s.hook_flags
+                        .rebinding_scroll_key
+                        .store(next, Ordering::Release);
+                    s.last_status = if next {
+                        "请按下新的长图启停按键（如 Space / Shift / Ctrl，Esc 取消）".into()
+                    } else {
+                        "已取消修改长图启停热键".into()
+                    };
+                    return EventResponse::HANDLED;
+                }
+                if r.tab_gestures.contains(m.position) {
+                    self.right_tab = RightTab::Gestures;
+                    return EventResponse::HANDLED;
+                }
+                if r.tab_history.contains(m.position) {
+                    self.right_tab = RightTab::History;
+                    return EventResponse::HANDLED;
+                }
+                if r.tab_rack.contains(m.position) {
+                    self.right_tab = RightTab::Rack;
+                    return EventResponse::HANDLED;
+                }
+                if r.tab_monitor.contains(m.position) {
+                    self.right_tab = RightTab::Monitor;
+                    return EventResponse::HANDLED;
+                }
+                if self.right_tab == RightTab::Monitor && r.right_card.contains(m.position) {
+                    let mr = build_monitor_tab_rects(r.right_card);
+                    let mut changed = false;
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        if mr.btn_toggle.contains(m.position) {
+                            s.config.monitor.enabled = !s.config.monitor.enabled;
+                            changed = true;
+                        } else if mr.btn_layout.contains(m.position) {
+                            s.config.monitor.compact_mode = !s.config.monitor.compact_mode;
+                            changed = true;
+                        } else if mr.opts[0].contains(m.position) {
+                            s.config.monitor.click_through = !s.config.monitor.click_through;
+                            changed = true;
+                        } else if mr.opts[1].contains(m.position) {
+                            s.config.monitor.exclude_from_capture =
+                                !s.config.monitor.exclude_from_capture;
+                            changed = true;
+                        } else if mr.opts[2].contains(m.position) {
+                            let cur = s.config.monitor.opacity;
+                            s.config.monitor.opacity = if cur < 0.82 {
+                                0.88
+                            } else if cur < 0.92 {
+                                0.96
+                            } else {
+                                0.75
+                            };
+                            changed = true;
+                        } else if mr.opts[3].contains(m.position) {
+                            let wa = Win32WindowManager
+                                .primary_work_area()
+                                .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
+                            s.config.monitor.enabled = true;
+                            let mut cfg = s.config.monitor.clone();
+                            if let Some(ref mwin) = s.monitor_win {
+                                reset_monitor_position(mwin, &mut cfg, wa);
+                            }
+                            s.config.monitor = cfg;
+                            changed = true;
+                        }
+                        if changed {
+                            let cfg = s.config.monitor.clone();
+                            s.monitor_state.borrow_mut().config = cfg.clone();
+                            s.save_config();
+                            if let Some(ref mwin) = s.monitor_win {
+                                sync_monitor_window(mwin, &cfg);
+                            }
+                        }
+                    }
+                    if changed {
+                        return EventResponse::HANDLED;
+                    }
+                }
+                if self.right_tab == RightTab::Rack && r.right_card.contains(m.position) {
+                    let rr = build_rack_tab_rects(r.right_card);
+                    let hwnd = *self.self_hwnd.borrow();
+                    if rr.btn_toggle.contains(m.position) {
+                        let (ctrl, win_opt) = {
+                            let s = self.shared.borrow();
+                            (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
+                        };
+                        if let Some(win) = win_opt {
+                            ctrl.borrow_mut().toggle(&win);
+                            let enabled = ctrl.borrow().config.enabled;
+                            let mut s = self.shared.borrow_mut();
+                            s.config.rack.enabled = enabled;
+                            s.save_config();
+                        }
+                        return EventResponse::HANDLED;
+                    }
+                    if rr.btn_clear.contains(m.position) {
+                        let (ctrl, win_opt) = {
+                            let s = self.shared.borrow();
+                            (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
+                        };
+                        let removed = ctrl.borrow_mut().store.clear_all();
+                        if let Some(win) = win_opt {
+                            win.invalidate();
+                        }
+                        show_toast(
+                            &self.shared,
+                            hwnd,
+                            format!("已清空晾衣架上的 {removed} 张卡片"),
+                        );
+                        return EventResponse::HANDLED;
+                    }
+                    let mut config_changed = false;
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        if rr.toggles[0].contains(m.position) {
+                            s.config.rack.enabled = !s.config.rack.enabled;
+                            config_changed = true;
+                        } else if rr.toggles[1].contains(m.position) {
+                            s.config.rack.auto_capture = !s.config.rack.auto_capture;
+                            config_changed = true;
+                        } else if rr.toggles[2].contains(m.position) {
+                            s.config.rack.hide_envelope = !s.config.rack.hide_envelope;
+                            config_changed = true;
+                        } else if rr.toggles[3].contains(m.position) {
+                            s.config.rack.hide_basket = !s.config.rack.hide_basket;
+                            config_changed = true;
+                        } else {
+                            for i in 0..4 {
+                                if rr.themes[i].contains(m.position) {
+                                    s.config.rack.theme = i as u8;
+                                    config_changed = true;
+                                }
+                            }
+                            for i in 0..3 {
+                                if rr.sizes[i].contains(m.position) {
+                                    s.config.rack.size = i as u8;
+                                    config_changed = true;
+                                }
+                                if rr.modes[i].contains(m.position) {
+                                    s.config.rack.display_mode = i as u8;
+                                    config_changed = true;
+                                }
+                            }
+                        }
+                        if config_changed {
+                            let new_cfg = s.config.rack.clone();
+                            s.save_config();
+                            let win_opt = s.rack_win.clone();
+                            let mut rc = s.rack_ctrl.borrow_mut();
+                            rc.config = new_cfg.clone();
+                            if let Some(win) = win_opt {
+                                if !new_cfg.enabled {
+                                    rc.retract_now(&win);
+                                } else if new_cfg.display_mode == 1 {
+                                    rc.expand_now(&win);
+                                } else {
+                                    win.invalidate();
+                                }
+                            }
+                        }
+                    }
+                    if config_changed {
+                        return EventResponse::HANDLED;
+                    }
+                }
+                if self.right_tab == RightTab::History && r.right_card.contains(m.position) {
+                    let items = {
+                        let s = self.shared.borrow();
+                        collect_unified_items(
+                            &s.history,
+                            &s.clipboard_history,
+                            self.history_category,
+                            self.history_only_pinned,
+                        )
+                    };
+                    let hlayout = build_unified_layout(r.right_card, &items, self.history_page);
+                    if let Some(action) = hit_test_unified_history(&hlayout, m.position) {
+                        let hwnd = *self.self_hwnd.borrow();
+                        match action {
+                            HistoryClickAction::SwitchCategory(cat) => {
+                                self.history_category = cat;
+                                self.history_page = 0;
+                            }
+                            HistoryClickAction::TogglePinnedFilter => {
+                                self.history_only_pinned = !self.history_only_pinned;
+                                self.history_page = 0;
+                            }
+                            HistoryClickAction::PrevPage => {
+                                self.history_page = hlayout.page.saturating_sub(1);
+                            }
+                            HistoryClickAction::NextPage => {
+                                self.history_page = (hlayout.page + 1).min(hlayout.total_pages - 1);
+                            }
+                            HistoryClickAction::ClearCurrent => {
+                                let mut s = self.shared.borrow_mut();
+                                match self.history_category {
+                                    HistoryCategory::Clipboard => {
+                                        s.clipboard_history.clear_unpinned();
+                                        s.last_status = "已清空未固定的剪切板历史".into();
+                                    }
+                                    HistoryCategory::All => {
+                                        s.history.clear();
+                                        s.clipboard_history.clear_unpinned();
+                                        s.last_status = "已清空全部未固定历史".into();
+                                    }
+                                    _ => {
+                                        s.history.clear();
+                                        s.last_status = "已清空截图 / 贴图历史".into();
+                                    }
+                                }
+                                self.history_page = 0;
+                            }
+                            HistoryClickAction::Delete(src) => {
+                                let mut s = self.shared.borrow_mut();
+                                match src {
+                                    HistoryItemSource::Capture(id) => {
+                                        s.history.remove(id);
+                                    }
+                                    HistoryItemSource::Clipboard(id) => {
+                                        s.clipboard_history.remove(id);
+                                    }
+                                }
+                                s.last_status = "已删除该条历史记录".into();
+                            }
+                            HistoryClickAction::ToggleStar(HistoryItemSource::Clipboard(id)) => {
+                                let mut s = self.shared.borrow_mut();
+                                s.clipboard_history.toggle_pin(id);
+                                s.last_status = "已更新固定状态".into();
+                            }
+                            HistoryClickAction::ToggleStar(_) => {}
+                            HistoryClickAction::ShowQr(HistoryItemSource::Clipboard(id)) => {
+                                let text_opt = self
+                                    .shared
+                                    .borrow()
+                                    .clipboard_history
+                                    .entry_by_id(id)
+                                    .and_then(|e| match &e.kind {
+                                        ClipboardEntryKind::Text { text, .. } => Some(text.clone()),
+                                        _ => None,
+                                    });
+                                if let Some(t) = text_opt {
+                                    spawn_qr_popup(Rc::clone(&self.shared), hwnd, &t);
+                                }
+                            }
+                            HistoryClickAction::ShowQr(_) => {}
+                            HistoryClickAction::HangOnRack(src) => match src {
+                                HistoryItemSource::Capture(id) => {
+                                    let job = {
+                                        let s = self.shared.borrow();
+                                        s.history.entry_by_id(id).map(|e| {
+                                            let mut rc = s.rack_ctrl.borrow_mut();
+                                            let rack_dir = rc.store.base_dir().to_path_buf();
+                                            let rack_id = rc.store.alloc_id();
+                                            (
+                                                s.bg_tx.clone(),
+                                                s.history.base_dir().join(&e.file_name),
+                                                rack_dir,
+                                                rack_id,
+                                            )
+                                        })
+                                    };
+                                    if let Some((tx, img_path, rack_dir, rack_id)) = job {
+                                        let hwnd_raw = hwnd.0 as isize;
+                                        thread::spawn(move || match ScreenshotImage::load_png(&img_path) {
+                                            Ok(img) => {
+                                                if let Ok((item, thumb)) =
+                                                    RackStore::write_image_files(
+                                                        &rack_dir,
+                                                        rack_id,
+                                                        &img,
+                                                        String::new(),
+                                                    )
+                                                {
+                                                    send_bg_completion(
+                                                        &tx,
+                                                        hwnd_raw,
+                                                        BgCompletion::RackImageReady { item, thumb },
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => send_bg_completion(
+                                                &tx,
+                                                hwnd_raw,
+                                                BgCompletion::Toast(format!("上绳失败: {e}")),
+                                            ),
+                                        });
+                                    }
+                                }
+                                HistoryItemSource::Clipboard(id) => {
+                                    let entry_opt = self
+                                        .shared
+                                        .borrow()
+                                        .clipboard_history
+                                        .entry_by_id(id)
+                                        .cloned();
+                                    if let Some(entry) = entry_opt {
+                                        match entry.kind {
+                                            ClipboardEntryKind::Text { text, .. } => {
+                                                let (ctrl, win_opt) = {
+                                                    let s = self.shared.borrow();
+                                                    (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
+                                                };
+                                                let item_id = {
+                                                    let mut rc = ctrl.borrow_mut();
+                                                    if !rc.config.enabled {
+                                                        rc.config.enabled = true;
+                                                    }
+                                                    rc.store
+                                                        .add_text(&text)
+                                                        .and_then(|idx| rc.store.items().get(idx).map(|i| i.id))
+                                                };
+                                                if let (Some(id), Some(win)) = (item_id, win_opt) {
+                                                    ctrl.borrow_mut().notify_new_card(id, &win);
+                                                }
+                                                show_toast(&self.shared, hwnd, "已将文字挂上悬浮晾衣架");
+                                            }
+                                            ClipboardEntryKind::Image { file_name, .. } => {
+                                                let (tx, img_path, rack_dir, rack_id) = {
+                                                    let s = self.shared.borrow();
+                                                    let mut rc = s.rack_ctrl.borrow_mut();
+                                                    let rack_dir = rc.store.base_dir().to_path_buf();
+                                                    let rack_id = rc.store.alloc_id();
+                                                    (
+                                                        s.bg_tx.clone(),
+                                                        s.clipboard_history.base_dir().join(file_name),
+                                                        rack_dir,
+                                                        rack_id,
+                                                    )
+                                                };
+                                                let hwnd_raw = hwnd.0 as isize;
+                                                thread::spawn(move || {
+                                                    if let Ok(img) = ScreenshotImage::load_png(&img_path) {
+                                                        if let Ok((item, thumb)) =
+                                                            RackStore::write_image_files(
+                                                                &rack_dir,
+                                                                rack_id,
+                                                                &img,
+                                                                String::new(),
+                                                            )
+                                                        {
+                                                            send_bg_completion(
+                                                                &tx,
+                                                                hwnd_raw,
+                                                                BgCompletion::RackImageReady {
+                                                                    item,
+                                                                    thumb,
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            HistoryClickAction::Copy(src) => match src {
+                                HistoryItemSource::Capture(id) => {
+                                    let (tx, path_opt) = {
+                                        let s = self.shared.borrow();
+                                        let p = s
+                                            .history
+                                            .entry_by_id(id)
+                                            .map(|e| s.history.base_dir().join(&e.file_name));
+                                        (s.bg_tx.clone(), p)
+                                    };
+                                    if let Some(path) = path_opt {
+                                        let hwnd_raw = hwnd.0 as isize;
+                                        thread::spawn(move || {
+                                            let msg = match ScreenshotImage::load_png(&path) {
+                                                Ok(img) => {
+                                                    let _ = copy_bgra_to_clipboard(
+                                                        img.width, img.height, &img.bgra,
+                                                    );
+                                                    format!("已复制图片 ({}×{})", img.width, img.height)
+                                                }
+                                                Err(e) => format!("读取图片失败: {e}"),
+                                            };
+                                            send_bg_completion(&tx, hwnd_raw, BgCompletion::Toast(msg));
+                                        });
+                                    }
+                                }
+                                HistoryItemSource::Clipboard(id) => {
+                                    let entry_opt = self
+                                        .shared
+                                        .borrow()
+                                        .clipboard_history
+                                        .entry_by_id(id)
+                                        .cloned();
+                                    if let Some(entry) = entry_opt {
+                                        match entry.kind {
+                                            ClipboardEntryKind::Text { text, .. } => {
+                                                let _ = set_clipboard_text(&text);
+                                                show_toast(&self.shared, hwnd, "已复制历史文本到剪贴板");
+                                            }
+                                            ClipboardEntryKind::Image { file_name, .. } => {
+                                                let (tx, path) = {
+                                                    let s = self.shared.borrow();
+                                                    (
+                                                        s.bg_tx.clone(),
+                                                        s.clipboard_history.base_dir().join(file_name),
+                                                    )
+                                                };
+                                                let hwnd_raw = hwnd.0 as isize;
+                                                thread::spawn(move || {
+                                                    let msg = match ScreenshotImage::load_png(&path) {
+                                                        Ok(img) => {
+                                                            let _ = copy_bgra_to_clipboard(
+                                                                img.width, img.height, &img.bgra,
+                                                            );
+                                                            format!(
+                                                                "已复制图片 ({}×{})",
+                                                                img.width, img.height
+                                                            )
+                                                        }
+                                                        Err(e) => format!("读取图片失败: {e}"),
+                                                    };
+                                                    send_bg_completion(
+                                                        &tx,
+                                                        hwnd_raw,
+                                                        BgCompletion::Toast(msg),
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            HistoryClickAction::PinToScreen(src) => {
+                                let (tx, info_opt) = {
+                                    let s = self.shared.borrow();
+                                    let info = match src {
+                                        HistoryItemSource::Capture(id) => {
+                                            s.history.entry_by_id(id).map(|e| {
+                                                (
+                                                    s.history.base_dir().join(&e.file_name),
+                                                    e.screen_x,
+                                                    e.screen_y,
+                                                )
+                                            })
+                                        }
+                                        HistoryItemSource::Clipboard(id) => s
+                                            .clipboard_history
+                                            .entry_by_id(id)
+                                            .and_then(|e| match &e.kind {
+                                                ClipboardEntryKind::Image { file_name, .. } => Some((
+                                                    s.clipboard_history.base_dir().join(file_name),
+                                                    None,
+                                                    None,
+                                                )),
+                                                _ => None,
+                                            }),
+                                    };
+                                    (s.bg_tx.clone(), info)
+                                };
+                                if let Some((path, sx, sy)) = info_opt {
+                                    let cursor = Win32WindowManager
+                                        .cursor_position()
+                                        .unwrap_or(Point::new(320.0, 200.0));
+                                    let px = sx.unwrap_or((cursor.x - 80.0).max(40.0) as i32);
+                                    let py = sy.unwrap_or((cursor.y - 60.0).max(40.0) as i32);
+                                    let hwnd_raw = hwnd.0 as isize;
+                                    thread::spawn(move || match ScreenshotImage::load_png(&path) {
+                                        Ok(img) => send_bg_completion(
+                                            &tx,
+                                            hwnd_raw,
+                                            BgCompletion::Pin {
+                                                image: img,
+                                                screen_x: px,
+                                                screen_y: py,
+                                                record_history: false,
+                                            },
+                                        ),
+                                        Err(e) => send_bg_completion(
+                                            &tx,
+                                            hwnd_raw,
+                                            BgCompletion::Toast(format!("加载贴图失败: {e}")),
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        return EventResponse::HANDLED;
+                    }
+                }
+            }
+        }
+
+        if let Event::Mouse(m) = event {
+            if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                if r.titlebar.contains(m.position)
+                    && !r.btn_close.contains(m.position)
+                    && !r.btn_min.contains(m.position)
+                {
+                    ctx.push_command(WindowCommand::BeginDrag);
+                    return EventResponse::HANDLED;
+                }
+            }
+        }
+
+        EventResponse {
+            handled: repaint,
+            needs_repaint: repaint,
+        }
+    }
+
+    fn on_close_requested(&mut self) -> bool {
+        trim_shared_gpu_memory();
+        true
+    }
+
+    fn on_timer(&mut self, _hwnd: HWND, timer_id: usize) -> bool {
+        if timer_id != TIMER_RACK_EDGE {
+            return false;
+        }
+        let check = {
+            let s = self.shared.borrow();
+            if !s.config.rack.enabled
+                || s.config.rack.display_mode != 0
+                || s.screenshot_active
+                || s.active_long_screenshot.is_some()
+                || s.active_long_preview.is_some()
+            {
+                None
+            } else {
+                s.rack_win
+                    .clone()
+                    .map(|w| (Rc::clone(&s.rack_ctrl), w))
+            }
+        };
+        if let Some((ctrl, win)) = check {
+            let mut pt = POINT::default();
+            unsafe {
+                let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                if ctrl_down && GetCursorPos(&mut pt).is_ok() {
+                    let mut rc = ctrl.borrow_mut();
+                    let wa = rc.work_area;
+                    if !rc.expanded
+                        && pt.y <= wa.y as i32 + 4
+                        && pt.x >= wa.x as i32
+                        && pt.x <= wa.right() as i32
+                    {
+                        rc.expand_now(&win);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn on_custom_message(&mut self, hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> bool {
+        if msg == WM_CLIPBOARDUPDATE {
+            let seq = clipboard_sequence_number();
+            let already_seen = {
+                let mut s = self.shared.borrow_mut();
+                if seq != 0 && s.last_clip_seq == seq {
+                    true
+                } else {
+                    s.last_clip_seq = seq;
+                    false
+                }
+            };
+            if already_seen {
+                return true;
+            }
+
+            if let Ok(Some(text)) = get_clipboard_text() {
+                if !text.trim().is_empty() {
+                    let changed = self.shared.borrow_mut().clipboard_history.record_text(&text);
+                    if changed {
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    return true;
+                }
+            }
+            if let Ok(Some(img)) = get_clipboard_bgra() {
+                let (tx, clip_dir) = {
+                    let s = self.shared.borrow();
+                    (
+                        s.bg_tx.clone(),
+                        s.clipboard_history.base_dir().to_path_buf(),
+                    )
+                };
+                let hwnd_raw = hwnd.0 as isize;
+                thread::spawn(move || {
+                    if let Ok((entry, thumb)) =
+                        ClipboardHistoryStore::write_image_to_disk(&clip_dir, &img)
+                    {
+                        send_bg_completion(
+                            &tx,
+                            hwnd_raw,
+                            BgCompletion::ClipboardImageRecorded { entry, thumb },
+                        );
+                    }
+                });
+            }
+            return true;
+        }
+        if msg == WM_AITIY_HOOK_MSG {
+            self.drain_hook_messages(hwnd);
+            return true;
+        }
+        if msg == WM_AITIY_BG_DONE {
+            let mut need_repaint = false;
+            while let Ok(done) = self.bg_rx.try_recv() {
+                match done {
+                    BgCompletion::Toast(text) => {
+                        show_toast(&self.shared, hwnd, text);
+                    }
+                    BgCompletion::Pin {
+                        image,
+                        screen_x,
+                        screen_y,
+                        record_history,
+                    } => {
+                        spawn_image_pin(
+                            Rc::clone(&self.shared),
+                            hwnd,
+                            image,
+                            screen_x,
+                            screen_y,
+                            record_history,
+                        );
+                    }
+                    BgCompletion::LongPreview {
+                        image,
+                        direction,
+                        screen_x,
+                        screen_y,
+                    } => {
+                        launch_long_preview(
+                            Rc::clone(&self.shared),
+                            hwnd,
+                            image,
+                            direction,
+                            screen_x,
+                            screen_y,
+                        );
+                    }
+                    BgCompletion::HistoryRecorded { entry, thumb } => {
+                        self.shared
+                            .borrow_mut()
+                            .history
+                            .insert_recorded(entry, thumb);
+                        need_repaint = true;
+                    }
+                    BgCompletion::ClipboardImageRecorded { entry, thumb } => {
+                        self.shared
+                            .borrow_mut()
+                            .clipboard_history
+                            .insert_recorded_image(entry, thumb);
+                        need_repaint = true;
+                    }
+                    BgCompletion::RackImageReady { item, thumb } => {
+                        let (ctrl, win_opt) = {
+                            let s = self.shared.borrow();
+                            (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
+                        };
+                        let item_id = {
+                            let mut rc = ctrl.borrow_mut();
+                            let idx = rc.store.insert_image_item(item, thumb);
+                            rc.store.items().get(idx).map(|i| i.id)
+                        };
+                        if let (Some(id), Some(win)) = (item_id, win_opt) {
+                            ctrl.borrow_mut().notify_new_card(id, &win);
+                        }
+                        need_repaint = true;
+                    }
+                    BgCompletion::HardwareSample(snap) => {
+                        let (mstate, mwin_opt, mon_enabled) = {
+                            let s = self.shared.borrow();
+                            (
+                                Rc::clone(&s.monitor_state),
+                                s.monitor_win.clone(),
+                                s.config.monitor.enabled,
+                            )
+                        };
+                        mstate.borrow_mut().push_snapshot(snap);
+                        if mon_enabled {
+                            if let Some(mwin) = mwin_opt {
+                                mwin.invalidate();
+                            }
+                        }
+                        // Repaint Control Center so the titlebar live hardware pill & Monitor tab stay fresh
+                        need_repaint = true;
+                    }
+                }
+            }
+            if need_repaint {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            return true;
+        }
+        if msg == WM_AITIY_DRAIN_TASKS {
+            let tasks: Vec<AsyncUiTask> = {
+                let mut s = self.shared.borrow_mut();
+                s.pending_tasks.drain(..).collect()
+            };
+            for task in tasks {
+                match task {
+                    AsyncUiTask::ShowKeyEcho => {
+                        self.keyecho_win.show();
+                        self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
+                        self.keyecho_win.invalidate();
+                    }
+                    AsyncUiTask::InvalidateSettings => unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    },
+                    AsyncUiTask::OpenHistoryGallery => {
+                        self.right_tab = RightTab::History;
+                        self.history_category = HistoryCategory::All;
+                        self.history_page = 0;
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    AsyncUiTask::OpenMonitorTab => {
+                        self.right_tab = RightTab::Monitor;
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    AsyncUiTask::StartLongScreenshot {
+                        capture_rect,
+                        initial,
+                        direction,
+                    } => {
+                        self.shared.borrow_mut().gc_closed_windows();
+                        launch_long_screenshot(
+                            Rc::clone(&self.shared),
+                            hwnd,
+                            capture_rect,
+                            initial,
+                            direction,
+                        );
+                    }
+                }
+            }
+            return true;
+        }
+        if msg == WM_AITIY_GC {
+            self.shared.borrow_mut().gc_closed_windows();
+            trim_shared_gpu_memory();
+            return true;
+        }
+        if msg == WM_HOTKEY {
+            match wparam as i32 {
+                HOTKEY_SCREENSHOT => {
+                    launch_screenshot(Rc::clone(&self.shared), hwnd);
+                    return true;
+                }
+                HOTKEY_SELECTION => {
+                    launch_selection_toolbar(Rc::clone(&self.shared), hwnd);
+                    return true;
+                }
+                HOTKEY_CLIPBOARD => {
+                    self.right_tab = RightTab::History;
+                    self.history_category = HistoryCategory::Clipboard;
+                    self.history_page = 0;
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return true;
+                }
+                HOTKEY_RACK => {
+                    let (ctrl, win_opt) = {
+                        let s = self.shared.borrow();
+                        (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
+                    };
+                    if let Some(win) = win_opt {
+                        ctrl.borrow_mut().toggle(&win);
+                    }
+                    return true;
+                }
+                HOTKEY_MONITOR => {
+                    let mut s = self.shared.borrow_mut();
+                    s.config.monitor.enabled = !s.config.monitor.enabled;
+                    let cfg = s.config.monitor.clone();
+                    s.monitor_state.borrow_mut().config = cfg.clone();
+                    s.save_config();
+                    if let Some(ref mwin) = s.monitor_win {
+                        sync_monitor_window(mwin, &cfg);
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if msg != WM_AITIY_TRAY {
+            return false;
+        }
+        let mouse_msg = (lparam as u32) & 0xFFFF;
+        match mouse_msg {
+            WM_LBUTTONUP => {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                true
+            }
+            WM_RBUTTONUP => {
+                let paused = self.shared.borrow().config.paused;
+                let cmd = show_tray_context_menu(hwnd, paused);
+                if let Some(cmd) = cmd {
+                    match cmd {
+                        TrayCommand::OpenSettings => unsafe {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
+                        },
+                        TrayCommand::ToggleRack => {
+                            let (ctrl, win_opt) = {
+                                let s = self.shared.borrow();
+                                (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
+                            };
+                            if let Some(win) = win_opt {
+                                ctrl.borrow_mut().toggle(&win);
+                            }
+                        }
+                        TrayCommand::ToggleMonitor => {
+                            let mut s = self.shared.borrow_mut();
+                            s.config.monitor.enabled = !s.config.monitor.enabled;
+                            let cfg = s.config.monitor.clone();
+                            s.monitor_state.borrow_mut().config = cfg.clone();
+                            s.save_config();
+                            if let Some(ref mwin) = s.monitor_win {
+                                sync_monitor_window(mwin, &cfg);
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                        TrayCommand::OpenHistory => {
+                            self.right_tab = RightTab::History;
+                            self.history_category = HistoryCategory::All;
+                            self.history_page = 0;
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = SetForegroundWindow(hwnd);
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                        TrayCommand::OpenClipboard => {
+                            self.right_tab = RightTab::History;
+                            self.history_category = HistoryCategory::Clipboard;
+                            self.history_page = 0;
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = SetForegroundWindow(hwnd);
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                        TrayCommand::Screenshot => {
+                            launch_screenshot(Rc::clone(&self.shared), hwnd);
+                        }
+                        TrayCommand::TogglePause => {
+                            let mut s = self.shared.borrow_mut();
+                            s.config.paused = !s.config.paused;
+                            s.sync_hook_flags();
+                            s.update_tray_tooltip();
+                            s.save_config();
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                        TrayCommand::Exit => {
+                            post_quit();
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn main() {
+    let Some(_single_instance) =
+        SingleInstanceGuard::acquire("Local\\AitiyRS-SingleInstance-v7", "AitiyRS.Settings")
+    else {
+        return;
+    };
+
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
+
+    let config_path = AppConfig::default_path();
+    let config = AppConfig::load_or_default(&config_path);
+    let excluded_snapshot = config.excluded_processes.clone();
+    let virtual_rect = Win32WindowManager
+        .virtual_screen_rect()
+        .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1080.0));
+    let work_area = Win32WindowManager
+        .primary_work_area()
+        .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
+
+    info!(
+        config = %config_path.display(),
+        "Starting Aitiy-RS v4 (Dedicated Hook Thread + Zero-Deadlock LongScreenshot)"
+    );
+
+    let hook_flags = Arc::new(HookSharedFlags::default());
+    let (hook_tx, hook_rx) = mpsc::channel::<HookInputMessage>();
+    let (bg_tx, bg_rx) = mpsc::channel::<BgCompletion>();
+
+    let rack_store = RackStore::load_or_new(RackStore::default_dir());
+    let rack_ctrl = Rc::new(RefCell::new(RackController::new(
+        rack_store,
+        config.rack.clone(),
+        work_area,
+    )));
+    let monitor_state = Rc::new(RefCell::new(MonitorSharedState::new(
+        config.monitor.clone(),
+        config.dark_mode,
+    )));
+
+    let shared = Rc::new(RefCell::new(SharedAppState {
+        config,
+        config_path,
+        hook_flags: Arc::clone(&hook_flags),
+        bg_tx: bg_tx.clone(),
+        recognizer: GestureRecognizer::new(),
+        key_echo: KeyEchoState::new(),
+        find_mouse: FindMouseState::new(),
+        virtual_rect,
+        last_status: "就绪 · Ctrl+Alt+A 截图 · Ctrl+Alt+R 悬浮晾衣架 · Ctrl+Alt+M 硬件监控".into(),
+        tray: None,
+        active_screenshot: None,
+        active_long_screenshot: None,
+        active_long_preview: None,
+        active_selection: None,
+        remote_server: None,
+        remote_viewer: None,
+        scripts: ScriptManager::ensure_ready(),
+        screenshot_active: false,
+        gc_screenshot: false,
+        gc_long_screenshot: false,
+        gc_long_preview: false,
+        gc_selection: false,
+        gc_remote_viewer: false,
+        pending_tasks: VecDeque::new(),
+        pins: Vec::new(),
+        closed_pin_ids: Vec::new(),
+        next_pin_id: 1,
+        history: HistoryStore::load_or_new(HistoryStore::default_dir()),
+        clipboard_history: ClipboardHistoryStore::load_or_new(ClipboardHistoryStore::default_dir()),
+        last_clip_seq: clipboard_sequence_number(),
+        rack_ctrl: Rc::clone(&rack_ctrl),
+        rack_win: None,
+        monitor_state: Rc::clone(&monitor_state),
+        monitor_win: None,
+    }));
+    shared.borrow().sync_hook_flags();
+
+    let gesture_win = Rc::new(
+        Win32Window::create(
+            WindowConfig {
+                title: "Aitiy Gesture Overlay".into(),
+                class_name: "AitiyRS.Gesture".into(),
+                x: Some(virtual_rect.x as i32),
+                y: Some(virtual_rect.y as i32),
+                width: virtual_rect.width as u32,
+                height: virtual_rect.height as u32,
+                borderless: true,
+                transparent: true,
+                topmost: true,
+                click_through: true,
+                no_activate: true,
+                tool_window: true,
+                initially_visible: false,
+                physical_bounds: true,
+            },
+            Box::new(GestureOverlayDelegate {
+                shared: Rc::clone(&shared),
+            }),
+            false,
+        )
+        .expect("Failed to create Gesture Overlay window"),
+    );
+
+    let ke_w = 580;
+    let ke_h = 72;
+    let ke_x = (work_area.x + (work_area.width - ke_w as f32) * 0.5) as i32;
+    let ke_y = (work_area.bottom() - ke_h as f32 - 36.0) as i32;
+    let keyecho_win = Rc::new(
+        Win32Window::create(
+            WindowConfig {
+                title: "Aitiy KeyEcho".into(),
+                class_name: "AitiyRS.KeyEcho".into(),
+                x: Some(ke_x),
+                y: Some(ke_y),
+                width: ke_w,
+                height: ke_h,
+                borderless: true,
+                transparent: true,
+                topmost: true,
+                click_through: true,
+                no_activate: true,
+                tool_window: true,
+                initially_visible: false,
+                physical_bounds: false,
+            },
+            Box::new(KeyEchoOverlayDelegate {
+                shared: Rc::clone(&shared),
+            }),
+            false,
+        )
+        .expect("Failed to create KeyEcho HUD window"),
+    );
+
+    let findmouse_win = Rc::new(
+        Win32Window::create(
+            WindowConfig {
+                title: "Aitiy FindMouse".into(),
+                class_name: "AitiyRS.FindMouse".into(),
+                x: Some(virtual_rect.x as i32),
+                y: Some(virtual_rect.y as i32),
+                width: virtual_rect.width as u32,
+                height: virtual_rect.height as u32,
+                borderless: true,
+                transparent: true,
+                topmost: true,
+                click_through: true,
+                no_activate: true,
+                tool_window: true,
+                initially_visible: false,
+                physical_bounds: true,
+            },
+            Box::new(FindMouseOverlayDelegate {
+                shared: Rc::clone(&shared),
+            }),
+            false,
+        )
+        .expect("Failed to create FindMouse Overlay window"),
+    );
+
+    let start_minimized = std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized"));
+    let settings_hwnd_cell = Rc::new(RefCell::new(HWND::default()));
+    let settings_win = Rc::new(
+        Win32Window::create(
+            WindowConfig {
+                title: "Aitiy-RS 控制中心".into(),
+                class_name: "AitiyRS.Settings".into(),
+                width: 1060,
+                height: 680,
+                borderless: true,
+                transparent: true,
+                initially_visible: !start_minimized,
+                ..Default::default()
+            },
+            Box::new(SettingsWindowDelegate::new(
+                Rc::clone(&shared),
+                hook_rx,
+                bg_rx,
+                Rc::clone(&gesture_win),
+                Rc::clone(&keyecho_win),
+                Rc::clone(&findmouse_win),
+                Rc::clone(&settings_hwnd_cell),
+            )),
+            true,
+        )
+        .expect("Failed to create Settings window"),
+    );
+    *settings_hwnd_cell.borrow_mut() = settings_win.hwnd();
+
+    // Spawn the persistent Top-of-Screen Clothesline Rack window ("悬浮晾衣架")
+    {
+        let rack_action_shared = Rc::clone(&shared);
+        let settings_hwnd_for_rack = settings_win.hwnd();
+        match RackWindowDelegate::spawn(
+            Rc::clone(&rack_ctrl),
+            Box::new(move |act| match act {
+                RackHostAction::OpenHistoryGallery => {
+                    if let Ok(mut s) = rack_action_shared.try_borrow_mut() {
+                        s.pending_tasks.push_back(AsyncUiTask::OpenHistoryGallery);
+                    }
+                    post_app_msg(settings_hwnd_for_rack, WM_AITIY_DRAIN_TASKS);
+                }
+                RackHostAction::PinImage {
+                    image,
+                    screen_x,
+                    screen_y,
+                } => {
+                    spawn_image_pin(
+                        Rc::clone(&rack_action_shared),
+                        settings_hwnd_for_rack,
+                        image,
+                        screen_x,
+                        screen_y,
+                        true,
+                    );
+                }
+                RackHostAction::Toast(msg) => {
+                    show_toast(&rack_action_shared, settings_hwnd_for_rack, msg);
+                }
+                RackHostAction::ConfigChanged(cfg) => {
+                    {
+                        let mut s = rack_action_shared.borrow_mut();
+                        s.config.rack = cfg;
+                        s.save_config();
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(settings_hwnd_for_rack), None, false);
+                    }
+                }
+                RackHostAction::RevealInExplorer(path) => {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(format!("/select,\"{}\"", path.display()))
+                        .spawn();
+                }
+            }),
+        ) {
+            Ok(rwin) => {
+                shared.borrow_mut().rack_win = Some(rwin);
+            }
+            Err(e) => {
+                warn!(error = %e, "Failed to create Clothesline Rack window");
+            }
+        }
+    }
+
+    // Spawn the persistent floating Hardware Monitor widget ("硬件实时监控")
+    {
+        let mon_action_shared = Rc::clone(&shared);
+        let settings_hwnd_for_mon = settings_win.hwnd();
+        match MonitorWindowDelegate::spawn(
+            Rc::clone(&monitor_state),
+            work_area,
+            Box::new(move |act| match act {
+                MonitorHostAction::ConfigChanged(cfg) => {
+                    {
+                        let mut s = mon_action_shared.borrow_mut();
+                        s.config.monitor = cfg.clone();
+                        s.monitor_state.borrow_mut().config = cfg.clone();
+                        s.save_config();
+                        if let Some(ref mwin) = s.monitor_win {
+                            sync_monitor_window(mwin, &cfg);
+                        }
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(settings_hwnd_for_mon), None, false);
+                    }
+                }
+                MonitorHostAction::OpenMonitorTab => {
+                    if let Ok(mut s) = mon_action_shared.try_borrow_mut() {
+                        s.pending_tasks.push_back(AsyncUiTask::OpenMonitorTab);
+                    }
+                    post_app_msg(settings_hwnd_for_mon, WM_AITIY_DRAIN_TASKS);
+                }
+            }),
+        ) {
+            Ok(mwin) => {
+                shared.borrow_mut().monitor_win = Some(mwin);
+            }
+            Err(e) => {
+                warn!(error = %e, "Failed to create Hardware Monitor window");
+            }
+        }
+    }
+
+    // Background 1 Hz hardware telemetry sampler (zero UI blocking, instant clean stop on exit)
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop_flag = Arc::clone(&monitor_stop);
+        let mon_tx = bg_tx.clone();
+        let settings_raw = settings_win.hwnd().0 as isize;
+        thread::spawn(move || {
+            let mut sampler = SystemMonitorSampler::new();
+            // Send first reading quickly after 250ms so UI populates immediately
+            thread::sleep(Duration::from_millis(250));
+            if !stop_flag.load(Ordering::Acquire) {
+                let snap = sampler.sample();
+                send_bg_completion(&mon_tx, settings_raw, BgCompletion::HardwareSample(snap));
+            }
+            while !stop_flag.load(Ordering::Acquire) {
+                for _ in 0..10 {
+                    if stop_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let snap = sampler.sample();
+                send_bg_completion(&mon_tx, settings_raw, BgCompletion::HardwareSample(snap));
+            }
+        });
+    }
+
+    settings_win.set_timer(TIMER_RACK_EDGE, 75);
+
+    unsafe {
+        let _ = RegisterHotKey(
+            Some(settings_win.hwnd()),
+            HOTKEY_SCREENSHOT,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+            b'A' as u32,
+        );
+        let _ = RegisterHotKey(
+            Some(settings_win.hwnd()),
+            HOTKEY_SELECTION,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+            b'S' as u32,
+        );
+        let _ = RegisterHotKey(
+            Some(settings_win.hwnd()),
+            HOTKEY_CLIPBOARD,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+            b'V' as u32,
+        );
+        let _ = RegisterHotKey(
+            Some(settings_win.hwnd()),
+            HOTKEY_RACK,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+            b'R' as u32,
+        );
+        let _ = RegisterHotKey(
+            Some(settings_win.hwnd()),
+            HOTKEY_MONITOR,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+            b'M' as u32,
+        );
+    }
+    let _ = add_clipboard_listener(settings_win.hwnd());
+
+    if let Ok(tray) = Win32TrayIcon::new(
+        settings_win.hwnd(),
+        "Aitiy-RS (运行中 · 手势 / 截图长图 / 悬浮晾衣架 / 硬件监控)",
+    ) {
+        shared.borrow_mut().tray = Some(tray);
+    }
+
+    // Dedicated ultra-lightweight Hook Thread (NEVER blocks on UI, D2D, PNG, OCR, or TCP!)
+    let _hook_thread = DedicatedHookThread::start(
+        hook_flags,
+        hook_tx,
+        settings_win.hwnd(),
+        WM_AITIY_HOOK_MSG,
+        move || {
+            Win32WindowManager
+                .foreground_process_name()
+                .ok()
+                .flatten()
+                .is_some_and(|p| excluded_snapshot.iter().any(|e| e.eq_ignore_ascii_case(&p)))
+        },
+    );
+
+    run_win32_message_loop();
+
+    monitor_stop.store(true, Ordering::Release);
+    settings_win.kill_timer(TIMER_RACK_EDGE);
+    remove_clipboard_listener(settings_win.hwnd());
+    unsafe {
+        let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_SCREENSHOT);
+        let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_SELECTION);
+        let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_CLIPBOARD);
+        let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_RACK);
+        let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_MONITOR);
+    }
+    info!("Aitiy-RS exited cleanly");
+}

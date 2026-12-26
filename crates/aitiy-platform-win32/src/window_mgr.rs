@@ -1,0 +1,552 @@
+use std::cell::RefCell;
+
+use aitiy_platform::{PlatformError, WindowManager};
+use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SystemParametersInfoW, GWL_EXSTYLE,
+    LWA_ALPHA, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
+};
+use zui_core::{Point, Rect};
+
+thread_local! {
+    static FG_PROC_CACHE: RefCell<(isize, Option<String>)> = const { RefCell::new((0, None)) };
+}
+
+pub struct Win32WindowManager;
+
+impl WindowManager for Win32WindowManager {
+    fn foreground_window_title(&self) -> Result<Option<String>, PlatformError> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return Ok(None);
+            }
+            let mut buf = [0u16; 512];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len <= 0 {
+                return Ok(None);
+            }
+            Ok(Some(String::from_utf16_lossy(&buf[..len as usize])))
+        }
+    }
+
+    fn foreground_process_name(&self) -> Result<Option<String>, PlatformError> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return Ok(None);
+            }
+            let hwnd_key = hwnd.0 as isize;
+            if let Some(cached) = FG_PROC_CACHE.with(|c| {
+                let g = c.borrow();
+                if g.0 == hwnd_key {
+                    Some(g.1.clone())
+                } else {
+                    None
+                }
+            }) {
+                return Ok(cached);
+            }
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return Ok(None);
+            }
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return Ok(None);
+            };
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            let result = if ok && size > 0 {
+                let full = String::from_utf16_lossy(&buf[..size as usize]);
+                Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
+            } else {
+                None
+            };
+
+            FG_PROC_CACHE.with(|c| {
+                *c.borrow_mut() = (hwnd_key, result.clone());
+            });
+            Ok(result)
+        }
+    }
+
+    fn cursor_position(&self) -> Result<Point, PlatformError> {
+        unsafe {
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt).map_err(|e| PlatformError::Os(e.to_string()))?;
+            Ok(Point::new(pt.x as f32, pt.y as f32))
+        }
+    }
+
+    fn primary_work_area(&self) -> Result<Rect, PlatformError> {
+        unsafe {
+            let mut rc = RECT::default();
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut rc as *mut RECT as *mut std::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .map_err(|e| PlatformError::Os(e.to_string()))?;
+            Ok(Rect::new(
+                rc.left as f32,
+                rc.top as f32,
+                (rc.right - rc.left) as f32,
+                (rc.bottom - rc.top) as f32,
+            ))
+        }
+    }
+
+    fn virtual_screen_rect(&self) -> Result<Rect, PlatformError> {
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN) as f32;
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN) as f32;
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN) as f32;
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN) as f32;
+            Ok(Rect::new(x, y, w.max(1.0), h.max(1.0)))
+        }
+    }
+}
+
+/// Returns `true` if the screen point lies over the Windows taskbar or system tray overflow popup.
+/// Uses zero-IPC `FindWindowW` + `GetWindowRect` so it NEVER sends cross-process messages
+/// inside `WH_MOUSE_LL`.
+pub fn is_point_on_taskbar(pt: Point) -> bool {
+    let x = pt.x as i32;
+    let y = pt.y as i32;
+    for cls in [
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+    ] {
+        let name = HSTRING::from(cls);
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(&name, None) {
+                if !hwnd.0.is_null() {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(hwnd, &mut rc).is_ok()
+                        && x >= rc.left
+                        && x < rc.right
+                        && y >= rc.top
+                        && y < rc.bottom
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `pt` lies inside any visible, interactive (non-click-through) window
+/// belonging to OUR OWN process (`AitiyRS.Settings`, `AitiyRS.Pin`, `AitiyRS.LongScreenshot`, etc.).
+/// Uses zero-IPC `EnumWindows` + `GetWindowRect` so `WH_MOUSE_LL` never interferes with our own UI!
+pub fn is_point_on_own_window(pt: Point) -> bool {
+    struct OwnHit {
+        own_pid: u32,
+        x: i32,
+        y: i32,
+        hit: bool,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut OwnHit) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != ctx.own_pid {
+            return BOOL(1);
+        }
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+        if (ex & WS_EX_TRANSPARENT.0) != 0 {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rc).is_ok() }
+            && ctx.x >= rc.left
+            && ctx.x < rc.right
+            && ctx.y >= rc.top
+            && ctx.y < rc.bottom
+        {
+            ctx.hit = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut state = OwnHit {
+        own_pid: unsafe { GetCurrentProcessId() },
+        x: pt.x as i32,
+        y: pt.y as i32,
+        hit: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut OwnHit as isize));
+    }
+    state.hit
+}
+
+/// Snapshot of a visible top-level window (and its distinct visible child sub-regions)
+/// captured in exact front-to-back Z-order before the fullscreen screenshot overlay opens.
+#[derive(Debug, Clone)]
+pub struct DetectedWindow {
+    pub hwnd: isize,
+    pub rect_phys: Rect,
+    pub title: String,
+    pub children_phys: Vec<(isize, Rect)>,
+}
+
+/// Nested hierarchy of detected regions containing the cursor inside the topmost window,
+/// ordered from smallest (innermost control / panel) to largest (full top-level window).
+#[derive(Debug, Clone)]
+pub struct WindowHitChain {
+    pub hwnd: isize,
+    pub parent_rect_phys: Rect,
+    pub title: String,
+    pub levels_phys: Vec<Rect>,
+}
+
+fn clip_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    if x1 - x0 >= 16.0 && y1 - y0 >= 16.0 {
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+/// Enumerates all visible, non-cloaked, non-minimized top-level windows in front-to-back Z-order
+/// using accurate DWM extended frame bounds (excluding invisible Windows 10/11 shadow padding).
+/// Pure kernel/DWM queries — never sends cross-process `SendMessage` so hung apps cannot block it.
+pub fn enumerate_visible_windows(virtual_rect: Rect) -> Vec<DetectedWindow> {
+    struct EnumCtx {
+        own_pid: u32,
+        virtual_rect: Rect,
+        out: Vec<DetectedWindow>,
+    }
+
+    struct ChildCtx {
+        parent_rect: Rect,
+        parent_area: f32,
+        out: Vec<(isize, Rect)>,
+    }
+
+    unsafe extern "system" fn child_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut ChildCtx) };
+        if ctx.out.len() >= 64 {
+            return BOOL(0);
+        }
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rc).is_err() } {
+            return BOOL(1);
+        }
+        let raw = Rect::new(
+            rc.left as f32,
+            rc.top as f32,
+            (rc.right - rc.left) as f32,
+            (rc.bottom - rc.top) as f32,
+        );
+        if let Some(clipped) = clip_rect(raw, ctx.parent_rect) {
+            let area = clipped.width * clipped.height;
+            if clipped.width >= 20.0
+                && clipped.height >= 20.0
+                && area <= ctx.parent_area
+            {
+                let h = hwnd.0 as isize;
+                let dup = ctx.out.iter().any(|(eh, e)| {
+                    *eh == h
+                        || ((e.x - clipped.x).abs() <= 2.0
+                            && (e.y - clipped.y).abs() <= 2.0
+                            && (e.width - clipped.width).abs() <= 2.0
+                            && (e.height - clipped.height).abs() <= 2.0)
+                });
+                if !dup {
+                    ctx.out.push((h, clipped));
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe extern "system" fn top_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
+        if ctx.out.len() >= 96 {
+            return BOOL(0);
+        }
+        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+
+        // Skip our own process windows (Aitiy settings/overlay/HUD)
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == ctx.own_pid {
+            return BOOL(1);
+        }
+
+        // Skip cloaked UWP / virtual-desktop background windows
+        let mut cloaked: u32 = 0;
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+
+        // Skip invisible layered click-through helper overlays
+        let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+        if (ex & WS_EX_TRANSPARENT.0) != 0 {
+            return BOOL(1);
+        }
+        if (ex & WS_EX_LAYERED.0) != 0 {
+            let mut alpha: u8 = 255;
+            let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok() }
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha < 12
+            {
+                return BOOL(1);
+            }
+        }
+
+        // Skip desktop wallpaper / IME / tooltip shells
+        let mut cls_buf = [0u16; 128];
+        let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+        let class_name = if cls_len > 0 {
+            String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+        } else {
+            String::new()
+        };
+        if matches!(
+            class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "IME"
+                | "MSCTFIME UI"
+                | "tooltips_class32"
+                | "EdgeUiInputTopWndClass"
+                | "EdgeUiInputWndClass"
+                | "Shell_InputSwitchTopLevelWindow"
+                | "DummyDWMListenerWindow"
+                | "Windows.UI.Core.CoreWindow"
+        ) {
+            return BOOL(1);
+        }
+
+        // Prefer accurate DWM extended frame bounds (excludes Windows 10/11 invisible drop-shadow)
+        let mut rc = RECT::default();
+        let got_dwm = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rc as *mut RECT as *mut std::ffi::c_void,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+        };
+        if !got_dwm && unsafe { GetWindowRect(hwnd, &mut rc).is_err() } {
+            return BOOL(1);
+        }
+
+        let raw = Rect::new(
+            rc.left as f32,
+            rc.top as f32,
+            (rc.right - rc.left) as f32,
+            (rc.bottom - rc.top) as f32,
+        );
+        let Some(rect_phys) = clip_rect(raw, ctx.virtual_rect) else {
+            return BOOL(1);
+        };
+        if rect_phys.width < 32.0 || rect_phys.height < 28.0 {
+            return BOOL(1);
+        }
+
+        let mut title_buf = [0u16; 256];
+        let tlen = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&title_buf[..tlen as usize])
+        } else if class_name == "Shell_TrayWnd" || class_name == "Shell_SecondaryTrayWnd" {
+            "任务栏".to_string()
+        } else {
+            // Skip unnamed tiny tool windows (floating helper stubs)
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            class_name
+        };
+
+        let mut cctx = ChildCtx {
+            parent_rect: rect_phys,
+            parent_area: rect_phys.width * rect_phys.height,
+            out: Vec::new(),
+        };
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(hwnd),
+                Some(child_enum_proc),
+                LPARAM(&mut cctx as *mut ChildCtx as isize),
+            );
+        }
+
+        ctx.out.push(DetectedWindow {
+            hwnd: hwnd.0 as isize,
+            rect_phys,
+            title,
+            children_phys: cctx.out,
+        });
+        BOOL(1)
+    }
+
+    let mut ctx = EnumCtx {
+        own_pid: unsafe { GetCurrentProcessId() },
+        virtual_rect,
+        out: Vec::with_capacity(32),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(top_enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
+    }
+    ctx.out
+}
+
+/// Instant in-memory Z-order hit test returning the full nested containment chain
+/// (smallest child/UIA control -> intermediate panels -> full top-level window) at `phys_pt`.
+pub fn hit_test_window_chain(
+    windows: &[DetectedWindow],
+    phys_pt: Point,
+    extra_uia_rects: Option<&[Rect]>,
+) -> Option<WindowHitChain> {
+    let win = windows.iter().find(|w| w.rect_phys.contains(phys_pt))?;
+    let mut candidates: Vec<Rect> = win
+        .children_phys
+        .iter()
+        .map(|(_, r)| *r)
+        .filter(|r| r.contains(phys_pt))
+        .collect();
+    if let Some(uia_rects) = extra_uia_rects {
+        candidates.extend(uia_rects.iter().copied().filter(|r| r.contains(phys_pt)));
+    }
+    candidates.sort_by(|a, b| {
+        (a.width * a.height)
+            .partial_cmp(&(b.width * b.height))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Deduplicate near-identical nested containers so wheel/Tab steps feel crisp and meaningful
+    let mut levels_phys: Vec<Rect> = Vec::with_capacity(candidates.len() + 1);
+    for r in candidates {
+        let near_dup = levels_phys.iter().any(|e| {
+            (e.x - r.x).abs() <= 5.0
+                && (e.y - r.y).abs() <= 5.0
+                && (e.width - r.width).abs() <= 5.0
+                && (e.height - r.height).abs() <= 5.0
+        });
+        let near_parent = (win.rect_phys.x - r.x).abs() <= 5.0
+            && (win.rect_phys.y - r.y).abs() <= 5.0
+            && (win.rect_phys.width - r.width).abs() <= 5.0
+            && (win.rect_phys.height - r.height).abs() <= 5.0;
+        if !near_dup && !near_parent {
+            levels_phys.push(r);
+        }
+    }
+    levels_phys.push(win.rect_phys);
+
+    Some(WindowHitChain {
+        hwnd: win.hwnd,
+        parent_rect_phys: win.rect_phys,
+        title: win.title.clone(),
+        levels_phys,
+    })
+}
+
+/// Finds the deepest (smallest-area) visible child HWND under `phys_pt` inside `win`,
+/// falling back to `win.hwnd` itself when no smaller child HWND contains the cursor.
+pub fn deepest_child_hwnd_at(win: &DetectedWindow, phys_pt: Point) -> (isize, Rect) {
+    win.children_phys
+        .iter()
+        .copied()
+        .filter(|(_, r)| r.contains(phys_pt))
+        .min_by(|a, b| {
+            (a.1.width * a.1.height)
+                .partial_cmp(&(b.1.width * b.1.height))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or((win.hwnd, win.rect_phys))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn z_order_window_chain_merges_uia_and_orders_smallest_first() {
+        let windows = vec![
+            DetectedWindow {
+                hwnd: 101,
+                rect_phys: Rect::new(100.0, 100.0, 500.0, 400.0),
+                title: "Top Window".into(),
+                children_phys: vec![(102, Rect::new(120.0, 150.0, 300.0, 260.0))],
+            },
+            DetectedWindow {
+                hwnd: 202,
+                rect_phys: Rect::new(0.0, 0.0, 1200.0, 800.0),
+                title: "Background Window".into(),
+                children_phys: Vec::new(),
+            },
+        ];
+        let uia = vec![Rect::new(150.0, 180.0, 80.0, 40.0)];
+
+        let chain =
+            hit_test_window_chain(&windows, Point::new(180.0, 195.0), Some(&uia)).unwrap();
+        assert_eq!(chain.hwnd, 101);
+        assert_eq!(chain.title, "Top Window");
+        assert_eq!(chain.levels_phys.len(), 3);
+        // Level 0 = smallest UIA button (80x40), Level 1 = child panel (300x260), Level 2 = full window (500x400)
+        assert_eq!(chain.levels_phys[0].width, 80.0);
+        assert_eq!(chain.levels_phys[1].width, 300.0);
+        assert_eq!(chain.levels_phys[2].width, 500.0);
+
+        let bg = hit_test_window_chain(&windows, Point::new(800.0, 600.0), None).unwrap();
+        assert_eq!(bg.hwnd, 202);
+        assert_eq!(bg.levels_phys.len(), 1);
+    }
+}

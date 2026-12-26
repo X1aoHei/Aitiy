@@ -1,0 +1,8 @@
+[package]
+name = "zui-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zui-core.workspace = true
+thiserror.workspace = true

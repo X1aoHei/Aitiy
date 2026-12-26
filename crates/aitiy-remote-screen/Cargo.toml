@@ -1,0 +1,10 @@
+[package]
+name = "aitiy-remote-screen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aitiy-screenshot.workspace = true
+flate2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "aitiy-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zui-core.workspace = true
+thiserror.workspace = true

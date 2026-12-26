@@ -1,0 +1,8 @@
+[package]
+name = "aitiy-ocr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aitiy-screenshot.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "aitiy-gesture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aitiy-config.workspace = true
+zui-core.workspace = true

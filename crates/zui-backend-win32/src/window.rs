@@ -1,0 +1,661 @@
+use std::cell::RefCell;
+
+use tracing::{error, info, warn};
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, IsWindow, KillTimer, LoadCursorW, LoadIconW, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCAPTION, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+};
+use zui_core::{
+    CharEvent, CursorIcon, Event, EventCtx, EventResponse, KeyEvent, MouseButton, MouseEvent,
+    MouseEventKind, Point, Size, WheelEvent, WindowCommand,
+};
+use zui_render::{SurfaceBackend, SurfaceError, WindowConfig};
+
+use crate::{D2DCanvas, DCompSurface};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+pub fn enable_per_monitor_dpi_v2() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub fn post_quit() {
+    unsafe {
+        PostQuitMessage(0);
+    }
+}
+
+pub fn run_win32_message_loop() {
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+pub trait WindowDelegate {
+    fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, size: Size, dpi_scale: f32);
+    fn on_event(&mut self, event: &Event, size: Size, ctx: &mut EventCtx) -> EventResponse;
+
+    /// Return `true` to hide the window instead of destroying it on WM_CLOSE (e.g. minimize to tray).
+    fn on_close_requested(&mut self) -> bool {
+        false
+    }
+
+    /// Optional hook for custom Win32 messages (such as `WM_AITIY_TRAY`).
+    fn on_custom_message(&mut self, _hwnd: HWND, _msg: u32, _wparam: usize, _lparam: isize) -> bool {
+        false
+    }
+
+    /// Optional hook for `WM_TIMER` animation ticks. Return `true` to trigger a repaint.
+    fn on_timer(&mut self, _hwnd: HWND, _timer_id: usize) -> bool {
+        false
+    }
+}
+
+struct WindowState {
+    surface: DCompSurface,
+    delegate: Box<dyn WindowDelegate>,
+    tracking_mouse: bool,
+    current_cursor: CursorIcon,
+    quit_on_destroy: bool,
+}
+
+pub struct Win32Window {
+    hwnd: HWND,
+    no_activate: bool,
+    state: Box<RefCell<WindowState>>,
+}
+
+impl Win32Window {
+    pub fn create(
+        config: WindowConfig,
+        delegate: Box<dyn WindowDelegate>,
+        quit_on_destroy: bool,
+    ) -> Result<Self, SurfaceError> {
+        enable_per_monitor_dpi_v2();
+
+        unsafe {
+            let hinstance = GetModuleHandleW(None)
+                .map_err(|e| SurfaceError::Backend(format!("GetModuleHandleW failed: {e}")))?;
+            let class_name = HSTRING::from(config.class_name.as_str());
+            let title = HSTRING::from(config.title.as_str());
+
+            let app_icon_big = LoadImageW(
+                Some(hinstance.into()),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                48,
+                48,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+            .unwrap_or_default();
+            let app_icon_small = LoadImageW(
+                Some(hinstance.into()),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                16,
+                16,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .unwrap_or(app_icon_big);
+
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinstance.into(),
+                hIcon: app_icon_big,
+                hIconSm: app_icon_small,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let mut ex_style = if config.transparent {
+                WS_EX_NOREDIRECTIONBITMAP
+            } else {
+                Default::default()
+            };
+            if config.topmost {
+                ex_style |= WS_EX_TOPMOST;
+            }
+            if config.click_through {
+                ex_style |= WS_EX_TRANSPARENT;
+                if !config.transparent {
+                    ex_style |= WS_EX_LAYERED;
+                }
+            }
+            if config.no_activate {
+                ex_style |= WS_EX_NOACTIVATE;
+            }
+            if config.tool_window {
+                ex_style |= WS_EX_TOOLWINDOW;
+            }
+
+            let style = if config.borderless {
+                WS_POPUP
+            } else {
+                WS_OVERLAPPEDWINDOW
+            };
+
+            let hwnd = CreateWindowExW(
+                ex_style,
+                &class_name,
+                &title,
+                style,
+                config.x.unwrap_or(CW_USEDEFAULT),
+                config.y.unwrap_or(CW_USEDEFAULT),
+                config.width as i32,
+                config.height as i32,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .map_err(|e| SurfaceError::Backend(format!("CreateWindowExW failed: {e}")))?;
+
+            if !app_icon_big.0.is_null() {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(app_icon_big.0 as isize)),
+                );
+            }
+            if !app_icon_small.0.is_null() {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(app_icon_small.0 as isize)),
+                );
+            }
+
+            let dpi = GetDpiForWindow(hwnd);
+            let dpi_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+
+            let (phys_w, phys_h, logical_size) = if config.physical_bounds {
+                let pw = config.width as i32;
+                let ph = config.height as i32;
+                (
+                    pw,
+                    ph,
+                    Size::new(config.width as f32 / dpi_scale, config.height as f32 / dpi_scale),
+                )
+            } else {
+                let pw = (config.width as f32 * dpi_scale).round() as i32;
+                let ph = (config.height as f32 * dpi_scale).round() as i32;
+                (pw, ph, Size::new(config.width as f32, config.height as f32))
+            };
+
+            let pos_x = config.x.unwrap_or(220);
+            let pos_y = config.y.unwrap_or(140);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                pos_x,
+                pos_y,
+                phys_w,
+                phys_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+
+            let surface = DCompSurface::new(
+                hwnd,
+                logical_size,
+                dpi_scale,
+                !config.initially_visible,
+            )?;
+
+            let state = Box::new(RefCell::new(WindowState {
+                surface,
+                delegate,
+                tracking_mouse: false,
+                current_cursor: CursorIcon::Default,
+                quit_on_destroy,
+            }));
+
+            let state_ptr = &*state as *const RefCell<WindowState> as isize;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
+
+            if config.initially_visible {
+                let _ = ShowWindow(
+                    hwnd,
+                    if config.no_activate {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+
+            info!(
+                title = %config.title,
+                class = %config.class_name,
+                phys_w,
+                phys_h,
+                dpi_scale,
+                "Created Win32 DirectComposition window"
+            );
+
+            Ok(Self {
+                hwnd,
+                no_activate: config.no_activate,
+                state,
+            })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn show(&self) {
+        unsafe {
+            let _ = ShowWindow(
+                self.hwnd,
+                if self.no_activate {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_RESTORE
+                },
+            );
+            if !self.no_activate {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn hide(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.surface.trim();
+        }
+    }
+
+    pub fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn set_timer(&self, id: usize, interval_ms: u32) {
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), id, interval_ms, None);
+        }
+    }
+
+    pub fn kill_timer(&self, id: usize) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), id);
+        }
+    }
+
+    /// Excludes (or includes) this window from desktop screen captures (`BitBlt` / DXGI)
+    /// while remaining fully visible to the user (Windows 10 2004+ / Windows 11).
+    pub fn set_exclude_from_capture(&self, exclude: bool) {
+        unsafe {
+            let affinity = if exclude {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            let _ = SetWindowDisplayAffinity(self.hwnd, affinity);
+        }
+    }
+}
+
+impl Drop for Win32Window {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+        let _ = &self.state;
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowState>;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    let state_cell = unsafe { &*ptr };
+
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+
+        WM_PAINT => {
+            if let Ok(mut state) = state_cell.try_borrow_mut() {
+                let size = state.surface.logical_size();
+                let dpi = state.surface.dpi_scale();
+                let state_ref = &mut *state;
+                let res = state_ref
+                    .surface
+                    .render_frame(|canvas| state_ref.delegate.on_paint(canvas, size, dpi));
+                if let Err(SurfaceError::DeviceLost) = res {
+                    if let Err(e) = state_ref.surface.recover() {
+                        error!("Failed to recover DCompSurface: {e}");
+                    } else {
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                } else if let Err(e) = res {
+                    warn!("Frame render error: {e}");
+                }
+            }
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            return LRESULT(0);
+        }
+
+        WM_SIZE => {
+            let phys_w = (lparam.0 & 0xFFFF) as u16 as f32;
+            let phys_h = ((lparam.0 >> 16) & 0xFFFF) as u16 as f32;
+            if phys_w > 0.0 && phys_h > 0.0 {
+                if let Ok(mut state) = state_cell.try_borrow_mut() {
+                    let dpi = state.surface.dpi_scale();
+                    let logical = Size::new(phys_w / dpi, phys_h / dpi);
+                    if let Err(e) = state.surface.resize(logical, dpi) {
+                        warn!("Surface resize failed: {e}");
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            return LRESULT(0);
+        }
+
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u16 as f32;
+            let dpi_scale = if new_dpi > 0.0 { new_dpi / 96.0 } else { 1.0 };
+            let suggested = unsafe { *(lparam.0 as *const RECT) };
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            let logical = Size::new(
+                (rc.right - rc.left) as f32 / dpi_scale,
+                (rc.bottom - rc.top) as f32 / dpi_scale,
+            );
+            if let Ok(mut state) = state_cell.try_borrow_mut() {
+                let _ = state.surface.resize(logical, dpi_scale);
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return LRESULT(0);
+        }
+
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+        | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KEYUP
+        | WM_CHAR => {
+            let mut commands = Vec::new();
+            let mut needs_repaint = false;
+
+            if let Ok(mut state) = state_cell.try_borrow_mut() {
+                let dpi = state.surface.dpi_scale();
+                let size = state.surface.logical_size();
+
+                if msg == WM_MOUSEMOVE && !state.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    state.tracking_mouse = true;
+                } else if msg == WM_MOUSELEAVE {
+                    state.tracking_mouse = false;
+                }
+
+                let pos = lparam_to_logical_point(lparam, dpi);
+                let event = match msg {
+                    WM_MOUSEMOVE => Some(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Move,
+                        position: pos,
+                    })),
+                    WM_MOUSELEAVE => Some(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Leave,
+                        position: Point::new(-1.0, -1.0),
+                    })),
+                    WM_LBUTTONDOWN => Some(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        position: pos,
+                    })),
+                    WM_LBUTTONUP => Some(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Up(MouseButton::Left),
+                        position: pos,
+                    })),
+                    WM_RBUTTONDOWN => Some(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Right),
+                        position: pos,
+                    })),
+                    WM_RBUTTONUP => Some(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Up(MouseButton::Right),
+                        position: pos,
+                    })),
+                    WM_MBUTTONDOWN => Some(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Middle),
+                        position: pos,
+                    })),
+                    WM_MBUTTONUP => Some(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Up(MouseButton::Middle),
+                        position: pos,
+                    })),
+                    WM_MOUSEWHEEL => {
+                        let delta = ((wparam.0 >> 16) as i16) as f32 / WHEEL_DELTA as f32;
+                        Some(Event::Wheel(WheelEvent {
+                            delta_x: 0.0,
+                            delta_y: delta,
+                            position: pos,
+                        }))
+                    }
+                    WM_KEYDOWN | WM_KEYUP => Some(Event::Key(KeyEvent {
+                        vk_code: wparam.0 as u32,
+                        is_down: msg == WM_KEYDOWN,
+                        is_repeat: (lparam.0 & (1 << 30)) != 0,
+                    })),
+                    WM_CHAR => char::from_u32(wparam.0 as u32).map(|ch| Event::Char(CharEvent { ch })),
+                    _ => None,
+                };
+
+                if let Some(ev) = event {
+                    let mut ctx = EventCtx::default();
+                    let resp = state.delegate.on_event(&ev, size, &mut ctx);
+                    needs_repaint = resp.needs_repaint || ctx.needs_repaint;
+                    commands = ctx.commands;
+                }
+            }
+
+            for cmd in commands {
+                match cmd {
+                    WindowCommand::BeginDrag => unsafe {
+                        let _ = ReleaseCapture();
+                        SendMessageW(
+                            hwnd,
+                            WM_NCLBUTTONDOWN,
+                            Some(WPARAM(HTCAPTION as usize)),
+                            Some(LPARAM(0)),
+                        );
+                    },
+                    WindowCommand::Minimize => unsafe {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    },
+                    WindowCommand::Close => unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    },
+                    WindowCommand::SetCursor(cursor) => {
+                        if let Ok(mut state) = state_cell.try_borrow_mut() {
+                            state.current_cursor = cursor;
+                        }
+                        apply_cursor(cursor);
+                    }
+                    WindowCommand::ResizePhysical(w, h) => unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            w as i32,
+                            h as i32,
+                            SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
+                        );
+                    },
+                }
+            }
+
+            if needs_repaint {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            return LRESULT(0);
+        }
+
+        WM_TIMER => {
+            let repaint = state_cell
+                .try_borrow_mut()
+                .map(|mut s| s.delegate.on_timer(hwnd, wparam.0))
+                .unwrap_or(false);
+            if repaint {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            return LRESULT(0);
+        }
+
+        WM_SHOWWINDOW => {
+            // Never call DXGI ResizeBuffers synchronously inside WM_SHOWWINDOW.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+
+        WM_CLOSE => {
+            let hide_instead = state_cell
+                .try_borrow_mut()
+                .map(|mut s| {
+                    let hide = s.delegate.on_close_requested();
+                    if hide {
+                        s.surface.trim();
+                    }
+                    hide
+                })
+                .unwrap_or(false);
+            if hide_instead {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                return LRESULT(0);
+            }
+        }
+
+        WM_DESTROY => {
+            let quit = state_cell
+                .try_borrow()
+                .map(|s| s.quit_on_destroy)
+                .unwrap_or(true);
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if quit {
+                    PostQuitMessage(0);
+                }
+            }
+            return LRESULT(0);
+        }
+
+        _ => {
+            let handled = state_cell
+                .try_borrow_mut()
+                .map(|mut s| s.delegate.on_custom_message(hwnd, msg, wparam.0, lparam.0))
+                .unwrap_or(false);
+            if handled {
+                return LRESULT(0);
+            }
+        }
+    }
+
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn lparam_to_logical_point(lparam: LPARAM, dpi_scale: f32) -> Point {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32 / dpi_scale;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / dpi_scale;
+    Point::new(x, y)
+}
+
+fn apply_cursor(cursor: CursorIcon) {
+    let res = match cursor {
+        CursorIcon::Default => IDC_ARROW,
+        CursorIcon::Pointer => IDC_HAND,
+        CursorIcon::Text => IDC_IBEAM,
+        CursorIcon::Move => IDC_SIZEALL,
+        CursorIcon::Crosshair => IDC_CROSS,
+    };
+    unsafe {
+        if let Ok(hcursor) = LoadCursorW(None, res) {
+            SetCursor(Some(hcursor));
+        }
+    }
+}
