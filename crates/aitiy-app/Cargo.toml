@@ -2,6 +2,8 @@
 name = "aitiy-app"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [[bin]]
 name = "aitiy-rs-v6"
