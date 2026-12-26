@@ -26,7 +26,6 @@ members = [
 version = "0.1.0"
 edition = "2024"
 repository = "https://github.com/X1aoHei/Aitiy"
-homepage = "https://github.com/X1aoHei/Aitiy"
 
 [workspace.dependencies]
 zui-core = { path = "crates/zui-core" }
