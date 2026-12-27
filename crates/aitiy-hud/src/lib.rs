@@ -125,6 +125,9 @@ impl FindMouseState {
         self.cursor = cursor;
         self.active_since = Some(now);
         self.reversals.clear();
+        self.last_x = Some(cursor.x);
+        self.anchor_x = cursor.x;
+        self.last_dir = 0;
     }
 
     /// Feed a global mouse move sample. Returns `true` if a shake just triggered FindMouse.
@@ -137,7 +140,6 @@ impl FindMouseState {
             return false;
         };
         let dx = pt.x - prev_x;
-        self.last_x = Some(pt.x);
 
         let dir = if dx > 4.0 {
             1
@@ -148,13 +150,22 @@ impl FindMouseState {
         };
 
         if dir != 0 {
-            if self.last_dir != 0 && dir != self.last_dir && (pt.x - self.anchor_x).abs() >= 45.0 {
+            // Only advance last_x once displacement exceeds 4px so 500–1000 Hz mice accumulate cleanly
+            self.last_x = Some(pt.x);
+            if self.last_dir == 0 {
+                self.anchor_x = pt.x;
+                self.last_dir = dir;
+            } else if dir == self.last_dir {
+                // Track the farthest peak reached in the current stroke direction
+                if (dir > 0 && pt.x > self.anchor_x) || (dir < 0 && pt.x < self.anchor_x) {
+                    self.anchor_x = pt.x;
+                }
+            } else if (pt.x - self.anchor_x).abs() >= 45.0 {
+                // Accept reversal only after traveling >= 45px back from the stroke peak
                 self.reversals.push_back(now);
                 self.anchor_x = pt.x;
-            } else if self.last_dir == 0 {
-                self.anchor_x = pt.x;
+                self.last_dir = dir;
             }
-            self.last_dir = dir;
         }
 
         let window = Duration::from_millis(550);
@@ -284,6 +295,38 @@ mod tests {
         }
         assert!(triggered);
         assert!(fm.progress(t0 + Duration::from_millis(300)).is_some());
+    }
+
+    #[test]
+    fn find_mouse_works_on_high_polling_rate_and_ignores_micro_jitter() {
+        // 1000 Hz mouse moving in 2px increments across 100px reversals
+        let mut fm = FindMouseState::new();
+        let t0 = Instant::now();
+        let mut x = 500.0f32;
+        let mut ms = 0u64;
+        let mut triggered = false;
+        for step_dir in [2.0f32, -2.0, 2.0, -2.0, 2.0] {
+            for _ in 0..45 {
+                x += step_dir;
+                ms += 1;
+                if fm.on_mouse_move(Point::new(x, 400.0), t0 + Duration::from_millis(ms)) {
+                    triggered = true;
+                }
+            }
+        }
+        assert!(triggered, "should trigger on 1000Hz 2px-step shake");
+
+        // Unidirectional movement with tiny 6px micro-jitters must NOT trigger
+        let mut fm2 = FindMouseState::new();
+        let mut x2 = 100.0f32;
+        let mut false_trigger = false;
+        for i in 0..20u64 {
+            x2 += 30.0;
+            false_trigger |= fm2.on_mouse_move(Point::new(x2, 400.0), t0 + Duration::from_millis(i * 10));
+            x2 -= 6.0;
+            false_trigger |= fm2.on_mouse_move(Point::new(x2, 400.0), t0 + Duration::from_millis(i * 10 + 5));
+        }
+        assert!(!false_trigger, "unidirectional micro-jitter must not trigger");
     }
 
     #[test]

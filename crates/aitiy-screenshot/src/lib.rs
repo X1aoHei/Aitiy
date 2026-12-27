@@ -46,6 +46,12 @@ impl ScreenshotImage {
 
     /// Crop a physical-pixel rectangle clamped to the image bounds.
     pub fn crop(&self, rect: Rect) -> Option<Self> {
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(4))?;
+        if self.bgra.len() < expected {
+            return None;
+        }
         let x0 = (rect.x.round() as i32).clamp(0, self.width as i32) as u32;
         let y0 = (rect.y.round() as i32).clamp(0, self.height as i32) as u32;
         let x1 = (rect.right().round() as i32).clamp(0, self.width as i32) as u32;
@@ -77,7 +83,13 @@ impl ScreenshotImage {
 
     /// Generates a compact aspect-preserving BGRA thumbnail capped within `max_w x max_h`.
     pub fn make_thumbnail(&self, max_w: u32, max_h: u32) -> Self {
-        if self.width == 0 || self.height == 0 {
+        let Some(expected) = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return Self::new(0, 0, Vec::new());
+        };
+        if self.width == 0 || self.height == 0 || max_w == 0 || max_h == 0 || self.bgra.len() < expected {
             return Self::new(0, 0, Vec::new());
         }
         let scale = (max_w as f32 / self.width as f32)
@@ -103,7 +115,7 @@ impl ScreenshotImage {
     /// Save the BGRA32 image as a standard RGBA PNG file using row-by-row streaming
     /// (zero full-image duplicate memory allocation).
     pub fn save_png(&self, path: &Path) -> Result<(), ScreenshotError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let file = File::create(path)?;

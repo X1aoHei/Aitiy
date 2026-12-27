@@ -45,12 +45,19 @@ pub fn compile_hlsl_pixel_shader(source: &str, entry_point: &str) -> Result<Vec<
         if let Err(e) = res {
             let detail = err_blob
                 .as_ref()
-                .map(|b| {
-                    let slice = std::slice::from_raw_parts(
-                        b.GetBufferPointer() as *const u8,
-                        b.GetBufferSize(),
-                    );
-                    String::from_utf8_lossy(slice).into_owned()
+                .and_then(|b| {
+                    let ptr = b.GetBufferPointer() as *const u8;
+                    let len = b.GetBufferSize();
+                    if ptr.is_null() || len == 0 {
+                        None
+                    } else {
+                        let slice = std::slice::from_raw_parts(ptr, len);
+                        Some(
+                            String::from_utf8_lossy(slice)
+                                .trim_end_matches('\0')
+                                .to_owned(),
+                        )
+                    }
                 })
                 .unwrap_or_else(|| e.to_string());
             return Err(SurfaceError::Backend(format!("HLSL compile error: {detail}")));
@@ -58,8 +65,12 @@ pub fn compile_hlsl_pixel_shader(source: &str, entry_point: &str) -> Result<Vec<
 
         let blob = code_blob
             .ok_or_else(|| SurfaceError::Backend("D3DCompile returned null bytecode".into()))?;
-        let slice =
-            std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
+        let ptr = blob.GetBufferPointer() as *const u8;
+        let len = blob.GetBufferSize();
+        if ptr.is_null() || len == 0 {
+            return Err(SurfaceError::Backend("D3DCompile returned empty bytecode".into()));
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
         Ok(slice.to_vec())
     }
 }

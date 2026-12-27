@@ -71,7 +71,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, KillTimer, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE,
+    GetCursorPos, KillTimer, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
     WM_APP, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
 };
 use zui_backend_win32::{
@@ -101,6 +101,8 @@ const WM_AITIY_BG_DONE: u32 = WM_APP + 205;
 
 enum AsyncUiTask {
     ShowKeyEcho,
+    HideKeyEcho,
+    HideFindMouse,
     HideGestureOverlay,
     InvalidateSettings,
     OpenHistoryGallery,
@@ -143,6 +145,8 @@ enum BgCompletion {
     RackImageReady {
         item: RackItem,
         thumb: ScreenshotImage,
+        force_enable: bool,
+        toast: Option<String>,
     },
     HardwareSample(HardwareSnapshot),
 }
@@ -366,7 +370,16 @@ fn hang_image_to_rack_async(
         if let Ok((item, thumb)) =
             RackStore::write_image_files(&rack_dir, rack_id, &image, String::new())
         {
-            send_bg_completion(&tx, hwnd_raw, BgCompletion::RackImageReady { item, thumb });
+            send_bg_completion(
+                &tx,
+                hwnd_raw,
+                BgCompletion::RackImageReady {
+                    item,
+                    thumb,
+                    force_enable: false,
+                    toast: None,
+                },
+            );
         }
     });
 }
@@ -1076,6 +1089,7 @@ impl WindowDelegate for GestureOverlayDelegate {
 
 struct KeyEchoOverlayDelegate {
     shared: Rc<RefCell<SharedAppState>>,
+    settings_hwnd: Rc<RefCell<HWND>>,
 }
 
 impl WindowDelegate for KeyEchoOverlayDelegate {
@@ -1152,8 +1166,12 @@ impl WindowDelegate for KeyEchoOverlayDelegate {
         if !alive {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_KEY_ECHO);
-                let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            let sh = *self.settings_hwnd.borrow();
+            if let Ok(mut s) = self.shared.try_borrow_mut() {
+                s.pending_tasks.push_back(AsyncUiTask::HideKeyEcho);
+            }
+            post_app_msg(sh, WM_AITIY_DRAIN_TASKS);
             return false;
         }
         true
@@ -1162,6 +1180,7 @@ impl WindowDelegate for KeyEchoOverlayDelegate {
 
 struct FindMouseOverlayDelegate {
     shared: Rc<RefCell<SharedAppState>>,
+    settings_hwnd: Rc<RefCell<HWND>>,
 }
 
 impl WindowDelegate for FindMouseOverlayDelegate {
@@ -1248,8 +1267,12 @@ impl WindowDelegate for FindMouseOverlayDelegate {
         if !active {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_FIND_MOUSE);
-                let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            let sh = *self.settings_hwnd.borrow();
+            if let Ok(mut s) = self.shared.try_borrow_mut() {
+                s.pending_tasks.push_back(AsyncUiTask::HideFindMouse);
+            }
+            post_app_msg(sh, WM_AITIY_DRAIN_TASKS);
             return false;
         }
         true
@@ -2438,6 +2461,29 @@ impl SettingsWindowDelegate {
         }
     }
 
+    fn toggle_rack_and_sync(&self, hwnd: HWND) {
+        let (ctrl, win_opt) = {
+            let s = self.shared.borrow();
+            (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
+        };
+        if let Some(win) = win_opt {
+            let now_enabled = {
+                let mut rc = ctrl.borrow_mut();
+                rc.toggle(&win);
+                rc.config.enabled
+            };
+            let mut s = self.shared.borrow_mut();
+            if s.config.rack.enabled != now_enabled {
+                s.config.rack.enabled = now_enabled;
+                s.save_config();
+            }
+            drop(s);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+
     fn drain_hook_messages(&mut self, hwnd: HWND) {
         self.shared
             .borrow()
@@ -2445,9 +2491,14 @@ impl SettingsWindowDelegate {
             .notify_pending
             .store(false, Ordering::Release);
 
-        let mut need_gesture_show = false;
-        let mut need_gesture_paint = false;
-        let mut need_gesture_hide = false;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum GestureOverlayOp {
+            None,
+            Show,
+            Paint,
+            Hide,
+        }
+        let mut gesture_op = GestureOverlayOp::None;
         let mut replay_rclick_pt: Option<Point> = None;
         let mut actions_to_run: Vec<(Option<Point>, ActionId)> = Vec::new();
         let mut need_find_show = false;
@@ -2477,9 +2528,9 @@ impl SettingsWindowDelegate {
                         let cfg = s.config.gesture.clone();
                         if s.recognizer.push_point(pt, &cfg) {
                             if !was_triggered {
-                                need_gesture_show = true;
-                            } else {
-                                need_gesture_paint = true;
+                                gesture_op = GestureOverlayOp::Show;
+                            } else if gesture_op != GestureOverlayOp::Show {
+                                gesture_op = GestureOverlayOp::Paint;
                             }
                         }
                     }
@@ -2491,7 +2542,7 @@ impl SettingsWindowDelegate {
                         if !was_triggered {
                             replay_rclick_pt = Some(pt);
                         } else {
-                            need_gesture_hide = true;
+                            gesture_op = GestureOverlayOp::Hide;
                             let matched = s
                                 .recognizer
                                 .match_binding(&s.config.gesture.bindings)
@@ -2537,13 +2588,14 @@ impl SettingsWindowDelegate {
         }
 
         // Execute all UI & OS actions cleanly OUTSIDE any `shared` borrow!
-        if need_gesture_hide {
-            self.gesture_win.hide();
-        } else if need_gesture_show {
-            self.gesture_win.show();
-            self.gesture_win.paint_now();
-        } else if need_gesture_paint {
-            self.gesture_win.paint_now();
+        match gesture_op {
+            GestureOverlayOp::Hide => self.gesture_win.hide(),
+            GestureOverlayOp::Show => {
+                self.gesture_win.show();
+                self.gesture_win.paint_now();
+            }
+            GestureOverlayOp::Paint => self.gesture_win.paint_now(),
+            GestureOverlayOp::None => {}
         }
         if let Some(pt) = replay_rclick_pt {
             replay_right_click_at(pt);
@@ -2576,13 +2628,7 @@ impl SettingsWindowDelegate {
                     launch_screenshot(Rc::clone(&self.shared), hwnd);
                 }
                 ActionId::ToggleRack => {
-                    let (ctrl, win_opt) = {
-                        let s = self.shared.borrow();
-                        (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
-                    };
-                    if let Some(win) = win_opt {
-                        ctrl.borrow_mut().toggle(&win);
-                    }
+                    self.toggle_rack_and_sync(hwnd);
                 }
                 ActionId::ToggleMonitor => {
                     let mut s = self.shared.borrow_mut();
@@ -3279,11 +3325,16 @@ impl WindowDelegate for SettingsWindowDelegate {
                 (s.remote_server.is_some(), s.virtual_rect)
             };
             if is_running {
-                let mut s = self.shared.borrow_mut();
-                s.remote_viewer = None;
-                s.remote_server = None;
-                s.last_status = "已停止局域网远程屏幕共享".into();
+                let (prev_viewer, prev_server) = {
+                    let mut s = self.shared.borrow_mut();
+                    s.gc_remote_viewer = false;
+                    s.last_status = "已停止局域网远程屏幕共享".into();
+                    (s.remote_viewer.take(), s.remote_server.take())
+                };
+                drop(prev_viewer);
+                drop(prev_server);
             } else {
+                gc_shared_windows(&self.shared);
                 let bind = format!("0.0.0.0:{DEFAULT_PORT}");
                 match RemoteScreenServer::start(&bind, move || {
                     Win32ScreenCapture
@@ -3306,6 +3357,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                         )
                         .ok();
                         let mut s = self.shared.borrow_mut();
+                        s.gc_remote_viewer = false;
                         s.remote_server = Some(srv);
                         s.remote_viewer = viewer;
                         s.last_status = format!("远程屏幕已开启 (:{DEFAULT_PORT})");
@@ -3419,7 +3471,7 @@ impl WindowDelegate for SettingsWindowDelegate {
             }
         }
 
-        // Mouse wheel turns pages smoothly inside unified History grid
+        // Mouse wheel turns pages smoothly inside unified History grid or tunes Monitor opacity
         if let Event::Wheel(w) = event {
             if self.right_tab == RightTab::History && r.right_card.contains(w.position) {
                 let total_pages = {
@@ -3432,11 +3484,26 @@ impl WindowDelegate for SettingsWindowDelegate {
                     );
                     items.len().div_ceil(9).max(1)
                 };
+                self.history_page = self.history_page.min(total_pages - 1);
                 if w.delta_y < 0.0 && self.history_page + 1 < total_pages {
                     self.history_page += 1;
                     return EventResponse::HANDLED;
                 } else if w.delta_y > 0.0 && self.history_page > 0 {
                     self.history_page -= 1;
+                    return EventResponse::HANDLED;
+                }
+            } else if self.right_tab == RightTab::Monitor {
+                let mr = build_monitor_tab_rects(r.right_card);
+                if mr.opts[2].contains(w.position) {
+                    let delta = if w.delta_y > 0.0 { 0.05 } else { -0.05 };
+                    let mut s = self.shared.borrow_mut();
+                    s.config.monitor.opacity = (s.config.monitor.opacity + delta).clamp(0.55, 0.98);
+                    let cfg = s.config.monitor.clone();
+                    s.monitor_state.borrow_mut().config = cfg.clone();
+                    s.save_config();
+                    if let Some(ref mwin) = s.monitor_win {
+                        sync_monitor_window(mwin, &cfg);
+                    }
                     return EventResponse::HANDLED;
                 }
             }
@@ -3807,12 +3874,15 @@ impl WindowDelegate for SettingsWindowDelegate {
                             s.save_config();
                             let win_opt = s.rack_win.clone();
                             let mut rc = s.rack_ctrl.borrow_mut();
+                            let prev_mode = rc.config.display_mode;
                             rc.config = new_cfg.clone();
                             if let Some(win) = win_opt {
                                 if !new_cfg.enabled {
                                     rc.retract_now(&win);
                                 } else if new_cfg.display_mode == 1 {
                                     rc.expand_now(&win);
+                                } else if prev_mode == 1 && rc.expanded {
+                                    rc.retract_now(&win);
                                 } else {
                                     win.invalidate();
                                 }
@@ -3880,11 +3950,27 @@ impl WindowDelegate for SettingsWindowDelegate {
                                         s.clipboard_history.remove(id);
                                     }
                                 }
+                                let rem = collect_unified_items(
+                                    &s.history,
+                                    &s.clipboard_history,
+                                    self.history_category,
+                                    self.history_only_pinned,
+                                );
+                                let max_p = rem.len().div_ceil(9).max(1) - 1;
+                                self.history_page = self.history_page.min(max_p);
                                 s.last_status = "已删除该条历史记录".into();
                             }
                             HistoryClickAction::ToggleStar(HistoryItemSource::Clipboard(id)) => {
                                 let mut s = self.shared.borrow_mut();
                                 s.clipboard_history.toggle_pin(id);
+                                let rem = collect_unified_items(
+                                    &s.history,
+                                    &s.clipboard_history,
+                                    self.history_category,
+                                    self.history_only_pinned,
+                                );
+                                let max_p = rem.len().div_ceil(9).max(1) - 1;
+                                self.history_page = self.history_page.min(max_p);
                                 s.last_status = "已更新固定状态".into();
                             }
                             HistoryClickAction::ToggleStar(_) => {}
@@ -3934,7 +4020,12 @@ impl WindowDelegate for SettingsWindowDelegate {
                                                     send_bg_completion(
                                                         &tx,
                                                         hwnd_raw,
-                                                        BgCompletion::RackImageReady { item, thumb },
+                                                        BgCompletion::RackImageReady {
+                                                            item,
+                                                            thumb,
+                                                            force_enable: true,
+                                                            toast: Some("已将图片挂上悬浮晾衣架".into()),
+                                                        },
                                                     );
                                                 }
                                             }
@@ -3957,7 +4048,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                                         match entry.kind {
                                             ClipboardEntryKind::Text { text, .. } => {
                                                 let (ctrl, win_opt) = {
-                                                    let s = self.shared.borrow();
+                                                    let mut s = self.shared.borrow_mut();
+                                                    if !s.config.rack.enabled {
+                                                        s.config.rack.enabled = true;
+                                                        s.save_config();
+                                                    }
                                                     (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
                                                 };
                                                 let item_id = {
@@ -4004,6 +4099,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                                                                 BgCompletion::RackImageReady {
                                                                     item,
                                                                     thumb,
+                                                                    force_enable: true,
+                                                                    toast: Some("已将图片挂上悬浮晾衣架".into()),
                                                                 },
                                                             );
                                                         }
@@ -4188,7 +4285,8 @@ impl WindowDelegate for SettingsWindowDelegate {
         }
         let check = {
             let s = self.shared.borrow();
-            if !s.config.rack.enabled
+            if s.config.paused
+                || !s.config.rack.enabled
                 || s.config.rack.display_mode != 0
                 || s.screenshot_active
                 || s.active_long_screenshot.is_some()
@@ -4326,18 +4424,33 @@ impl WindowDelegate for SettingsWindowDelegate {
                             .insert_recorded_image(entry, thumb);
                         need_repaint = true;
                     }
-                    BgCompletion::RackImageReady { item, thumb } => {
+                    BgCompletion::RackImageReady {
+                        item,
+                        thumb,
+                        force_enable,
+                        toast,
+                    } => {
                         let (ctrl, win_opt) = {
-                            let s = self.shared.borrow();
+                            let mut s = self.shared.borrow_mut();
+                            if force_enable && !s.config.rack.enabled {
+                                s.config.rack.enabled = true;
+                                s.save_config();
+                            }
                             (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
                         };
                         let item_id = {
                             let mut rc = ctrl.borrow_mut();
+                            if force_enable {
+                                rc.config.enabled = true;
+                            }
                             let idx = rc.store.insert_image_item(item, thumb);
                             rc.store.items().get(idx).map(|i| i.id)
                         };
                         if let (Some(id), Some(win)) = (item_id, win_opt) {
                             ctrl.borrow_mut().notify_new_card(id, &win);
+                        }
+                        if let Some(msg) = toast {
+                            show_toast(&self.shared, hwnd, msg);
                         }
                         need_repaint = true;
                     }
@@ -4379,6 +4492,16 @@ impl WindowDelegate for SettingsWindowDelegate {
                         self.keyecho_win.show();
                         self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
                         self.keyecho_win.invalidate();
+                    }
+                    AsyncUiTask::HideKeyEcho => {
+                        if !self.shared.borrow_mut().key_echo.tick(Instant::now()) {
+                            self.keyecho_win.hide();
+                        }
+                    }
+                    AsyncUiTask::HideFindMouse => {
+                        if self.shared.borrow_mut().find_mouse.progress(Instant::now()).is_none() {
+                            self.find_mouse_win.hide();
+                        }
                     }
                     AsyncUiTask::HideGestureOverlay => {
                         self.gesture_win.hide();
@@ -4465,13 +4588,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                     return true;
                 }
                 HOTKEY_RACK => {
-                    let (ctrl, win_opt) = {
-                        let s = self.shared.borrow();
-                        (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
-                    };
-                    if let Some(win) = win_opt {
-                        ctrl.borrow_mut().toggle(&win);
-                    }
+                    self.toggle_rack_and_sync(hwnd);
                     return true;
                 }
                 HOTKEY_MONITOR => {
@@ -4508,8 +4625,20 @@ impl WindowDelegate for SettingsWindowDelegate {
                 true
             }
             WM_RBUTTONUP => {
-                let paused = self.shared.borrow().config.paused;
+                let paused = {
+                    let s = self.shared.borrow();
+                    // Pause hook capture during modal TrackPopupMenu so outside right-clicks
+                    // dismiss cleanly and no hook events can wedge notify_pending while state_cell is borrowed.
+                    s.hook_flags.overlay_busy.store(true, Ordering::Release);
+                    s.config.paused
+                };
                 let cmd = show_tray_context_menu(hwnd, paused);
+                self.shared.borrow().sync_hook_flags();
+                // Drain any hook/app messages that were suppressed by re-entrant try_borrow_mut during the modal loop!
+                self.drain_hook_messages(hwnd);
+                post_app_msg(hwnd, WM_AITIY_BG_DONE);
+                post_app_msg(hwnd, WM_AITIY_DRAIN_TASKS);
+                post_app_msg(hwnd, WM_AITIY_GC);
                 if let Some(cmd) = cmd {
                     match cmd {
                         TrayCommand::OpenSettings => {
@@ -4523,13 +4652,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                             }
                         }
                         TrayCommand::ToggleRack => {
-                            let (ctrl, win_opt) = {
-                                let s = self.shared.borrow();
-                                (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
-                            };
-                            if let Some(win) = win_opt {
-                                ctrl.borrow_mut().toggle(&win);
-                            }
+                            self.toggle_rack_and_sync(hwnd);
                         }
                         TrayCommand::ToggleMonitor => {
                             let mut s = self.shared.borrow_mut();
@@ -4701,6 +4824,8 @@ fn main() {
         .expect("Failed to create Gesture Overlay window"),
     );
 
+    let settings_hwnd_cell = Rc::new(RefCell::new(HWND::default()));
+
     let ke_w = 580;
     let ke_h = 72;
     let ke_x = (work_area.x + (work_area.width - ke_w as f32) * 0.5) as i32;
@@ -4725,6 +4850,7 @@ fn main() {
             },
             Box::new(KeyEchoOverlayDelegate {
                 shared: Rc::clone(&shared),
+                settings_hwnd: Rc::clone(&settings_hwnd_cell),
             }),
             false,
         )
@@ -4751,6 +4877,7 @@ fn main() {
             },
             Box::new(FindMouseOverlayDelegate {
                 shared: Rc::clone(&shared),
+                settings_hwnd: Rc::clone(&settings_hwnd_cell),
             }),
             false,
         )
@@ -4758,7 +4885,6 @@ fn main() {
     );
 
     let start_minimized = std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized"));
-    let settings_hwnd_cell = Rc::new(RefCell::new(HWND::default()));
     let settings_win = Rc::new(
         Win32Window::create(
             WindowConfig {

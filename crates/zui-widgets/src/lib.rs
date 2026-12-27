@@ -1059,6 +1059,12 @@ impl Switch {
                         ctx.push_command(zui_core::WindowCommand::SetCursor(CursorIcon::Pointer));
                     }
                 }
+                MouseEventKind::Leave => {
+                    if self.hovered {
+                        self.hovered = false;
+                        repaint = true;
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Left) if inside => {
                     self.checked = !self.checked;
                     toggled = true;

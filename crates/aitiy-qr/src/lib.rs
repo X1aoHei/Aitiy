@@ -17,9 +17,15 @@ pub fn decode_qr_from_bgra(img: &ScreenshotImage) -> Result<Vec<String>, QrError
     }
     let w = img.width as usize;
     let h = img.height as usize;
+    let Some(expected) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return Err(QrError::NotFound);
+    };
+    if img.bgra.len() < expected {
+        return Err(QrError::NotFound);
+    }
 
     let mut luma = Vec::with_capacity(w * h);
-    for px in img.bgra.chunks_exact(4) {
+    for px in img.bgra[..expected].chunks_exact(4) {
         let b = px[0] as u32;
         let g = px[1] as u32;
         let r = px[2] as u32;
