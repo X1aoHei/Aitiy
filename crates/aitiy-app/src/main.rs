@@ -2209,7 +2209,7 @@ impl SettingsWindowDelegate {
             keyecho_win,
             find_mouse_win,
             self_hwnd,
-            right_tab: RightTab::History,
+            right_tab: RightTab::Gestures,
             history_category: HistoryCategory::All,
             history_only_pinned: false,
             history_page: 0,
@@ -2346,10 +2346,10 @@ impl SettingsWindowDelegate {
         let btn_quit = Rect::new(btn_x + half_w + 8.0, bottom_y, half_w, bottom_row_h);
         let btn_scroll_key = Rect::new(left_card.right() - 14.0 - 126.0, btn_screenshot.y - 26.0, 126.0, 22.0);
 
-        let tab_history = Rect::new(right_card.x + 14.0, right_card.y + 11.0, 108.0, 28.0);
-        let tab_gestures = Rect::new(tab_history.right() + 6.0, right_card.y + 11.0, 74.0, 28.0);
+        let tab_gestures = Rect::new(right_card.x + 14.0, right_card.y + 11.0, 74.0, 28.0);
         let tab_rack = Rect::new(tab_gestures.right() + 6.0, right_card.y + 11.0, 88.0, 28.0);
         let tab_monitor = Rect::new(tab_rack.right() + 6.0, right_card.y + 11.0, 82.0, 28.0);
+        let tab_history = Rect::new(tab_monitor.right() + 6.0, right_card.y + 11.0, 108.0, 28.0);
 
         SettingsRects {
             titlebar,
@@ -2954,23 +2954,18 @@ impl WindowDelegate for SettingsWindowDelegate {
         canvas.fill_rounded_rect(r.right_card, CornerRadius::uniform(12.0), card_bg);
         canvas.stroke_rounded_rect(r.right_card, CornerRadius::uniform(12.0), border, 1.0);
 
-        // Right-card top tabs: unified modern segmented pill track [历史 | 手势 | 悬浮晾衣架 | 硬件监控]
+        // Right-card top tabs: unified modern segmented pill track [手势 | 悬浮晾衣架 | 硬件监控 | 历史]
         let tab_track = Rect::new(
-            r.tab_history.x - 3.0,
-            r.tab_history.y - 3.0,
-            r.tab_monitor.right() - r.tab_history.x + 6.0,
-            r.tab_history.height + 6.0,
+            r.tab_gestures.x - 3.0,
+            r.tab_gestures.y - 3.0,
+            r.tab_history.right() - r.tab_gestures.x + 6.0,
+            r.tab_gestures.height + 6.0,
         );
         canvas.fill_rounded_rect(tab_track, CornerRadius::uniform(10.0), row_bg);
         canvas.stroke_rounded_rect(tab_track, CornerRadius::uniform(10.0), border.with_alpha(0.55), 0.9);
 
         let total_hist = state.history.len() + state.clipboard_history.len();
         let tab_items = [
-            (
-                r.tab_history,
-                format!("历史 ({total_hist})"),
-                self.right_tab == RightTab::History,
-            ),
             (
                 r.tab_gestures,
                 "手势".to_string(),
@@ -2985,6 +2980,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                 r.tab_monitor,
                 "硬件监控".to_string(),
                 self.right_tab == RightTab::Monitor,
+            ),
+            (
+                r.tab_history,
+                format!("历史 ({total_hist})"),
+                self.right_tab == RightTab::History,
             ),
         ];
         for (rect, label, active) in tab_items {
@@ -4072,6 +4072,9 @@ impl WindowDelegate for SettingsWindowDelegate {
     }
 
     fn on_close_requested(&mut self) -> bool {
+        if self.right_tab == RightTab::History {
+            self.right_tab = RightTab::Gestures;
+        }
         trim_shared_gpu_memory();
         true
     }
@@ -4388,9 +4391,13 @@ impl WindowDelegate for SettingsWindowDelegate {
         let mouse_msg = (lparam as u32) & 0xFFFF;
         match mouse_msg {
             WM_LBUTTONUP => {
+                if self.right_tab == RightTab::History {
+                    self.right_tab = RightTab::Gestures;
+                }
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     let _ = SetForegroundWindow(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 true
             }
@@ -4399,10 +4406,16 @@ impl WindowDelegate for SettingsWindowDelegate {
                 let cmd = show_tray_context_menu(hwnd, paused);
                 if let Some(cmd) = cmd {
                     match cmd {
-                        TrayCommand::OpenSettings => unsafe {
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
-                            let _ = SetForegroundWindow(hwnd);
-                        },
+                        TrayCommand::OpenSettings => {
+                            if self.right_tab == RightTab::History {
+                                self.right_tab = RightTab::Gestures;
+                            }
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = SetForegroundWindow(hwnd);
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
                         TrayCommand::ToggleRack => {
                             let (ctrl, win_opt) = {
                                 let s = self.shared.borrow();
