@@ -246,6 +246,7 @@ struct ListLayout {
     cards: Vec<(usize, Rect, Rect, Rect)>, // (binding_idx, card, btn_edit, btn_delete)
     btn_prev: Option<Rect>,
     btn_next: Option<Rect>,
+    page_dots: Vec<(usize, Rect)>,
     total_pages: usize,
 }
 
@@ -284,17 +285,23 @@ fn build_list_layout(area: Rect, total_bindings: usize, page: usize) -> ListLayo
         let cx = x + col as f32 * (cell_w + gap_x);
         let cy = grid_y + row as f32 * (cell_h + gap_y);
         let card = Rect::new(cx, cy, cell_w, cell_h);
-        let btn_delete = Rect::new(card.right() - 32.0, card.y + 29.0, 24.0, 26.0);
-        let btn_edit = Rect::new(btn_delete.x - 30.0, card.y + 29.0, 24.0, 26.0);
+        let btn_delete = Rect::new(card.right() - 36.0, card.y + 28.0, 28.0, 28.0);
+        let btn_edit = Rect::new(btn_delete.x - 34.0, card.y + 28.0, 28.0, 28.0);
         cards.push((idx, card, btn_edit, btn_delete));
     }
 
+    let mut page_dots = Vec::new();
     let (btn_prev, btn_next) = if total_pages > 1 {
         let py = area.bottom() - 38.0;
-        (
-            Some(Rect::new(x + w * 0.5 - 122.0, py, 74.0, 26.0)),
-            Some(Rect::new(x + w * 0.5 + 48.0, py, 74.0, 26.0)),
-        )
+        let dots_w = (total_pages as f32 * 16.0).max(52.0);
+        let center_w = dots_w + 54.0;
+        let prev_r = Rect::new(x + (w - center_w) * 0.5 - 82.0, py, 74.0, 26.0);
+        let next_r = Rect::new(x + (w + center_w) * 0.5 + 8.0, py, 74.0, 26.0);
+        let dots_start = prev_r.right() + 14.0;
+        for p in 0..total_pages {
+            page_dots.push((p, Rect::new(dots_start + p as f32 * 16.0, py + 5.0, 14.0, 16.0)));
+        }
+        (Some(prev_r), Some(next_r))
     } else {
         (None, None)
     };
@@ -306,6 +313,7 @@ fn build_list_layout(area: Rect, total_bindings: usize, page: usize) -> ListLayo
         cards,
         btn_prev,
         btn_next,
+        page_dots,
         total_pages,
     }
 }
@@ -656,7 +664,16 @@ fn paint_gesture_list(
         let edit_hov = cursor_pos.is_some_and(|p| btn_edit.contains(p));
         let del_hov = cursor_pos.is_some_and(|p| btn_del.contains(p));
 
-        canvas.fill_rounded_rect(*cell, CornerRadius::uniform(10.0), row_bg);
+        let card_fill = if card_hov {
+            if dark {
+                Color::from_hex(0x162235)
+            } else {
+                Color::from_hex(0xFFFFFF)
+            }
+        } else {
+            row_bg
+        };
+        canvas.fill_rounded_rect(*cell, CornerRadius::uniform(10.0), card_fill);
         canvas.stroke_rounded_rect(
             *cell,
             CornerRadius::uniform(10.0),
@@ -665,7 +682,7 @@ fn paint_gesture_list(
             } else {
                 border.with_alpha(0.55)
             },
-            if card_hov { 1.25 } else { 1.0 },
+            if card_hov { 1.3 } else { 1.0 },
         );
 
         let arrow_str = format_gesture_arrows(&b.sequence);
@@ -676,11 +693,15 @@ fn paint_gesture_list(
             _ => 10.6,
         };
         let pill = Rect::new(cell.x + 10.0, cell.y + 18.0, 68.0, 48.0);
-        canvas.fill_rounded_rect(pill, CornerRadius::uniform(8.0), accent.with_alpha(0.16));
+        canvas.fill_rounded_rect(
+            pill,
+            CornerRadius::uniform(8.0),
+            accent.with_alpha(if card_hov { 0.22 } else { 0.15 }),
+        );
         canvas.stroke_rounded_rect(
             pill,
             CornerRadius::uniform(8.0),
-            accent.with_alpha(0.45),
+            accent.with_alpha(if card_hov { 0.65 } else { 0.42 }),
             1.0,
         );
         canvas.draw_text(
@@ -696,33 +717,75 @@ fn paint_gesture_list(
             },
         );
 
-        let text_x = pill.right() + 10.0;
-        let text_w = (btn_edit.x - text_x - 6.0).max(80.0);
+        let text_x = pill.right() + 12.0;
+        let right_edge = if card_hov {
+            btn_edit.x - 8.0
+        } else {
+            cell.right() - 12.0
+        };
+        let text_w = (right_edge - text_x).max(80.0);
+
+        let custom_tag: Option<(&str, Color)> = match b.action {
+            ActionId::CustomHotkey { .. } => Some(("热键", Color::from_hex(0x38BDF8))),
+            ActionId::LaunchCommand { .. } => Some(("启动", Color::from_hex(0x10B981))),
+            _ => None,
+        };
+        let title_w = if !card_hov && custom_tag.is_some() {
+            (text_w - 44.0).max(70.0)
+        } else {
+            text_w
+        };
 
         canvas.draw_text(
             &b.label,
-            Rect::new(text_x, cell.y + 17.0, text_w, 22.0),
+            Rect::new(text_x, cell.y + 17.0, title_w, 22.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 13.0,
+                font_size: 13.2,
                 weight: FontWeight::SemiBold,
                 color: text_primary,
                 ..Default::default()
             },
         );
 
+        // Subtle custom-type badge at rest (cleanly replaced by hover action icons on hover)
+        if !card_hov {
+            if let Some((tag_txt, tag_col)) = custom_tag {
+                let tag_r = Rect::new(cell.right() - 46.0, cell.y + 18.0, 34.0, 18.0);
+                canvas.fill_rounded_rect(
+                    tag_r,
+                    CornerRadius::uniform(5.0),
+                    tag_col.with_alpha(0.16),
+                );
+                canvas.stroke_rounded_rect(
+                    tag_r,
+                    CornerRadius::uniform(5.0),
+                    tag_col.with_alpha(0.45),
+                    0.8,
+                );
+                canvas.draw_text(
+                    tag_txt,
+                    tag_r,
+                    &TextStyle {
+                        font_family: "Microsoft YaHei UI".into(),
+                        font_size: 9.6,
+                        weight: FontWeight::SemiBold,
+                        color: tag_col,
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
         let desc = action_description(&b.action);
-        let is_custom = matches!(
-            b.action,
-            ActionId::CustomHotkey { .. } | ActionId::LaunchCommand { .. }
-        );
         canvas.draw_text(
             &desc,
-            Rect::new(text_x, cell.y + 42.0, text_w, 20.0),
+            Rect::new(text_x, cell.y + 43.0, text_w, 20.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.5,
-                color: if is_custom {
+                font_size: 10.6,
+                color: if custom_tag.is_some() {
                     Color::from_hex(0x38BDF8)
                 } else {
                     text_muted
@@ -731,54 +794,54 @@ fn paint_gesture_list(
             },
         );
 
-        // Subtle Edit & Delete action pills
-        let edit_bg = if edit_hov {
-            Color::from_hex(0x0284C7)
-        } else if card_hov {
-            border.with_alpha(0.45)
-        } else {
-            border.with_alpha(0.22)
-        };
-        canvas.fill_rounded_rect(*btn_edit, CornerRadius::uniform(6.0), edit_bg);
-        canvas.draw_text(
-            "改",
-            *btn_edit,
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.8,
-                weight: FontWeight::SemiBold,
-                color: if edit_hov { Color::WHITE } else { text_primary },
-                align: TextAlign::Center,
-                ..Default::default()
-            },
-        );
+        // Clean native vector Edit (pencil) & Delete (×) icon buttons revealed smoothly on card hover
+        if card_hov {
+            let edit_bg = if edit_hov {
+                accent
+            } else if dark {
+                Color::from_hex(0x1E293B)
+            } else {
+                Color::from_hex(0xE2E8F0)
+            };
+            canvas.fill_rounded_rect(*btn_edit, CornerRadius::uniform(7.0), edit_bg);
+            canvas.stroke_rounded_rect(
+                *btn_edit,
+                CornerRadius::uniform(7.0),
+                if edit_hov { accent } else { border.with_alpha(0.7) },
+                0.9,
+            );
+            paint_pencil_icon(
+                canvas,
+                *btn_edit,
+                if edit_hov { Color::WHITE } else { text_primary },
+            );
 
-        let del_bg = if del_hov {
-            Color::from_hex(0xDC2626)
-        } else if card_hov {
-            Color::from_hex(0xEF4444).with_alpha(0.22)
-        } else {
-            border.with_alpha(0.18)
-        };
-        canvas.fill_rounded_rect(*btn_del, CornerRadius::uniform(6.0), del_bg);
-        canvas.draw_text(
-            "×",
-            *btn_del,
-            &TextStyle {
-                font_family: "Segoe UI".into(),
-                font_size: 14.0,
-                weight: FontWeight::Bold,
-                color: if del_hov {
-                    Color::WHITE
-                } else if card_hov {
-                    Color::from_hex(0xEF4444)
+            let del_bg = if del_hov {
+                Color::from_hex(0xDC2626)
+            } else {
+                Color::from_hex(0xEF4444).with_alpha(if dark { 0.16 } else { 0.10 })
+            };
+            canvas.fill_rounded_rect(*btn_del, CornerRadius::uniform(7.0), del_bg);
+            canvas.stroke_rounded_rect(
+                *btn_del,
+                CornerRadius::uniform(7.0),
+                if del_hov {
+                    Color::from_hex(0xDC2626)
                 } else {
-                    text_muted
+                    Color::from_hex(0xEF4444).with_alpha(0.4)
                 },
-                align: TextAlign::Center,
-                ..Default::default()
-            },
-        );
+                0.9,
+            );
+            paint_close_icon(
+                canvas,
+                *btn_del,
+                if del_hov {
+                    Color::WHITE
+                } else {
+                    Color::from_hex(0xEF4444)
+                },
+            );
+        }
     }
 
     // Pagination footer when more than 10 gestures exist
@@ -790,14 +853,14 @@ fn paint_gesture_list(
         let prev_hov = prev_enabled && cursor_pos.is_some_and(|p| prev_r.contains(p));
         canvas.fill_rounded_rect(
             prev_r,
-            CornerRadius::uniform(6.0),
+            CornerRadius::uniform(6.5),
             if prev_hov {
                 border.with_alpha(0.5)
             } else {
                 row_bg
             },
         );
-        canvas.stroke_rounded_rect(prev_r, CornerRadius::uniform(6.0), border.with_alpha(0.6), 1.0);
+        canvas.stroke_rounded_rect(prev_r, CornerRadius::uniform(6.5), border.with_alpha(0.6), 1.0);
         canvas.draw_text(
             "‹ 上一页",
             prev_r,
@@ -810,12 +873,34 @@ fn paint_gesture_list(
             },
         );
 
+        // Clickable page dots + page ratio
+        for (p_idx, dot_r) in &layout.page_dots {
+            let active = *p_idx == safe_page;
+            let dot_hov = cursor_pos.is_some_and(|p| dot_r.contains(p));
+            let center = Point::new(dot_r.x + dot_r.width * 0.5, dot_r.y + dot_r.height * 0.5);
+            canvas.fill_circle(
+                center,
+                if active { 4.2 } else if dot_hov { 3.6 } else { 3.0 },
+                if active {
+                    accent
+                } else if dot_hov {
+                    text_primary.with_alpha(0.7)
+                } else {
+                    text_muted.with_alpha(0.45)
+                },
+            );
+        }
+        let dots_right = layout
+            .page_dots
+            .last()
+            .map(|(_, r)| r.right())
+            .unwrap_or(prev_r.right());
         canvas.draw_text(
             &format!("{} / {}", safe_page + 1, layout.total_pages),
-            Rect::new(prev_r.right(), prev_r.y, next_r.x - prev_r.right(), prev_r.height),
+            Rect::new(dots_right + 4.0, prev_r.y, (next_r.x - dots_right - 8.0).max(36.0), prev_r.height),
             &TextStyle {
                 font_family: "Consolas".into(),
-                font_size: 11.5,
+                font_size: 11.2,
                 weight: FontWeight::SemiBold,
                 color: text_muted,
                 align: TextAlign::Center,
@@ -826,14 +911,14 @@ fn paint_gesture_list(
         let next_hov = next_enabled && cursor_pos.is_some_and(|p| next_r.contains(p));
         canvas.fill_rounded_rect(
             next_r,
-            CornerRadius::uniform(6.0),
+            CornerRadius::uniform(6.5),
             if next_hov {
                 border.with_alpha(0.5)
             } else {
                 row_bg
             },
         );
-        canvas.stroke_rounded_rect(next_r, CornerRadius::uniform(6.0), border.with_alpha(0.6), 1.0);
+        canvas.stroke_rounded_rect(next_r, CornerRadius::uniform(6.5), border.with_alpha(0.6), 1.0);
         canvas.draw_text(
             "下一页 ›",
             next_r,
@@ -845,9 +930,21 @@ fn paint_gesture_list(
                 ..Default::default()
             },
         );
+
+        canvas.draw_text(
+            "滚轮翻页",
+            Rect::new(area.right() - 86.0, prev_r.y + 4.0, 68.0, 18.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.2,
+                color: text_muted.with_alpha(0.75),
+                align: TextAlign::Trailing,
+                ..Default::default()
+            },
+        );
     } else {
         canvas.draw_text(
-            "提示：按住鼠标右键在任意窗口拖动即可触发 · 点击上方「+ 新建手势」可自定义轨迹、热键或启动程序",
+            "提示：按住鼠标右键在任意窗口拖动即可触发 · 点击卡片可编辑或删除",
             Rect::new(x, area.bottom() - 32.0, area.width - 32.0, 20.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
@@ -858,6 +955,45 @@ fn paint_gesture_list(
             },
         );
     }
+}
+
+fn paint_pencil_icon(canvas: &mut D2DCanvas<'_>, rect: Rect, color: Color) {
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    // Diagonal pencil body + tip + subtle baseline
+    let pts = [
+        Point::new(cx - 5.0, cy + 5.0),
+        Point::new(cx - 4.0, cy + 1.4),
+        Point::new(cx + 2.4, cy - 5.0),
+        Point::new(cx + 5.2, cy - 2.2),
+        Point::new(cx - 1.2, cy + 4.2),
+        Point::new(cx - 5.0, cy + 5.0),
+    ];
+    canvas.draw_polyline(&pts, color, 1.35);
+    canvas.draw_line(
+        Point::new(cx + 0.8, cy - 3.4),
+        Point::new(cx + 3.6, cy - 0.6),
+        color,
+        1.15,
+    );
+}
+
+fn paint_close_icon(canvas: &mut D2DCanvas<'_>, rect: Rect, color: Color) {
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    let r = 4.2;
+    canvas.draw_line(
+        Point::new(cx - r, cy - r),
+        Point::new(cx + r, cy + r),
+        color,
+        1.55,
+    );
+    canvas.draw_line(
+        Point::new(cx + r, cy - r),
+        Point::new(cx - r, cy + r),
+        color,
+        1.55,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1764,7 +1900,8 @@ pub fn cursor_for_gestures_tab(
         || layout.swatches.iter().any(|r| r.contains(pos))
         || layout.cards.iter().any(|(_, c, _, _)| c.contains(pos))
         || layout.btn_prev.is_some_and(|r| r.contains(pos))
-        || layout.btn_next.is_some_and(|r| r.contains(pos));
+        || layout.btn_next.is_some_and(|r| r.contains(pos))
+        || layout.page_dots.iter().any(|(_, r)| r.contains(pos));
     if clickable {
         CursorIcon::Pointer
     } else {
@@ -2150,7 +2287,7 @@ pub fn handle_gestures_tab_event(
             return GestureTabOutcome::ConfigChanged("已恢复默认 12 条鼠标手势".into());
         }
 
-        // Pagination
+        // Pagination (Prev / Next / Page Dots)
         if let Some(prev_r) = layout.btn_prev {
             if prev_r.contains(m.position) && tab.page > 0 {
                 tab.page -= 1;
@@ -2160,6 +2297,12 @@ pub fn handle_gestures_tab_event(
         if let Some(next_r) = layout.btn_next {
             if next_r.contains(m.position) && tab.page + 1 < layout.total_pages {
                 tab.page += 1;
+                return GestureTabOutcome::Repaint;
+            }
+        }
+        for (p_idx, dot_r) in layout.page_dots {
+            if dot_r.contains(m.position) && tab.page != p_idx {
+                tab.page = p_idx;
                 return GestureTabOutcome::Repaint;
             }
         }

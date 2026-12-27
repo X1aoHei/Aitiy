@@ -2,8 +2,8 @@ use std::cell::RefCell;
 
 use tracing::{error, info, warn};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow, ValidateRect};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, UpdateWindow, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -564,10 +564,11 @@ unsafe extern "system" fn wnd_proc(
                     })),
                     WM_MOUSEWHEEL => {
                         let delta = ((wparam.0 >> 16) as i16) as f32 / WHEEL_DELTA as f32;
+                        let wheel_pos = screen_lparam_to_client_logical_point(hwnd, lparam, dpi);
                         Some(Event::Wheel(WheelEvent {
                             delta_x: 0.0,
                             delta_y: delta,
-                            position: pos,
+                            position: wheel_pos,
                         }))
                     }
                     WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => Some(Event::Key(KeyEvent {
@@ -732,6 +733,17 @@ fn lparam_to_logical_point(lparam: LPARAM, dpi_scale: f32) -> Point {
     let x = (lparam.0 & 0xFFFF) as i16 as f32 / dpi_scale;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / dpi_scale;
     Point::new(x, y)
+}
+
+fn screen_lparam_to_client_logical_point(hwnd: HWND, lparam: LPARAM, dpi_scale: f32) -> Point {
+    let mut pt = POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    };
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut pt);
+    }
+    Point::new(pt.x as f32 / dpi_scale, pt.y as f32 / dpi_scale)
 }
 
 fn apply_cursor(cursor: CursorIcon) {
