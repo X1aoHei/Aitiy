@@ -22,6 +22,7 @@ use zui_core::{
 use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle, WindowConfig};
 
 pub const MONITOR_HISTORY_CAP: usize = 60;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
 const COMPACT_W: u32 = 646;
 const COMPACT_H: u32 = 40;
 const CARD_W: u32 = 300;
@@ -982,6 +983,7 @@ impl WindowDelegate for MonitorWindowDelegate {
                     ) {
                         match cmd {
                             MonitorMenuCommand::ToggleLayout => {
+                                self.save_current_pos();
                                 let cfg = {
                                     let mut st = self.state.borrow_mut();
                                     st.config.compact_mode = !st.config.compact_mode;
@@ -990,6 +992,7 @@ impl WindowDelegate for MonitorWindowDelegate {
                                 (self.on_action)(MonitorHostAction::ConfigChanged(cfg));
                             }
                             MonitorMenuCommand::ToggleClickThrough => {
+                                self.save_current_pos();
                                 let cfg = {
                                     let mut st = self.state.borrow_mut();
                                     st.config.click_through = !st.config.click_through;
@@ -998,6 +1001,7 @@ impl WindowDelegate for MonitorWindowDelegate {
                                 (self.on_action)(MonitorHostAction::ConfigChanged(cfg));
                             }
                             MonitorMenuCommand::ToggleExcludeCapture => {
+                                self.save_current_pos();
                                 let cfg = {
                                     let mut st = self.state.borrow_mut();
                                     st.config.exclude_from_capture = !st.config.exclude_from_capture;
@@ -1009,6 +1013,7 @@ impl WindowDelegate for MonitorWindowDelegate {
                                 (self.on_action)(MonitorHostAction::OpenMonitorTab);
                             }
                             MonitorMenuCommand::Hide => {
+                                self.save_current_pos();
                                 let cfg = {
                                     let mut st = self.state.borrow_mut();
                                     st.config.enabled = false;
@@ -1025,6 +1030,14 @@ impl WindowDelegate for MonitorWindowDelegate {
         }
 
         EventResponse::IGNORED
+    }
+
+    fn on_custom_message(&mut self, _hwnd: HWND, msg: u32, _wparam: usize, _lparam: isize) -> bool {
+        if msg == WM_EXITSIZEMOVE {
+            self.save_current_pos();
+            return true;
+        }
+        false
     }
 
     fn on_close_requested(&mut self) -> bool {

@@ -101,6 +101,7 @@ const WM_AITIY_BG_DONE: u32 = WM_APP + 205;
 
 enum AsyncUiTask {
     ShowKeyEcho,
+    HideGestureOverlay,
     InvalidateSettings,
     OpenHistoryGallery,
     OpenMonitorTab,
@@ -236,33 +237,72 @@ impl SharedAppState {
         }
     }
 
-    fn gc_closed_windows(&mut self) {
+    fn abort_active_gesture(&mut self, settings_hwnd: HWND) {
+        self.hook_flags
+            .right_button_captured
+            .store(false, Ordering::Relaxed);
+        self.gesture_start_pt = None;
+        if self.recognizer.is_active() {
+            self.recognizer.cancel();
+            self.pending_tasks.push_back(AsyncUiTask::HideGestureOverlay);
+            post_app_msg(settings_hwnd, WM_AITIY_DRAIN_TASKS);
+        }
+    }
+
+    /// Collects all closed child windows for dropping OUTSIDE any `RefCell<SharedAppState>` borrow,
+    /// structurally preventing re-entrant `BorrowMutError` if a window's `Drop` invokes a callback.
+    fn take_closed_windows(&mut self) -> Vec<Rc<Win32Window>> {
+        let mut to_drop = Vec::new();
         if self.gc_screenshot {
-            self.active_screenshot = None;
+            if let Some(w) = self.active_screenshot.take() {
+                to_drop.push(w);
+            }
             self.gc_screenshot = false;
         }
         if self.gc_long_screenshot {
-            self.active_long_screenshot = None;
+            if let Some(w) = self.active_long_screenshot.take() {
+                to_drop.push(w);
+            }
             self.gc_long_screenshot = false;
         }
         if self.gc_long_preview {
-            self.active_long_preview = None;
+            if let Some(w) = self.active_long_preview.take() {
+                to_drop.push(w);
+            }
             self.gc_long_preview = false;
         }
         if self.gc_selection {
-            self.active_selection = None;
+            if let Some(w) = self.active_selection.take() {
+                to_drop.push(w);
+            }
             self.gc_selection = false;
         }
         if self.gc_remote_viewer {
-            self.remote_viewer = None;
+            if let Some(w) = self.remote_viewer.take() {
+                to_drop.push(w);
+            }
             self.gc_remote_viewer = false;
         }
         if !self.closed_pin_ids.is_empty() {
             let closed = std::mem::take(&mut self.closed_pin_ids);
-            self.pins.retain(|(id, _)| !closed.contains(id));
+            let mut remaining = Vec::with_capacity(self.pins.len());
+            for (id, win) in self.pins.drain(..) {
+                if closed.contains(&id) {
+                    to_drop.push(win);
+                } else {
+                    remaining.push((id, win));
+                }
+            }
+            self.pins = remaining;
         }
         self.sync_hook_flags();
+        to_drop
     }
+}
+
+fn gc_shared_windows(shared: &Rc<RefCell<SharedAppState>>) {
+    let to_drop = shared.borrow_mut().take_closed_windows();
+    drop(to_drop);
 }
 
 fn show_toast(
@@ -371,9 +411,9 @@ fn spawn_image_pin(
             Some((screen_x, screen_y)),
         );
     }
+    gc_shared_windows(&shared);
     let pin_id = {
         let mut s = shared.borrow_mut();
-        s.gc_closed_windows();
         let id = s.next_pin_id;
         s.next_pin_id += 1;
         id
@@ -505,12 +545,13 @@ fn launch_long_preview(
     let work_area = Win32WindowManager
         .primary_work_area()
         .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
-    let (bg_tx, hist_dir) = {
+    gc_shared_windows(&shared);
+    let (bg_tx, hist_dir, prev_preview) = {
         let mut s = shared.borrow_mut();
-        s.gc_closed_windows();
-        s.active_long_preview = None;
-        (s.bg_tx.clone(), s.history.base_dir().to_path_buf())
+        let prev = s.active_long_preview.take();
+        (s.bg_tx.clone(), s.history.base_dir().to_path_buf(), prev)
     };
+    drop(prev_preview);
     let hwnd_raw = settings_hwnd.0 as isize;
     let action_shared = Rc::clone(&shared);
     let close_shared = Rc::clone(&shared);
@@ -605,14 +646,16 @@ fn launch_long_preview(
 }
 
 fn launch_screenshot(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
-    {
+    gc_shared_windows(&shared);
+    let prev_shot = {
         let mut s = shared.borrow_mut();
-        s.gc_closed_windows();
         if s.screenshot_active || s.active_long_screenshot.is_some() {
             return;
         }
-        s.active_screenshot = None;
-    }
+        s.abort_active_gesture(settings_hwnd);
+        s.active_screenshot.take()
+    };
+    drop(prev_shot);
 
     let vr = Win32WindowManager
         .virtual_screen_rect()
@@ -646,8 +689,7 @@ fn launch_screenshot(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
         Box::new(move |res| {
             let mut pin_req: Option<(ScreenshotImage, i32, i32)> = None;
             let mut toast_msg: Option<String> = None;
-            {
-                let mut s = finish_shared.borrow_mut();
+            if let Ok(mut s) = finish_shared.try_borrow_mut() {
                 s.screenshot_active = false;
                 s.gc_screenshot = true;
                 s.hook_flags.arm_right_click_cooldown(350);
@@ -873,14 +915,17 @@ fn launch_selection_toolbar(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: 
     let anchor = Win32WindowManager
         .cursor_position()
         .unwrap_or(Point::new(700.0, 400.0));
-    shared.borrow_mut().active_selection = None;
+    let prev_sel = shared.borrow_mut().active_selection.take();
+    drop(prev_sel);
 
     let done_shared = Rc::clone(&shared);
     if let Ok(win) = SelectionToolbarDelegate::spawn(
         text,
         anchor,
         Box::new(move |res| {
-            done_shared.borrow_mut().gc_selection = true;
+            if let Ok(mut s) = done_shared.try_borrow_mut() {
+                s.gc_selection = true;
+            }
             match res {
                 SelectionToolbarResult::Dismissed => {}
                 SelectionToolbarResult::Copied => {
@@ -939,6 +984,9 @@ impl LuaHost for AppLuaHost {
     fn app_toggle_paused(&mut self) {
         let mut s = self.shared.borrow_mut();
         s.config.paused = !s.config.paused;
+        if s.config.paused {
+            s.abort_active_gesture(self.settings_hwnd);
+        }
         s.sync_hook_flags();
         s.update_tray_tooltip();
         s.save_config();
@@ -2515,6 +2563,9 @@ impl SettingsWindowDelegate {
                 ActionId::TogglePaused => {
                     let mut s = self.shared.borrow_mut();
                     s.config.paused = !s.config.paused;
+                    if s.config.paused {
+                        s.abort_active_gesture(hwnd);
+                    }
                     s.sync_hook_flags();
                     s.update_tray_tooltip();
                     s.save_config();
@@ -3335,8 +3386,12 @@ impl WindowDelegate for SettingsWindowDelegate {
         let (pause_toggled, rp) = self.sw_paused.handle_event(event, r.sw_paused, ctx);
         repaint |= rp;
         if pause_toggled {
+            let hwnd = *self.self_hwnd.borrow();
             let mut s = self.shared.borrow_mut();
             s.config.paused = self.sw_paused.checked;
+            if s.config.paused {
+                s.abort_active_gesture(hwnd);
+            }
             s.sync_hook_flags();
             s.update_tray_tooltip();
             s.save_config();
@@ -3565,8 +3620,12 @@ impl WindowDelegate for SettingsWindowDelegate {
                     return EventResponse::HANDLED;
                 }
                 if r.sw_rows[3].contains(m.position) && !r.sw_paused.contains(m.position) {
+                    let hwnd = *self.self_hwnd.borrow();
                     let mut s = self.shared.borrow_mut();
                     s.config.paused = !s.config.paused;
+                    if s.config.paused {
+                        s.abort_active_gesture(hwnd);
+                    }
                     s.sync_hook_flags();
                     s.update_tray_tooltip();
                     s.save_config();
@@ -4321,6 +4380,9 @@ impl WindowDelegate for SettingsWindowDelegate {
                         self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
                         self.keyecho_win.invalidate();
                     }
+                    AsyncUiTask::HideGestureOverlay => {
+                        self.gesture_win.hide();
+                    }
                     AsyncUiTask::InvalidateSettings => unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     },
@@ -4348,7 +4410,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                         screen_y,
                         record_history,
                     } => {
-                        self.shared.borrow_mut().gc_closed_windows();
+                        gc_shared_windows(&self.shared);
                         spawn_image_pin(
                             Rc::clone(&self.shared),
                             hwnd,
@@ -4363,7 +4425,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                         initial,
                         direction,
                     } => {
-                        self.shared.borrow_mut().gc_closed_windows();
+                        gc_shared_windows(&self.shared);
                         launch_long_screenshot(
                             Rc::clone(&self.shared),
                             hwnd,
@@ -4377,7 +4439,7 @@ impl WindowDelegate for SettingsWindowDelegate {
             return true;
         }
         if msg == WM_AITIY_GC {
-            self.shared.borrow_mut().gc_closed_windows();
+            gc_shared_windows(&self.shared);
             trim_shared_gpu_memory();
             return true;
         }
@@ -4508,6 +4570,9 @@ impl WindowDelegate for SettingsWindowDelegate {
                         TrayCommand::TogglePause => {
                             let mut s = self.shared.borrow_mut();
                             s.config.paused = !s.config.paused;
+                            if s.config.paused {
+                                s.abort_active_gesture(hwnd);
+                            }
                             s.sync_hook_flags();
                             s.update_tray_tooltip();
                             s.save_config();

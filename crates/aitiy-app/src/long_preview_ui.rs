@@ -864,8 +864,12 @@ impl WindowDelegate for LongPreviewDelegate {
         if let Event::Mouse(m) = event {
             if matches!(m.kind, MouseEventKind::Move) {
                 self.cursor_pos = Some(m.position);
-                // Guard against stuck drag/draw/erase if MouseUp happened outside window
-                if self.panning || self.drawing_ann || self.erasing {
+                // Guard against stuck drag/draw/erase/text-drag if MouseUp happened outside window
+                if self.panning
+                    || self.drawing_ann
+                    || self.erasing
+                    || self.editing_text.as_ref().is_some_and(|e| e.dragging)
+                {
                     let ldown = unsafe {
                         (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
                     };
@@ -873,7 +877,13 @@ impl WindowDelegate for LongPreviewDelegate {
                         repaint = true;
                     }
                 }
-                let next_tip = self.hovered_tip_item(&l, m.position).map(|(_, t)| t);
+                let sub_tip = if self.tool == AnnotationTool::Text {
+                    let sb = self.text_subbar_rects(&l, size);
+                    text_subbar_tooltip(&sb, m.position)
+                } else {
+                    None
+                };
+                let next_tip = sub_tip.or_else(|| self.hovered_tip_item(&l, m.position).map(|(_, t)| t));
                 if next_tip != self.hovered_tip {
                     self.hovered_tip = next_tip;
                     repaint = true;

@@ -16,15 +16,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsWindow, KillTimer, LoadCursorW, LoadIconW, LoadImageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCAPTION, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MSG, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    HWND_TOPMOST, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCAPTION, HTCLIENT, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, HWND_TOPMOST, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SHOWWINDOW, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
@@ -85,6 +85,7 @@ struct WindowState {
     delegate: Box<dyn WindowDelegate>,
     tracking_mouse: bool,
     current_cursor: CursorIcon,
+    pending_high_surrogate: Option<u16>,
     quit_on_destroy: bool,
     topmost: bool,
 }
@@ -116,7 +117,7 @@ impl Win32Window {
                 IMAGE_ICON,
                 48,
                 48,
-                LR_DEFAULTCOLOR,
+                LR_DEFAULTCOLOR | LR_SHARED,
             )
             .ok()
             .map(|h| HICON(h.0))
@@ -128,7 +129,7 @@ impl Win32Window {
                 IMAGE_ICON,
                 16,
                 16,
-                LR_DEFAULTCOLOR,
+                LR_DEFAULTCOLOR | LR_SHARED,
             )
             .ok()
             .map(|h| HICON(h.0))
@@ -250,6 +251,7 @@ impl Win32Window {
                 delegate,
                 tracking_mouse: false,
                 current_cursor: CursorIcon::Default,
+                pending_high_surrogate: None,
                 quit_on_destroy,
                 topmost: config.topmost,
             }));
@@ -576,7 +578,22 @@ unsafe extern "system" fn wnd_proc(
                         is_down: msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN,
                         is_repeat: (lparam.0 & (1 << 30)) != 0,
                     })),
-                    WM_CHAR => char::from_u32(wparam.0 as u32).map(|ch| Event::Char(CharEvent { ch })),
+                    WM_CHAR => {
+                        let unit = wparam.0 as u16;
+                        if (0xD800..=0xDBFF).contains(&unit) {
+                            state.pending_high_surrogate = Some(unit);
+                            None
+                        } else if (0xDC00..=0xDFFF).contains(&unit) {
+                            state.pending_high_surrogate.take().and_then(|hi| {
+                                let cp = 0x10000
+                                    + (((hi as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                                char::from_u32(cp).map(|ch| Event::Char(CharEvent { ch }))
+                            })
+                        } else {
+                            state.pending_high_surrogate = None;
+                            char::from_u32(unit as u32).map(|ch| Event::Char(CharEvent { ch }))
+                        }
+                    }
                     _ => None,
                 };
 
@@ -662,6 +679,18 @@ unsafe extern "system" fn wnd_proc(
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             return LRESULT(0);
+        }
+
+        WM_SETCURSOR => {
+            let hit_test = (lparam.0 & 0xFFFF) as u32;
+            if hit_test == HTCLIENT {
+                let cursor = state_cell
+                    .try_borrow()
+                    .map(|s| s.current_cursor)
+                    .unwrap_or(CursorIcon::Default);
+                apply_cursor(cursor);
+                return LRESULT(1);
+            }
         }
 
         WM_TIMER => {

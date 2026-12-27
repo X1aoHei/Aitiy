@@ -403,6 +403,17 @@ impl ScreenshotOverlayDelegate {
         self.crop_and_bake_with_phys_rect(sel).map(|(img, _)| img)
     }
 
+    fn cleanup_and_cancel(&mut self) {
+        self.uia_scanner.stop();
+        self.frozen.bgra = Vec::new();
+        self.frozen.width = 0;
+        self.frozen.height = 0;
+        self.detected_windows.clear();
+        if let Some(cb) = self.on_finish.take() {
+            cb(ScreenshotResult::Cancelled);
+        }
+    }
+
     fn finish_with(&mut self, result: ScreenshotResult, ctx: &mut EventCtx) {
         // Immediately stop background UIA scanner & drop large frozen desktop BGRA buffer!
         self.uia_scanner.stop();
@@ -1728,6 +1739,11 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
         false
     }
 
+    fn on_close_requested(&mut self) -> bool {
+        self.cleanup_and_cancel();
+        false
+    }
+
     fn on_custom_message(&mut self, hwnd: HWND, msg: u32, _wparam: usize, _lparam: isize) -> bool {
         if msg == WM_AITIY_UIA_UPDATED {
             unsafe {
@@ -1741,10 +1757,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
 
 impl Drop for ScreenshotOverlayDelegate {
     fn drop(&mut self) {
-        self.uia_scanner.stop();
-        if let Some(cb) = self.on_finish.take() {
-            cb(ScreenshotResult::Cancelled);
-        }
+        self.cleanup_and_cancel();
     }
 }
 
