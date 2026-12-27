@@ -29,6 +29,8 @@ pub struct TextAnnotStyle {
     pub stroke_width: f32,
     /// Optional translucent rounded pill background behind the text.
     pub fill_bg: bool,
+    /// Optional soft drop shadow beneath text glyphs (off by default).
+    pub shadow_enabled: bool,
 }
 
 impl Default for TextAnnotStyle {
@@ -42,6 +44,7 @@ impl Default for TextAnnotStyle {
             stroke_color: Color::WHITE,
             stroke_width: 2.2,
             fill_bg: false,
+            shadow_enabled: false,
         }
     }
 }
@@ -347,18 +350,20 @@ impl Annotation {
                     );
                 }
 
-                // Soft grounded shadow beneath the stroked glyph so it floats cleanly on any backdrop
-                let shadow_offset = (1.5 * scale).clamp(1.0, 3.5);
-                let shadow_style = TextStyle {
-                    color: Color::rgba(0.0, 0.0, 0.0, if style.stroke_enabled { 0.28 } else { 0.45 }),
-                    outline: None,
-                    ..d2d_style.clone()
-                };
-                canvas.draw_text(
-                    text,
-                    Rect::new(p.x, p.y + shadow_offset, box_w, box_h),
-                    &shadow_style,
-                );
+                // Optional soft drop shadow beneath text glyphs
+                if style.shadow_enabled {
+                    let shadow_offset = (1.5 * scale).clamp(1.0, 3.5);
+                    let shadow_style = TextStyle {
+                        color: Color::rgba(0.0, 0.0, 0.0, if style.stroke_enabled { 0.28 } else { 0.45 }),
+                        outline: None,
+                        ..d2d_style.clone()
+                    };
+                    canvas.draw_text(
+                        text,
+                        Rect::new(p.x, p.y + shadow_offset, box_w, box_h),
+                        &shadow_style,
+                    );
+                }
 
                 // Crisp stroked + styled foreground text
                 canvas.draw_text(text, Rect::new(p.x, p.y, box_w, box_h), &d2d_style);
@@ -845,7 +850,7 @@ impl AnnotationStack {
                             color: *color,
                             stroke,
                             bg_pill,
-                            shadow: true,
+                            shadow: style.shadow_enabled,
                         },
                     );
                 }

@@ -7,7 +7,7 @@ use zui_backend_win32::D2DCanvas;
 use zui_core::{Color, CornerRadius, Point, Rect, Size};
 use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle};
 
-pub const TEXT_SUBBAR_W: f32 = 562.0;
+pub const TEXT_SUBBAR_W: f32 = 610.0;
 pub const TEXT_SUBBAR_H: f32 = 38.0;
 
 pub const TEXT_PALETTE: [(u32, &'static str); 8] = [
@@ -104,6 +104,7 @@ pub struct TextSubBarRects {
     pub btn_stroke_color: Rect,
     pub btn_stroke_width: Rect,
     pub btn_fill_bg: Rect,
+    pub btn_shadow: Rect,
     pub color_dots: [Rect; 8],
 }
 
@@ -134,7 +135,8 @@ pub fn build_text_subbar(anchor_x: f32, y: f32, bounds: Size) -> TextSubBarRects
     let btn_stroke_color = next(22.0, 4.0);
     let btn_stroke_width = next(28.0, 8.0);
 
-    let btn_fill_bg = next(44.0, 12.0);
+    let btn_fill_bg = next(44.0, 4.0);
+    let btn_shadow = next(44.0, 12.0);
 
     let mut color_dots = [Rect::ZERO; 8];
     for dot in &mut color_dots {
@@ -153,6 +155,7 @@ pub fn build_text_subbar(anchor_x: f32, y: f32, bounds: Size) -> TextSubBarRects
         btn_stroke_color,
         btn_stroke_width,
         btn_fill_bg,
+        btn_shadow,
         color_dots,
     }
 }
@@ -326,10 +329,11 @@ pub fn paint_text_subbar(
         },
     );
 
-    // Fill background pill toggle
+    // Fill background pill & optional text shadow toggles
     paint_chip(canvas, r.btn_fill_bg, "底色", style.fill_bg, false, false, false);
+    paint_chip(canvas, r.btn_shadow, "阴影", style.shadow_enabled, false, false, false);
 
-    let div3_x = r.btn_fill_bg.right() + 6.0;
+    let div3_x = r.btn_shadow.right() + 6.0;
     canvas.draw_line(
         Point::new(div3_x, r.bar.y + 9.0),
         Point::new(div3_x, r.bar.bottom() - 9.0),
@@ -378,6 +382,9 @@ pub fn text_subbar_tooltip(r: &TextSubBarRects, pt: Point) -> Option<&'static st
     }
     if r.btn_fill_bg.contains(pt) {
         return Some("文字圆角底色卡片开关");
+    }
+    if r.btn_shadow.contains(pt) {
+        return Some("文字阴影开关");
     }
     for (i, (_, name)) in TEXT_PALETTE.iter().enumerate() {
         if r.color_dots[i].contains(pt) {
@@ -441,6 +448,10 @@ pub fn handle_text_subbar_click(
     }
     if r.btn_fill_bg.contains(pt) {
         style.fill_bg = !style.fill_bg;
+        return true;
+    }
+    if r.btn_shadow.contains(pt) {
+        style.shadow_enabled = !style.shadow_enabled;
         return true;
     }
     for (i, (hex, _)) in TEXT_PALETTE.iter().enumerate() {
@@ -646,17 +657,19 @@ pub fn paint_active_text_box(
             },
         );
     } else {
-        let shadow_offset = (1.4 * scale).clamp(1.0, 3.0);
-        let shadow_style = TextStyle {
-            color: Color::rgba(0.0, 0.0, 0.0, if style.stroke_enabled { 0.24 } else { 0.36 }),
-            outline: None,
-            ..d2d.clone()
-        };
-        canvas.draw_text(
-            &edit.text,
-            Rect::new(sp.x, sp.y + shadow_offset, max_w, max_h),
-            &shadow_style,
-        );
+        if style.shadow_enabled {
+            let shadow_offset = (1.4 * scale).clamp(1.0, 3.0);
+            let shadow_style = TextStyle {
+                color: Color::rgba(0.0, 0.0, 0.0, if style.stroke_enabled { 0.24 } else { 0.36 }),
+                outline: None,
+                ..d2d.clone()
+            };
+            canvas.draw_text(
+                &edit.text,
+                Rect::new(sp.x, sp.y + shadow_offset, max_w, max_h),
+                &shadow_style,
+            );
+        }
         canvas.draw_text(&edit.text, Rect::new(sp.x, sp.y, max_w, max_h), &d2d);
     }
 
