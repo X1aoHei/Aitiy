@@ -38,9 +38,9 @@ impl Default for TextAnnotStyle {
             bold: true,
             italic: false,
             underline: false,
-            stroke_enabled: true,
+            stroke_enabled: false,
             stroke_color: Color::WHITE,
-            stroke_width: 2.6,
+            stroke_width: 2.2,
             fill_bg: false,
         }
     }
@@ -371,14 +371,13 @@ impl Annotation {
             } => {
                 let c = tx(*center);
                 let r = (*radius * scale).clamp(7.0, 48.0);
-                // Soft shadow ring + filled circle + crisp white border + centered bold number
+                // Clean flat badge: gentle drop shadow + crisp solid colored circle + bold white digit (no white ring!)
                 canvas.fill_circle(
-                    Point::new(c.x + 1.0, c.y + 1.5),
-                    r + 0.8,
-                    Color::rgba(0.0, 0.0, 0.0, 0.35),
+                    Point::new(c.x, c.y + 1.5 * scale),
+                    r + 0.5,
+                    Color::rgba(0.0, 0.0, 0.0, 0.24),
                 );
                 canvas.fill_circle(c, r, *color);
-                canvas.stroke_circle(c, r, Color::WHITE, (2.0 * scale).clamp(1.2, 3.0));
                 let label = number.to_string();
                 let fs = if *number >= 10 {
                     (r * 0.96).clamp(8.0, 34.0)
@@ -858,12 +857,10 @@ impl AnnotationStack {
                 } => {
                     let (cx, cy) = to_px(*center);
                     let r = (*radius * dpi_scale).round().max(6.0) as i32;
-                    let border = (2.0 * dpi_scale).round().max(2.0) as i32;
                     let icx = cx.round() as i32;
                     let icy = cy.round() as i32;
-                    // Drop shadow + white border + colored circle fill
-                    blend_disk(img, icx + 1, icy + 2, r + border, [0, 0, 0], 90);
-                    plot_disk(img, icx, icy, r + border, [255, 255, 255, 255]);
+                    // Clean soft drop shadow + solid colored circle (no harsh white ring!)
+                    blend_disk(img, icx, icy + 2, r + 1, [0, 0, 0], 62);
                     plot_disk(img, icx, icy, r, to_bgra(*color));
 
                     let label = number.to_string();

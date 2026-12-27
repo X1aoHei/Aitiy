@@ -162,9 +162,13 @@ pub fn is_point_on_taskbar(pt: Point) -> bool {
     false
 }
 
-/// Returns `true` if `pt` lies inside any visible, interactive (non-click-through) window
-/// belonging to OUR OWN process (`AitiyRS.Settings`, `AitiyRS.Pin`, `AitiyRS.LongScreenshot`, etc.).
-/// Uses zero-IPC `EnumWindows` + `GetWindowRect` so `WH_MOUSE_LL` never interferes with our own UI!
+/// Returns `true` ONLY if the top-most real visible window directly beneath `pt` in exact
+/// front-to-back Z-order belongs to OUR OWN process (`AitiyRS.Settings`, `AitiyRS.Pin`,
+/// `AitiyRS.Monitor`, `AitiyRS.LongPreview`, etc.).
+///
+/// Crucially stops at the FIRST non-cloaked, non-click-through visible window covering `pt`,
+/// so when another app (e.g. Chrome/IDE/Explorer) covers `AitiyRS.Settings`, gestures work
+/// immediately across the entire screen without needing to hide or close the Control Center!
 pub fn is_point_on_own_window(pt: Point) -> bool {
     struct OwnHit {
         own_pid: u32,
@@ -174,13 +178,6 @@ pub fn is_point_on_own_window(pt: Point) -> bool {
     }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = unsafe { &mut *(lparam.0 as *mut OwnHit) };
-        let mut pid = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
-        if pid != ctx.own_pid {
-            return BOOL(1);
-        }
         if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
             return BOOL(1);
         }
@@ -188,15 +185,45 @@ pub fn is_point_on_own_window(pt: Point) -> bool {
         if (ex & WS_EX_TRANSPARENT.0) != 0 {
             return BOOL(1);
         }
+        // Skip DWM-cloaked UWP/Shell windows (invisible virtual-desktop or suspended apps)
+        let mut cloaked: u32 = 0;
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        // Skip fully transparent (alpha == 0) layered helper windows
+        if (ex & WS_EX_LAYERED.0) != 0 {
+            let mut alpha: u8 = 255;
+            let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+                .is_ok()
+                && (flags & LWA_ALPHA) != windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
+                && alpha == 0
+            {
+                return BOOL(1);
+            }
+        }
         let mut rc = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut rc).is_ok() }
-            && ctx.x >= rc.left
-            && ctx.x < rc.right
-            && ctx.y >= rc.top
-            && ctx.y < rc.bottom
-        {
-            ctx.hit = true;
-            return BOOL(0);
+        if unsafe { GetWindowRect(hwnd, &mut rc).is_err() } {
+            return BOOL(1);
+        }
+        if (rc.right - rc.left) <= 2 || (rc.bottom - rc.top) <= 2 {
+            return BOOL(1);
+        }
+        if ctx.x >= rc.left && ctx.x < rc.right && ctx.y >= rc.top && ctx.y < rc.bottom {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            ctx.hit = pid == ctx.own_pid;
+            return BOOL(0); // Stop at the true front-most visible window under cursor!
         }
         BOOL(1)
     }

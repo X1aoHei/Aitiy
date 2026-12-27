@@ -1531,7 +1531,11 @@ impl WindowDelegate for RackWindowDelegate {
                         let ix = if ins_idx == 0 {
                             layout.slots[0].rect.x - 10.0 * s
                         } else if ins_idx >= layout.slots.len() {
-                            layout.slots.last().unwrap().rect.right() + 10.0 * s
+                            layout
+                                .slots
+                                .last()
+                                .map(|sl| sl.rect.right() + 10.0 * s)
+                                .unwrap_or(10.0 * s)
                         } else {
                             let prev = &layout.slots[ins_idx - 1];
                             let next = &layout.slots[ins_idx];

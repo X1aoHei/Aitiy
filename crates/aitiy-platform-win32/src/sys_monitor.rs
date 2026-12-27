@@ -136,10 +136,38 @@ struct NvmlProbe {
     get_util: Option<FnNvmlGetUtil>,
 }
 
+/// RAII guard that automatically calls `FreeLibrary` on early return during DLL symbol probing.
+struct HmoduleGuard(Option<HMODULE>);
+
+impl HmoduleGuard {
+    fn new(hmod: HMODULE) -> Self {
+        Self(Some(hmod))
+    }
+
+    fn raw(&self) -> HMODULE {
+        self.0.unwrap_or_default()
+    }
+
+    fn take(mut self) -> HMODULE {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for HmoduleGuard {
+    fn drop(&mut self) {
+        if let Some(hmod) = self.0.take() {
+            unsafe {
+                let _ = FreeLibrary(hmod);
+            }
+        }
+    }
+}
+
 impl NvmlProbe {
     fn try_open() -> Option<Self> {
         unsafe {
-            let hmod = LoadLibraryW(&HSTRING::from("nvml.dll")).ok()?;
+            let guard = HmoduleGuard::new(LoadLibraryW(&HSTRING::from("nvml.dll")).ok()?);
+            let hmod = guard.raw();
             let init: FnNvmlInit =
                 std::mem::transmute(GetProcAddress(hmod, PCSTR(b"nvmlInit_v2\0".as_ptr()))?);
             let shutdown: FnNvmlShutdown =
@@ -166,13 +194,11 @@ impl NvmlProbe {
                     .map(|p| std::mem::transmute(p));
 
             if init() != 0 {
-                let _ = FreeLibrary(hmod);
                 return None;
             }
             let mut dev: *mut c_void = std::ptr::null_mut();
             if get_handle(0, &mut dev) != 0 || dev.is_null() {
                 shutdown();
-                let _ = FreeLibrary(hmod);
                 return None;
             }
             let mut gpu_name = "NVIDIA GPU".to_string();
@@ -189,7 +215,7 @@ impl NvmlProbe {
                 }
             }
             Some(Self {
-                module: hmod,
+                module: guard.take(),
                 device: dev,
                 gpu_name,
                 shutdown,
@@ -273,7 +299,8 @@ struct AdlProbe {
 impl AdlProbe {
     fn try_open() -> Option<Self> {
         unsafe {
-            let hmod = LoadLibraryW(&HSTRING::from("atiadlxx.dll")).ok()?;
+            let guard = HmoduleGuard::new(LoadLibraryW(&HSTRING::from("atiadlxx.dll")).ok()?);
+            let hmod = guard.raw();
             let create: FnAdlCreate = std::mem::transmute(GetProcAddress(
                 hmod,
                 PCSTR(b"ADL2_Main_Control_Create\0".as_ptr()),
@@ -293,7 +320,6 @@ impl AdlProbe {
 
             let mut ctx: *mut c_void = std::ptr::null_mut();
             if create(adl_heap_alloc, 1, &mut ctx) != 0 || ctx.is_null() {
-                let _ = FreeLibrary(hmod);
                 return None;
             }
             let mut num = 0i32;
@@ -314,11 +340,10 @@ impl AdlProbe {
             }
             let Some(adapter_idx) = best_idx else {
                 destroy(ctx);
-                let _ = FreeLibrary(hmod);
                 return None;
             };
             Some(Self {
-                module: hmod,
+                module: guard.take(),
                 ctx,
                 adapter_idx,
                 destroy,

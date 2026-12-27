@@ -11,8 +11,8 @@ use aitiy_platform_win32::{
 };
 use crate::text_tool_ui::{
     active_text_hit_rects_approx, apply_smart_stroke_contrast, bake_styled_text_win32,
-    build_text_subbar, handle_text_subbar_click, paint_active_text_box, paint_text_subbar,
-    text_subbar_tooltip, ActiveTextEdit, TextSubBarRects, TEXT_SUBBAR_H,
+    build_text_subbar, handle_text_subbar_click, is_on_text_drag_zone, paint_active_text_box,
+    paint_text_subbar, text_subbar_tooltip, ActiveTextEdit, TextSubBarRects, TEXT_SUBBAR_H,
 };
 use aitiy_screenshot::{ScreenshotImage, ScrollDirection};
 use windows::Win32::Foundation::HWND;
@@ -1528,7 +1528,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                                     1.0,
                                     sel.y,
                                 );
-                                if drag_tab.contains(m.position) {
+                                if is_on_text_drag_zone(frame, drag_tab, m.position) {
                                     edit.dragging = true;
                                     edit.drag_offset = Point::new(
                                         m.position.x - edit.pos.x,

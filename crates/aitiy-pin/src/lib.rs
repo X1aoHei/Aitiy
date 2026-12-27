@@ -1,6 +1,8 @@
 use aitiy_screenshot::ScreenshotImage;
 use zui_core::Size;
 
+const MAX_PIN_EDGE_PX: f32 = 3840.0;
+
 /// State for a floating pinned image (`Aitiy.Pin`).
 pub struct PinItemState {
     pub image: ScreenshotImage,
@@ -17,9 +19,29 @@ impl PinItemState {
         }
     }
 
+    /// Creates a pin whose initial scale automatically fits within `(max_w, max_h)` while
+    /// preserving the original full-resolution `image` for `Ctrl+C` copy.
+    pub fn new_fitted(image: ScreenshotImage, max_w: f32, max_h: f32) -> Self {
+        let iw = image.width.max(1) as f32;
+        let ih = image.height.max(1) as f32;
+        let fit = (max_w / iw).min(max_h / ih).min(1.0).clamp(0.08, 1.0);
+        Self {
+            image,
+            scale: fit,
+            opacity: 1.0,
+        }
+    }
+
+    pub fn max_scale(&self) -> f32 {
+        let max_dim = self.image.width.max(self.image.height).max(1) as f32;
+        (MAX_PIN_EDGE_PX / max_dim).clamp(0.15, 5.0)
+    }
+
     pub fn zoom_by(&mut self, wheel_delta: f32) {
         let factor = if wheel_delta > 0.0 { 1.1 } else { 0.9 };
-        self.scale = (self.scale * factor).clamp(0.2, 5.0);
+        let hi = self.max_scale();
+        let lo = (48.0 / self.image.width.max(self.image.height).max(1) as f32).clamp(0.06, 0.2);
+        self.scale = (self.scale * factor).clamp(lo, hi);
     }
 
     pub fn adjust_opacity(&mut self, wheel_delta: f32) {
@@ -28,8 +50,14 @@ impl PinItemState {
     }
 
     pub fn physical_size(&self) -> (u32, u32) {
-        let w = (self.image.width as f32 * self.scale).round().max(48.0) as u32;
-        let h = (self.image.height as f32 * self.scale).round().max(48.0) as u32;
+        let max_s = self.max_scale();
+        let s = self.scale.min(max_s);
+        let w = (self.image.width as f32 * s)
+            .round()
+            .clamp(48.0, MAX_PIN_EDGE_PX) as u32;
+        let h = (self.image.height as f32 * s)
+            .round()
+            .clamp(48.0, MAX_PIN_EDGE_PX) as u32;
         (w, h)
     }
 

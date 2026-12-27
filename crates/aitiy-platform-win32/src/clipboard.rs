@@ -1,3 +1,6 @@
+use std::thread;
+use std::time::Duration;
+
 use aitiy_platform::PlatformError;
 use aitiy_screenshot::ScreenshotImage;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
@@ -31,12 +34,26 @@ pub fn clipboard_sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// Opens the Windows clipboard with brief retry backoff (0ms / 10ms / 25ms) so concurrent
+/// clipboard owners (browsers, chat apps, Office) right after `WM_CLIPBOARDUPDATE` never drop data.
+fn open_clipboard_with_retry() -> bool {
+    for delay_ms in [0u64, 10, 25] {
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
+        if unsafe { OpenClipboard(None).is_ok() } {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn get_clipboard_text() -> Result<Option<String>, PlatformError> {
     unsafe {
         if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
             return Ok(None);
         }
-        if OpenClipboard(None).is_err() {
+        if !open_clipboard_with_retry() {
             return Ok(None);
         }
         let result = (|| {
@@ -69,7 +86,7 @@ pub fn get_clipboard_bgra() -> Result<Option<ScreenshotImage>, PlatformError> {
         if IsClipboardFormatAvailable(CF_DIB).is_err() {
             return Ok(None);
         }
-        if OpenClipboard(None).is_err() {
+        if !open_clipboard_with_retry() {
             return Ok(None);
         }
         let result = (|| {
@@ -184,9 +201,9 @@ pub fn set_clipboard_text(text: &str) -> Result<(), PlatformError> {
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
 
-        if let Err(e) = OpenClipboard(None) {
+        if !open_clipboard_with_retry() {
             let _ = GlobalFree(Some(hmem));
-            return Err(PlatformError::Os(format!("OpenClipboard failed: {e}")));
+            return Err(PlatformError::Os("OpenClipboard failed after retries".into()));
         }
         let _ = EmptyClipboard();
         let res = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
@@ -247,9 +264,9 @@ pub fn copy_bgra_to_clipboard(width: u32, height: u32, bgra: &[u8]) -> Result<()
 
         let _ = GlobalUnlock(hmem);
 
-        if let Err(e) = OpenClipboard(None) {
+        if !open_clipboard_with_retry() {
             let _ = GlobalFree(Some(hmem));
-            return Err(PlatformError::Os(format!("OpenClipboard failed: {e}")));
+            return Err(PlatformError::Os("OpenClipboard failed after retries".into()));
         }
         let _ = EmptyClipboard();
         let res = SetClipboardData(CF_DIB, Some(HANDLE(hmem.0)));

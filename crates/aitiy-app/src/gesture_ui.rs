@@ -1951,7 +1951,9 @@ pub fn handle_gestures_tab_event(
         let ed = build_editor_layout(area);
         match event {
             Event::Mouse(m) => {
-                let draft = tab.editor.as_mut().unwrap();
+                let Some(draft) = tab.editor.as_mut() else {
+                    return GestureTabOutcome::None;
+                };
                 match m.kind {
                     MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => {
                         // Start live trajectory drawing inside pad
@@ -2151,7 +2153,9 @@ pub fn handle_gestures_tab_event(
                 }
             }
             Event::Key(k) if k.is_down => {
-                let draft = tab.editor.as_mut().unwrap();
+                let Some(draft) = tab.editor.as_mut() else {
+                    return GestureTabOutcome::None;
+                };
                 let norm_vk = normalize_toggle_vk(k.vk_code);
                 match draft.focus {
                     GestureEditorFocus::HotkeyRecorder => {
@@ -2242,7 +2246,9 @@ pub fn handle_gestures_tab_event(
                 }
             }
             Event::Char(ch) => {
-                let draft = tab.editor.as_mut().unwrap();
+                let Some(draft) = tab.editor.as_mut() else {
+                    return GestureTabOutcome::None;
+                };
                 if matches!(
                     draft.focus,
                     GestureEditorFocus::NameInput | GestureEditorFocus::CommandInput
@@ -2263,7 +2269,9 @@ pub fn handle_gestures_tab_event(
                 }
             }
             Event::Composition(comp) if comp.committed && !comp.text.is_empty() => {
-                let draft = tab.editor.as_mut().unwrap();
+                let Some(draft) = tab.editor.as_mut() else {
+                    return GestureTabOutcome::None;
+                };
                 if draft.focus == GestureEditorFocus::NameInput {
                     draft.label.push_str(&comp.text);
                     draft.label_user_edited = true;

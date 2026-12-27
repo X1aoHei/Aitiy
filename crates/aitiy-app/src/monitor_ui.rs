@@ -929,6 +929,7 @@ impl WindowDelegate for MonitorWindowDelegate {
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
                     if btn_mode.contains(m.position) {
+                        self.save_current_pos();
                         let cfg = {
                             let mut st = self.state.borrow_mut();
                             st.config.compact_mode = !st.config.compact_mode;
@@ -938,6 +939,7 @@ impl WindowDelegate for MonitorWindowDelegate {
                         return EventResponse::HANDLED;
                     }
                     if btn_close.contains(m.position) {
+                        self.save_current_pos();
                         let cfg = {
                             let mut st = self.state.borrow_mut();
                             st.config.enabled = false;
@@ -957,6 +959,10 @@ impl WindowDelegate for MonitorWindowDelegate {
                     }
                     self.last_click_at = Some(now);
                     ctx.push_command(WindowCommand::BeginDrag);
+                    return EventResponse::HANDLED;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.save_current_pos();
                     return EventResponse::HANDLED;
                 }
                 MouseEventKind::Up(MouseButton::Right) => {

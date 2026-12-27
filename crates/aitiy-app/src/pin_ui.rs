@@ -2,7 +2,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use aitiy_pin::PinItemState;
-use aitiy_platform_win32::copy_bgra_to_clipboard;
+use aitiy_platform::WindowManager;
+use aitiy_platform_win32::{copy_bgra_to_clipboard, Win32WindowManager};
 use aitiy_screenshot::ScreenshotImage;
 use tracing::info;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
@@ -16,6 +17,9 @@ use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle, WindowConfig};
 /// Floating topmost DirectComposition pin window (`Aitiy.Pin`).
 pub struct PinWindowDelegate {
     state: PinItemState,
+    /// Optional downscaled GPU-safe display copy when pinning ultra-tall/wide long screenshots (>4096px)
+    /// while `state.image` always preserves full original pixels for `Ctrl+C`.
+    display_image: Option<ScreenshotImage>,
     hovered: bool,
     on_closed: Rc<RefCell<Option<Box<dyn FnOnce()>>>>,
 }
@@ -27,10 +31,34 @@ impl PinWindowDelegate {
         screen_y: i32,
         on_closed: Box<dyn FnOnce()>,
     ) -> Result<Rc<Win32Window>, zui_render::SurfaceError> {
-        let w = image.width.max(48);
-        let h = image.height.max(48);
+        let work_area = Win32WindowManager
+            .primary_work_area()
+            .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
+        let virtual_rect = Win32WindowManager
+            .virtual_screen_rect()
+            .unwrap_or(work_area);
+        let max_w = (work_area.width * 0.82).max(320.0);
+        let max_h = (work_area.height * 0.82).max(240.0);
+
+        let display_image = if image.width > 4096 || image.height > 4096 {
+            Some(image.make_thumbnail(4096, 4096))
+        } else {
+            None
+        };
+        let state = PinItemState::new_fitted(image, max_w, max_h);
+        let (w, h) = state.physical_size();
+
+        // Clamp window origin into visible virtual screen bounds so it never spawns off-screen
+        let min_x = virtual_rect.x.round() as i32;
+        let min_y = virtual_rect.y.round() as i32;
+        let max_x = ((virtual_rect.right() - w as f32).round() as i32).max(min_x);
+        let max_y = ((virtual_rect.bottom() - h as f32).round() as i32).max(min_y);
+        let clamped_x = screen_x.clamp(min_x, max_x);
+        let clamped_y = screen_y.clamp(min_y, max_y);
+
         let delegate = Self {
-            state: PinItemState::new(image),
+            state,
+            display_image,
             hovered: false,
             on_closed: Rc::new(RefCell::new(Some(on_closed))),
         };
@@ -38,8 +66,8 @@ impl PinWindowDelegate {
             WindowConfig {
                 title: "Aitiy Pin".into(),
                 class_name: "AitiyRS.Pin".into(),
-                x: Some(screen_x),
-                y: Some(screen_y),
+                x: Some(clamped_x),
+                y: Some(clamped_y),
                 width: w,
                 height: h,
                 borderless: true,
@@ -55,7 +83,7 @@ impl PinWindowDelegate {
             false,
         )?;
         win.bring_to_topmost();
-        info!(w, h, screen_x, screen_y, "Spawned Aitiy.Pin floating window (HWND_TOPMOST)");
+        info!(w, h, clamped_x, clamped_y, "Spawned Aitiy.Pin floating window (HWND_TOPMOST)");
         Ok(Rc::new(win))
     }
 }
@@ -65,13 +93,8 @@ impl WindowDelegate for PinWindowDelegate {
         canvas.clear(Color::TRANSPARENT);
 
         let full = Rect::new(0.0, 0.0, size.width, size.height);
-        canvas.draw_image_bgra(
-            &self.state.image.bgra,
-            self.state.image.width,
-            self.state.image.height,
-            full,
-            self.state.opacity,
-        );
+        let img = self.display_image.as_ref().unwrap_or(&self.state.image);
+        canvas.draw_image_bgra(&img.bgra, img.width, img.height, full, self.state.opacity);
 
         let border_col = if self.hovered {
             Color::from_hex(0x38BDF8)

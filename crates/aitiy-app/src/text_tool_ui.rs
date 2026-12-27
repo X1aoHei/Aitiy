@@ -554,10 +554,46 @@ pub fn active_text_hit_rects_approx(
     (frame, drag_tab)
 }
 
+/// Returns `true` when `pt` is on the drag pill OR along the outer 6px edge strip of `frame`,
+/// letting users drag the active text box effortlessly from either the pill or any border edge.
+pub fn is_on_text_drag_zone(frame: Rect, drag_tab: Rect, pt: Point) -> bool {
+    if drag_tab.contains(pt) {
+        return true;
+    }
+    let outer = Rect::new(frame.x - 4.0, frame.y - 4.0, frame.width + 8.0, frame.height + 8.0);
+    let inner = Rect::new(
+        frame.x + 6.0,
+        frame.y + 6.0,
+        (frame.width - 12.0).max(0.0),
+        (frame.height - 12.0).max(0.0),
+    );
+    outer.contains(pt) && !inner.contains(pt)
+}
+
+fn draw_dashed_rect(canvas: &mut D2DCanvas<'_>, r: Rect, color: Color, width: f32, dash: f32, gap: f32) {
+    let step = (dash + gap).max(2.0);
+    // Top & bottom edges
+    let mut x = r.x;
+    while x < r.right() {
+        let x2 = (x + dash).min(r.right());
+        canvas.draw_line(Point::new(x, r.y), Point::new(x2, r.y), color, width);
+        canvas.draw_line(Point::new(x, r.bottom()), Point::new(x2, r.bottom()), color, width);
+        x += step;
+    }
+    // Left & right edges
+    let mut y = r.y;
+    while y < r.bottom() {
+        let y2 = (y + dash).min(r.bottom());
+        canvas.draw_line(Point::new(r.x, y), Point::new(r.x, y2), color, width);
+        canvas.draw_line(Point::new(r.right(), y), Point::new(r.right(), y2), color, width);
+        y += step;
+    }
+}
+
 /// Renders the SnowAir-style transparent live WYSIWYG text editor directly over the screenshot:
-/// - Shows real styled text (stroke + shadow + optional pill background) with NO opaque dark box!
-/// - Draws a crisp dashed/glowing sky-blue selection frame, 4 corner handles, drag handle,
-///   and a real 530ms blinking vertical caret!
+/// - Shows real styled text with NO opaque dark card blocking the image underneath.
+/// - Uses a calm, eye-friendly dashed hairline frame, delicate circular corner dots,
+///   subtle frosted drag pill, and a crisp 530ms blinking vertical caret.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_active_text_box(
     canvas: &mut D2DCanvas<'_>,
@@ -575,13 +611,13 @@ pub fn paint_active_text_box(
     let (frame, drag_tab) =
         active_text_screen_rects(canvas, edit, style, text_color, origin, scale, clip_top);
 
-    // 1. Optional SnowAir rounded pill backdrop (identical to final committed appearance!)
+    // 1. Optional rounded pill backdrop (identical to final committed appearance)
     if style.fill_bg {
         let rad = (7.0 * scale).clamp(4.0, 14.0);
         canvas.fill_rounded_rect(
             Rect::new(frame.x, frame.y + 2.0 * scale, frame.width, frame.height),
             CornerRadius::uniform(rad),
-            Color::rgba(0.0, 0.0, 0.0, 0.24),
+            Color::rgba(0.0, 0.0, 0.0, 0.22),
         );
         canvas.fill_rounded_rect(
             frame,
@@ -590,29 +626,29 @@ pub fn paint_active_text_box(
         );
     }
 
-    // 2. Live WYSIWYG text (or subtle placeholder)
+    // 2. Live WYSIWYG text (or calm placeholder)
     if edit.text.is_empty() {
         canvas.draw_text(
             "输入文字...",
             Rect::new(sp.x + 2.0, sp.y, frame.width - 8.0, frame.height),
             &TextStyle {
                 font_family: "Microsoft YaHei".into(),
-                font_size: d2d.font_size.clamp(12.0, 28.0),
-                weight: FontWeight::Medium,
-                color: Color::WHITE.with_alpha(0.75),
+                font_size: d2d.font_size.clamp(12.0, 26.0),
+                weight: FontWeight::Regular,
+                color: Color::from_hex(0xE2E8F0).with_alpha(0.78),
                 align: TextAlign::Leading,
                 top_aligned: true,
                 outline: Some(zui_render::TextOutline {
-                    color: Color::rgba(0.0, 0.0, 0.0, 0.65),
-                    width: 1.4,
+                    color: Color::rgba(0.0, 0.0, 0.0, 0.42),
+                    width: 1.0,
                 }),
                 ..Default::default()
             },
         );
     } else {
-        let shadow_offset = (1.5 * scale).clamp(1.0, 3.5);
+        let shadow_offset = (1.4 * scale).clamp(1.0, 3.0);
         let shadow_style = TextStyle {
-            color: Color::rgba(0.0, 0.0, 0.0, if style.stroke_enabled { 0.28 } else { 0.45 }),
+            color: Color::rgba(0.0, 0.0, 0.0, if style.stroke_enabled { 0.24 } else { 0.36 }),
             outline: None,
             ..d2d.clone()
         };
@@ -624,51 +660,63 @@ pub fn paint_active_text_box(
         canvas.draw_text(&edit.text, Rect::new(sp.x, sp.y, max_w, max_h), &d2d);
     }
 
-    // 3. Crisp editing frame (contrasting dark halo + sky-blue border + 4 tiny white corner handles)
-    let rad = 5.0;
-    canvas.stroke_rounded_rect(
-        frame,
-        CornerRadius::uniform(rad),
-        Color::rgba(0.0, 0.0, 0.0, 0.55),
-        2.4,
+    // 3. Calm, eye-friendly dashed hairline frame (soft warm slate-indigo + subtle contrast shadow)
+    let soft_accent = Color::from_hex(0x818CF8); // Calm soft periwinkle/indigo
+    draw_dashed_rect(
+        canvas,
+        Rect::new(frame.x + 0.6, frame.y + 0.6, frame.width, frame.height),
+        Color::rgba(0.0, 0.0, 0.0, 0.34),
+        1.1,
+        5.0,
+        3.5,
     );
-    canvas.stroke_rounded_rect(
+    draw_dashed_rect(
+        canvas,
         frame,
-        CornerRadius::uniform(rad),
-        Color::from_hex(0x38BDF8),
-        1.2,
+        Color::from_hex(0xE2E8F0).with_alpha(0.88),
+        1.05,
+        5.0,
+        3.5,
     );
+
+    // Delicate small circular corner dots (calm frosted style)
     for (hx, hy) in [
         (frame.x, frame.y),
         (frame.right(), frame.y),
         (frame.x, frame.bottom()),
         (frame.right(), frame.bottom()),
     ] {
-        let hr = Rect::new(hx - 2.6, hy - 2.6, 5.2, 5.2);
-        canvas.fill_rect(hr, Color::WHITE);
-        canvas.stroke_rect(hr, Color::from_hex(0x0284C7), 1.0);
+        let pt = Point::new(hx, hy);
+        canvas.fill_circle(pt, 2.8, Color::WHITE.with_alpha(0.95));
+        canvas.stroke_circle(pt, 2.8, soft_accent.with_alpha(0.9), 1.1);
     }
 
-    // 4. Compact top-left drag pill ("拖动" — drag to reposition live text box!)
+    // 4. Minimalist calm frosted drag pill (never clashes visually with the screenshot)
     canvas.fill_rounded_rect(
         drag_tab,
-        CornerRadius::uniform(4.5),
-        Color::from_hex(0x0284C7).with_alpha(0.92),
+        CornerRadius::uniform(5.0),
+        Color::from_hex(0x1E293B).with_alpha(0.78),
+    );
+    canvas.stroke_rounded_rect(
+        drag_tab,
+        CornerRadius::uniform(5.0),
+        Color::from_hex(0x94A3B8).with_alpha(0.45),
+        0.9,
     );
     canvas.draw_text(
-        "✥ 拖动",
+        ":: 拖动",
         drag_tab,
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 9.8,
-            weight: FontWeight::SemiBold,
-            color: Color::WHITE,
+            weight: FontWeight::Medium,
+            color: Color::from_hex(0xE2E8F0),
             align: TextAlign::Center,
             ..Default::default()
         },
     );
 
-    // 5. Real 530ms blinking vertical caret positioned precisely at the end of the last line
+    // 5. Crisp 530ms blinking vertical caret
     if (edit.caret_epoch.elapsed().as_millis() / 530) % 2 == 0 {
         let single_line_h = canvas
             .measure_text("汉", max_w, &d2d)
@@ -690,14 +738,14 @@ pub fn paint_active_text_box(
         canvas.draw_line(
             Point::new(cx, cy),
             Point::new(cx, cy + single_line_h),
-            Color::rgba(0.0, 0.0, 0.0, 0.65),
-            3.2,
+            Color::rgba(0.0, 0.0, 0.0, 0.45),
+            2.6,
         );
         canvas.draw_line(
             Point::new(cx, cy),
             Point::new(cx, cy + single_line_h),
-            Color::WHITE,
-            1.6,
+            text_color,
+            1.5,
         );
     }
 }
