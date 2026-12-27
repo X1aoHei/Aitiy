@@ -575,14 +575,16 @@ fn launch_long_preview(
                 screen_y,
             } => {
                 maybe_auto_hang_image(&action_shared, settings_hwnd, image.clone());
-                spawn_image_pin(
-                    Rc::clone(&action_shared),
-                    settings_hwnd,
-                    image,
-                    screen_x,
-                    screen_y,
-                    true,
-                );
+                {
+                    let mut s = action_shared.borrow_mut();
+                    s.pending_tasks.push_back(AsyncUiTask::SpawnPin {
+                        image,
+                        screen_x,
+                        screen_y,
+                        record_history: true,
+                    });
+                }
+                post_app_msg(settings_hwnd, WM_AITIY_DRAIN_TASKS);
             }
         }),
         Box::new(move || {
@@ -4076,35 +4078,6 @@ impl WindowDelegate for SettingsWindowDelegate {
         }
 
         if let Event::Mouse(m) = event {
-            // Forward mouse interactions (including drag drawing on the trajectory pad) to Gestures tab
-            if self.right_tab == RightTab::Gestures
-                && (self.gesture_tab.is_editing() || r.right_card.contains(m.position))
-                && !r.tab_gestures.contains(m.position)
-                && !r.tab_rack.contains(m.position)
-                && !r.tab_monitor.contains(m.position)
-                && !r.tab_history.contains(m.position)
-                && !r.titlebar.contains(m.position)
-            {
-                let outcome = {
-                    let mut s = self.shared.borrow_mut();
-                    handle_gestures_tab_event(event, r.right_card, &mut s.config.gesture, &mut self.gesture_tab)
-                };
-                let hwnd = *self.self_hwnd.borrow();
-                match outcome {
-                    GestureTabOutcome::None => {}
-                    GestureTabOutcome::Repaint => return EventResponse::HANDLED,
-                    GestureTabOutcome::Toast(msg) => {
-                        show_toast(&self.shared, hwnd, msg);
-                        return EventResponse::HANDLED;
-                    }
-                    GestureTabOutcome::ConfigChanged(msg) => {
-                        self.shared.borrow().save_config();
-                        show_toast(&self.shared, hwnd, msg);
-                        return EventResponse::HANDLED;
-                    }
-                }
-            }
-
             if let MouseEventKind::Down(MouseButton::Left) = m.kind {
                 if r.titlebar.contains(m.position)
                     && !r.btn_close.contains(m.position)

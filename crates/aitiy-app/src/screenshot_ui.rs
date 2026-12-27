@@ -1064,11 +1064,19 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             }
         }
 
-        // Inline text typing via WM_CHAR (supports English + Chinese IME!)
+        // Inline text typing via WM_CHAR & IME composition (supports English + Chinese IME!)
         if let Event::Char(c) = event {
             if let Some((_, ref mut buf)) = self.editing_text {
                 if !c.ch.is_control() {
                     buf.push(c.ch);
+                    return EventResponse::HANDLED;
+                }
+            }
+        }
+        if let Event::Composition(comp) = event {
+            if comp.committed && !comp.text.is_empty() {
+                if let Some((_, ref mut buf)) = self.editing_text {
+                    buf.push_str(&comp.text);
                     return EventResponse::HANDLED;
                 }
             }
@@ -1097,6 +1105,8 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
         if let Event::Key(k) = event {
             if k.is_down {
                 if self.editing_text.is_some() {
+                    let ctrl =
+                        unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
                     match k.vk_code {
                         0x1B => {
                             // Esc cancels ONLY the active text input box
@@ -1118,7 +1128,22 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                         }
                         0x08 => {
                             if let Some((_, ref mut buf)) = self.editing_text {
-                                buf.pop();
+                                if ctrl {
+                                    buf.clear();
+                                } else {
+                                    buf.pop();
+                                }
+                            }
+                            return EventResponse::HANDLED;
+                        }
+                        0x56 if ctrl => {
+                            if let Ok(Some(clip)) = aitiy_platform_win32::get_clipboard_text() {
+                                let clean: String = clip.chars().filter(|c| *c != '\r').take(500).collect();
+                                if !clean.is_empty() {
+                                    if let Some((_, ref mut buf)) = self.editing_text {
+                                        buf.push_str(&clean);
+                                    }
+                                }
                             }
                             return EventResponse::HANDLED;
                         }
@@ -1161,9 +1186,14 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             }
         }
 
-        // Toolbar interaction when selection exists
+        // Toolbar interaction when selection exists (never intercept while actively dragging/drawing!)
         if let Some(sel) = self.selection {
-            if !self.selecting && sel.width >= 10.0 && sel.height >= 10.0 {
+            if !self.selecting
+                && !self.drawing_ann
+                && !self.erasing
+                && sel.width >= 10.0
+                && sel.height >= 10.0
+            {
                 let tb = self.toolbar_rects(sel, size);
                 if let Event::Mouse(m) = event {
                     if matches!(m.kind, MouseEventKind::Move) {
@@ -1346,7 +1376,9 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                 }
 
                 if let Event::Mouse(m) = event {
-                    if tb.bar.contains(m.position) {
+                    if tb.bar.contains(m.position)
+                        && !matches!(m.kind, MouseEventKind::Up(MouseButton::Right))
+                    {
                         return EventResponse {
                             handled: true,
                             needs_repaint: repaint,

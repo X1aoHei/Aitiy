@@ -4,9 +4,12 @@ use std::rc::Rc;
 use aitiy_editor::{
     sample_mosaic_cells, Annotation, AnnotationStack, AnnotationTool, MosaicCell,
 };
-use aitiy_platform_win32::{copy_bgra_to_clipboard, draw_text_onto_bgra};
+use aitiy_platform_win32::{copy_bgra_to_clipboard, draw_text_onto_bgra, get_clipboard_text};
 use aitiy_screenshot::{ScreenshotImage, ScrollDirection};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use zui_backend_win32::{D2DCanvas, Win32Window, WindowDelegate};
 use zui_core::{
     Color, CornerRadius, CursorIcon, Event, EventCtx, EventResponse, MouseButton, MouseEventKind,
@@ -216,7 +219,7 @@ impl LongPreviewDelegate {
                 height: win_h,
                 borderless: true,
                 transparent: true,
-                topmost: false,
+                topmost: true,
                 click_through: false,
                 no_activate: false,
                 tool_window: false,
@@ -226,6 +229,10 @@ impl LongPreviewDelegate {
             Box::new(delegate),
             false,
         )?;
+        win.bring_to_topmost();
+        unsafe {
+            let _ = SetForegroundWindow(win.hwnd());
+        }
         win.invalidate();
         Ok(Rc::new(win))
     }
@@ -447,6 +454,34 @@ impl LongPreviewDelegate {
         }
     }
 
+    fn finalize_active_drag(&mut self) -> bool {
+        let mut changed = false;
+        if self.panning {
+            self.panning = false;
+            changed = true;
+        }
+        if self.erasing {
+            self.erasing = false;
+            if let Some(before) = self.erase_before.take() {
+                if self.erase_changed {
+                    self.annotations.commit_snapshot(before);
+                }
+            }
+            self.erase_changed = false;
+            changed = true;
+        }
+        if self.drawing_ann {
+            if let Some(ann) = self.current_preview_annotation() {
+                self.annotations.push(ann);
+            }
+            self.drawing_ann = false;
+            self.pen_points.clear();
+            self.mosaic_cells.clear();
+            changed = true;
+        }
+        changed
+    }
+
     fn notify_closed(&mut self) {
         if let Some(cb) = self.on_closed.borrow_mut().take() {
             cb();
@@ -577,7 +612,7 @@ impl WindowDelegate for LongPreviewDelegate {
             preview.paint_transformed(canvas, origin, scale);
         }
 
-        // Live inline text editor box
+        // Live inline text editor box (exact WYSIWYG font size matching committed text)
         if let Some((img_pos, ref text)) = self.editing_text {
             let sp = Point::new(origin.x + img_pos.x * scale, origin.y + img_pos.y * scale);
             let display = if text.is_empty() {
@@ -585,7 +620,8 @@ impl WindowDelegate for LongPreviewDelegate {
             } else {
                 format!("{text}|")
             };
-            let fs = 19.0;
+            let img_fs = (19.0 / self.zoom).clamp(14.0, 42.0);
+            let fs = (img_fs * scale).clamp(11.0, 64.0);
             let style = TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: fs,
@@ -817,24 +853,54 @@ impl WindowDelegate for LongPreviewDelegate {
         if let Event::Mouse(m) = event {
             if matches!(m.kind, MouseEventKind::Move) {
                 self.cursor_pos = Some(m.position);
+                // Guard against stuck drag/draw/erase if MouseUp happened outside window
+                if self.panning || self.drawing_ann || self.erasing {
+                    let ldown = unsafe {
+                        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                    };
+                    if !ldown && self.finalize_active_drag() {
+                        repaint = true;
+                    }
+                }
                 let next_tip = self.hovered_tip_item(&l, m.position).map(|(_, t)| t);
                 if next_tip != self.hovered_tip {
                     self.hovered_tip = next_tip;
                     repaint = true;
                 }
+                if !l.viewport.contains(m.position) {
+                    let on_color_dot = l.color_dots.iter().any(|r| r.contains(m.position));
+                    ctx.push_command(WindowCommand::SetCursor(if on_color_dot {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    }));
+                }
             } else if matches!(m.kind, MouseEventKind::Leave) {
                 self.cursor_pos = None;
+                let ldown =
+                    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                if !ldown && self.finalize_active_drag() {
+                    repaint = true;
+                }
                 if self.hovered_tip.take().is_some() {
                     repaint = true;
                 }
             }
         }
 
-        // Inline text typing via WM_CHAR (supports English + Chinese IME!)
+        // Inline text typing via WM_CHAR & IME composition (supports English + Chinese IME!)
         if let Event::Char(c) = event {
             if let Some((_, ref mut buf)) = self.editing_text {
                 if !c.ch.is_control() {
                     buf.push(c.ch);
+                    return EventResponse::HANDLED;
+                }
+            }
+        }
+        if let Event::Composition(comp) = event {
+            if comp.committed && !comp.text.is_empty() {
+                if let Some((_, ref mut buf)) = self.editing_text {
+                    buf.push_str(&comp.text);
                     return EventResponse::HANDLED;
                 }
             }
@@ -844,6 +910,8 @@ impl WindowDelegate for LongPreviewDelegate {
         if let Event::Key(k) = event {
             if k.is_down {
                 if self.editing_text.is_some() {
+                    let ctrl =
+                        unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
                     match k.vk_code {
                         0x1B => {
                             self.editing_text = None;
@@ -864,7 +932,22 @@ impl WindowDelegate for LongPreviewDelegate {
                         }
                         0x08 => {
                             if let Some((_, ref mut buf)) = self.editing_text {
-                                buf.pop();
+                                if ctrl {
+                                    buf.clear();
+                                } else {
+                                    buf.pop();
+                                }
+                            }
+                            return EventResponse::HANDLED;
+                        }
+                        0x56 if ctrl => {
+                            if let Ok(Some(clip)) = get_clipboard_text() {
+                                let clean: String = clip.chars().filter(|c| *c != '\r').take(500).collect();
+                                if !clean.is_empty() {
+                                    if let Some((_, ref mut buf)) = self.editing_text {
+                                        buf.push_str(&clean);
+                                    }
+                                }
                             }
                             return EventResponse::HANDLED;
                         }
@@ -872,6 +955,7 @@ impl WindowDelegate for LongPreviewDelegate {
                     }
                 }
                 if k.vk_code == 0x1B {
+                    self.finalize_active_drag();
                     self.notify_closed();
                     ctx.push_command(WindowCommand::Close);
                     return EventResponse::HANDLED;
@@ -886,158 +970,168 @@ impl WindowDelegate for LongPreviewDelegate {
             }
         }
 
-        // Header buttons
-        let (c, rp) = self.btn_close.handle_event(event, l.btn_close, ctx);
-        repaint |= rp;
-        if c {
-            self.notify_closed();
-            ctx.push_command(WindowCommand::Close);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_fit.handle_event(event, l.btn_fit, ctx);
-        repaint |= rp;
-        if c {
-            self.zoom = self.fit_zoom(l.viewport);
-            self.clamp_scroll(l.viewport);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_actual.handle_event(event, l.btn_actual, ctx);
-        repaint |= rp;
-        if c {
-            self.zoom = 1.0;
-            self.clamp_scroll(l.viewport);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_zoom_out.handle_event(event, l.btn_zoom_out, ctx);
-        repaint |= rp;
-        if c {
-            self.zoom = (self.zoom * 0.85).clamp(0.15, 2.5);
-            self.clamp_scroll(l.viewport);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_zoom_in.handle_event(event, l.btn_zoom_in, ctx);
-        repaint |= rp;
-        if c {
-            self.zoom = (self.zoom * 1.18).clamp(0.15, 2.5);
-            self.clamp_scroll(l.viewport);
-            return EventResponse::HANDLED;
-        }
+        // While actively drawing/erasing/panning, let MouseMove / MouseUp finish the stroke cleanly
+        // even if the cursor crossed over the header or footer toolbar!
+        let active_drag = self.panning || self.drawing_ann || self.erasing;
 
-        // Bottom tool buttons
-        let (c, rp) = self.btn_rect.handle_event(event, l.rect, ctx);
-        repaint |= rp;
-        if c {
-            self.commit_active_text();
-            self.tool = toggle_tool(self.tool, AnnotationTool::Rect);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_ellipse.handle_event(event, l.ellipse, ctx);
-        repaint |= rp;
-        if c {
-            self.commit_active_text();
-            self.tool = toggle_tool(self.tool, AnnotationTool::Ellipse);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_arrow.handle_event(event, l.arrow, ctx);
-        repaint |= rp;
-        if c {
-            self.commit_active_text();
-            self.tool = toggle_tool(self.tool, AnnotationTool::Arrow);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_pen.handle_event(event, l.pen, ctx);
-        repaint |= rp;
-        if c {
-            self.commit_active_text();
-            self.tool = toggle_tool(self.tool, AnnotationTool::Pen);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_text.handle_event(event, l.text, ctx);
-        repaint |= rp;
-        if c {
-            self.commit_active_text();
-            self.tool = toggle_tool(self.tool, AnnotationTool::Text);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_step.handle_event(event, l.step, ctx);
-        repaint |= rp;
-        if c {
-            self.commit_active_text();
-            self.tool = toggle_tool(self.tool, AnnotationTool::StepNumber);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_mosaic.handle_event(event, l.mosaic, ctx);
-        repaint |= rp;
-        if c {
-            self.commit_active_text();
-            self.tool = toggle_tool(self.tool, AnnotationTool::Mosaic);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_eraser.handle_event(event, l.eraser, ctx);
-        repaint |= rp;
-        if c {
-            self.commit_active_text();
-            self.tool = toggle_tool(self.tool, AnnotationTool::Eraser);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_undo.handle_event(event, l.undo, ctx);
-        repaint |= rp;
-        if c {
-            self.commit_active_text();
-            self.annotations.undo();
-            return EventResponse::HANDLED;
-        }
-
-        // Color palette dots
-        let palette = [
-            Color::from_hex(0xEF4444),
-            Color::from_hex(0xFACC15),
-            Color::from_hex(0x22C55E),
-            Color::from_hex(0x38BDF8),
-        ];
-        if let Event::Mouse(m) = event {
-            if let MouseEventKind::Down(MouseButton::Left) = m.kind {
-                for (dot_rect, col) in l.color_dots.iter().zip(palette.iter()) {
-                    if dot_rect.contains(m.position) {
-                        self.stroke_color = *col;
-                        return EventResponse::HANDLED;
-                    }
-                }
+        // Header buttons (never blocked by annotation state)
+        if !active_drag {
+            let (c, rp) = self.btn_close.handle_event(event, l.btn_close, ctx);
+            repaint |= rp;
+            if c {
+                self.finalize_active_drag();
+                self.editing_text = None;
+                self.notify_closed();
+                ctx.push_command(WindowCommand::Close);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_fit.handle_event(event, l.btn_fit, ctx);
+            repaint |= rp;
+            if c {
+                self.zoom = self.fit_zoom(l.viewport);
+                self.clamp_scroll(l.viewport);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_actual.handle_event(event, l.btn_actual, ctx);
+            repaint |= rp;
+            if c {
+                self.zoom = 1.0;
+                self.clamp_scroll(l.viewport);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_zoom_out.handle_event(event, l.btn_zoom_out, ctx);
+            repaint |= rp;
+            if c {
+                self.zoom = (self.zoom * 0.85).clamp(0.15, 2.5);
+                self.clamp_scroll(l.viewport);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_zoom_in.handle_event(event, l.btn_zoom_in, ctx);
+            repaint |= rp;
+            if c {
+                self.zoom = (self.zoom * 1.18).clamp(0.15, 2.5);
+                self.clamp_scroll(l.viewport);
+                return EventResponse::HANDLED;
             }
         }
 
-        // Export buttons: Pin / Copy / Save
-        let (c, rp) = self.btn_pin.handle_event(event, l.pin, ctx);
-        repaint |= rp;
-        if c {
-            let img = self.bake_final_image();
-            (self.on_action)(LongPreviewAction::Pinned {
-                image: img,
-                screen_x: self.origin_screen_x,
-                screen_y: self.origin_screen_y,
-            });
-            self.notify_closed();
-            ctx.push_command(WindowCommand::Close);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_copy.handle_event(event, l.copy, ctx);
-        repaint |= rp;
-        if c {
-            let img = self.bake_final_image();
-            let _ = copy_bgra_to_clipboard(img.width, img.height, &img.bgra);
-            (self.on_action)(LongPreviewAction::Copied(img));
-            self.notify_closed();
-            ctx.push_command(WindowCommand::Close);
-            return EventResponse::HANDLED;
-        }
-        let (c, rp) = self.btn_save.handle_event(event, l.save, ctx);
-        repaint |= rp;
-        if c {
-            let img = self.bake_final_image();
-            (self.on_action)(LongPreviewAction::SavePng(img));
-            self.notify_closed();
-            ctx.push_command(WindowCommand::Close);
-            return EventResponse::HANDLED;
+        // Bottom tool & export buttons (skip during active viewport drag so strokes don't click buttons)
+        if !active_drag {
+            let (c, rp) = self.btn_rect.handle_event(event, l.rect, ctx);
+            repaint |= rp;
+            if c {
+                self.commit_active_text();
+                self.tool = toggle_tool(self.tool, AnnotationTool::Rect);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_ellipse.handle_event(event, l.ellipse, ctx);
+            repaint |= rp;
+            if c {
+                self.commit_active_text();
+                self.tool = toggle_tool(self.tool, AnnotationTool::Ellipse);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_arrow.handle_event(event, l.arrow, ctx);
+            repaint |= rp;
+            if c {
+                self.commit_active_text();
+                self.tool = toggle_tool(self.tool, AnnotationTool::Arrow);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_pen.handle_event(event, l.pen, ctx);
+            repaint |= rp;
+            if c {
+                self.commit_active_text();
+                self.tool = toggle_tool(self.tool, AnnotationTool::Pen);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_text.handle_event(event, l.text, ctx);
+            repaint |= rp;
+            if c {
+                self.commit_active_text();
+                self.tool = toggle_tool(self.tool, AnnotationTool::Text);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_step.handle_event(event, l.step, ctx);
+            repaint |= rp;
+            if c {
+                self.commit_active_text();
+                self.tool = toggle_tool(self.tool, AnnotationTool::StepNumber);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_mosaic.handle_event(event, l.mosaic, ctx);
+            repaint |= rp;
+            if c {
+                self.commit_active_text();
+                self.tool = toggle_tool(self.tool, AnnotationTool::Mosaic);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_eraser.handle_event(event, l.eraser, ctx);
+            repaint |= rp;
+            if c {
+                self.commit_active_text();
+                self.tool = toggle_tool(self.tool, AnnotationTool::Eraser);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_undo.handle_event(event, l.undo, ctx);
+            repaint |= rp;
+            if c {
+                self.commit_active_text();
+                self.annotations.undo();
+                return EventResponse::HANDLED;
+            }
+
+            // Color palette dots
+            let palette = [
+                Color::from_hex(0xEF4444),
+                Color::from_hex(0xFACC15),
+                Color::from_hex(0x22C55E),
+                Color::from_hex(0x38BDF8),
+            ];
+            if let Event::Mouse(m) = event {
+                if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                    for (dot_rect, col) in l.color_dots.iter().zip(palette.iter()) {
+                        if dot_rect.contains(m.position) {
+                            self.stroke_color = *col;
+                            return EventResponse::HANDLED;
+                        }
+                    }
+                }
+            }
+
+            // Export buttons: Pin / Copy / Save
+            let (c, rp) = self.btn_pin.handle_event(event, l.pin, ctx);
+            repaint |= rp;
+            if c {
+                let img = self.bake_final_image();
+                (self.on_action)(LongPreviewAction::Pinned {
+                    image: img,
+                    screen_x: self.origin_screen_x,
+                    screen_y: self.origin_screen_y,
+                });
+                self.notify_closed();
+                ctx.push_command(WindowCommand::Close);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_copy.handle_event(event, l.copy, ctx);
+            repaint |= rp;
+            if c {
+                let img = self.bake_final_image();
+                let _ = copy_bgra_to_clipboard(img.width, img.height, &img.bgra);
+                (self.on_action)(LongPreviewAction::Copied(img));
+                self.notify_closed();
+                ctx.push_command(WindowCommand::Close);
+                return EventResponse::HANDLED;
+            }
+            let (c, rp) = self.btn_save.handle_event(event, l.save, ctx);
+            repaint |= rp;
+            if c {
+                let img = self.bake_final_image();
+                (self.on_action)(LongPreviewAction::SavePng(img));
+                self.notify_closed();
+                ctx.push_command(WindowCommand::Close);
+                return EventResponse::HANDLED;
+            }
         }
 
         // Mouse wheel scroll & Ctrl+Wheel zoom inside viewport
@@ -1082,8 +1176,24 @@ impl WindowDelegate for LongPreviewDelegate {
             }
 
             match m.kind {
+                MouseEventKind::Up(MouseButton::Right) => {
+                    if self.editing_text.is_some() {
+                        self.editing_text = None;
+                        return EventResponse::HANDLED;
+                    }
+                    if self.tool != AnnotationTool::None {
+                        self.finalize_active_drag();
+                        self.tool = AnnotationTool::None;
+                        return EventResponse::HANDLED;
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Left) => {
-                    if l.header.contains(m.position) {
+                    let on_header_btn = l.btn_close.contains(m.position)
+                        || l.btn_fit.contains(m.position)
+                        || l.btn_actual.contains(m.position)
+                        || l.btn_zoom_out.contains(m.position)
+                        || l.btn_zoom_in.contains(m.position);
+                    if l.header.contains(m.position) && !on_header_btn {
                         ctx.push_command(WindowCommand::BeginDrag);
                         return EventResponse::HANDLED;
                     }
@@ -1188,27 +1298,7 @@ impl WindowDelegate for LongPreviewDelegate {
                     }
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
-                    if self.panning {
-                        self.panning = false;
-                        return EventResponse::HANDLED;
-                    }
-                    if self.erasing {
-                        self.erasing = false;
-                        if let Some(before) = self.erase_before.take() {
-                            if self.erase_changed {
-                                self.annotations.commit_snapshot(before);
-                            }
-                        }
-                        self.erase_changed = false;
-                        return EventResponse::HANDLED;
-                    }
-                    if self.drawing_ann {
-                        if let Some(ann) = self.current_preview_annotation() {
-                            self.annotations.push(ann);
-                        }
-                        self.drawing_ann = false;
-                        self.pen_points.clear();
-                        self.mosaic_cells.clear();
+                    if self.finalize_active_drag() {
                         return EventResponse::HANDLED;
                     }
                 }
