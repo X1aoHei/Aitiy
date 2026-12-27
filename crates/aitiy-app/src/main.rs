@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod gesture_ui;
 mod history_ui;
 mod long_preview_ui;
 mod long_screenshot_ui;
@@ -41,6 +42,10 @@ use aitiy_remote_screen::{RemoteScreenServer, DEFAULT_PORT};
 use aitiy_screenshot::{
     ClipboardEntry, ClipboardEntryKind, ClipboardHistoryStore, HistoryEntry, HistoryKind,
     HistoryStore, RackItem, RackStore, ScreenshotImage, ScrollDirection,
+};
+use gesture_ui::{
+    cursor_for_gestures_tab, handle_gestures_tab_event, paint_gestures_tab, GestureTabOutcome,
+    GestureTabState,
 };
 use history_ui::{
     build_unified_layout, collect_unified_items, hit_test_unified_history, paint_unified_history,
@@ -975,7 +980,20 @@ impl WindowDelegate for GestureOverlayDelegate {
                     Some(b) => format!("{arrows}   {}", b.label),
                     None => format!("{arrows}   (未绑定动作)"),
                 };
-                let pill_w = 280.0_f32.min(size.width - 40.0);
+                let hud_style = TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 18.0,
+                    weight: FontWeight::SemiBold,
+                    color: Color::WHITE,
+                    align: TextAlign::Center,
+                    outline: Some(TextOutline {
+                        color: Color::rgba(0.0, 0.0, 0.0, 0.7),
+                        width: 1.0,
+                    }),
+                    ..Default::default()
+                };
+                let measured = canvas.measure_text(&hud_text, 640.0, &hud_style).width;
+                let pill_w = (measured + 52.0).clamp(260.0, (size.width - 40.0).max(260.0));
                 let pill_h = 54.0;
                 let pill = Rect::new(
                     (size.width - pill_w) * 0.5,
@@ -994,22 +1012,7 @@ impl WindowDelegate for GestureOverlayDelegate {
                     Color::from_hex(state.config.gesture.trail_color_hex).with_alpha(0.85),
                     1.5,
                 );
-                canvas.draw_text(
-                    &hud_text,
-                    pill,
-                    &TextStyle {
-                        font_family: "Microsoft YaHei UI".into(),
-                        font_size: 18.0,
-                        weight: FontWeight::SemiBold,
-                        color: Color::WHITE,
-                        align: TextAlign::Center,
-                        outline: Some(TextOutline {
-                            color: Color::rgba(0.0, 0.0, 0.0, 0.7),
-                            width: 1.0,
-                        }),
-                        ..Default::default()
-                    },
-                );
+                canvas.draw_text(&hud_text, pill, &hud_style);
             }
         }
     }
@@ -2157,6 +2160,8 @@ struct SettingsWindowDelegate {
     find_mouse_win: Rc<Win32Window>,
     self_hwnd: Rc<RefCell<HWND>>,
     right_tab: RightTab,
+    gesture_tab: GestureTabState,
+    last_caret_phase: bool,
     history_category: HistoryCategory,
     history_only_pinned: bool,
     history_page: usize,
@@ -2210,6 +2215,8 @@ impl SettingsWindowDelegate {
             find_mouse_win,
             self_hwnd,
             right_tab: RightTab::Gestures,
+            gesture_tab: GestureTabState::new(),
+            last_caret_phase: false,
             history_category: HistoryCategory::All,
             history_only_pinned: false,
             history_page: 0,
@@ -2501,6 +2508,45 @@ impl SettingsWindowDelegate {
                     s.sync_hook_flags();
                     s.update_tray_tooltip();
                     s.save_config();
+                }
+                ActionId::Screenshot => {
+                    launch_screenshot(Rc::clone(&self.shared), hwnd);
+                }
+                ActionId::ToggleRack => {
+                    let (ctrl, win_opt) = {
+                        let s = self.shared.borrow();
+                        (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
+                    };
+                    if let Some(win) = win_opt {
+                        ctrl.borrow_mut().toggle(&win);
+                    }
+                }
+                ActionId::ToggleMonitor => {
+                    let mut s = self.shared.borrow_mut();
+                    s.config.monitor.enabled = !s.config.monitor.enabled;
+                    let cfg = s.config.monitor.clone();
+                    s.monitor_state.borrow_mut().config = cfg.clone();
+                    s.save_config();
+                    if let Some(ref mwin) = s.monitor_win {
+                        sync_monitor_window(mwin, &cfg);
+                    }
+                    need_settings_paint = true;
+                }
+                ActionId::OpenHistory => {
+                    self.right_tab = RightTab::History;
+                    self.history_category = HistoryCategory::All;
+                    self.history_page = 0;
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                ActionId::LaunchCommand { command } => {
+                    let target = command.trim();
+                    if !target.is_empty() {
+                        shell_open(target);
+                    }
                 }
                 other => {
                     if let Some(pt) = start_pt {
@@ -3044,104 +3090,18 @@ impl WindowDelegate for SettingsWindowDelegate {
         );
 
         if self.right_tab == RightTab::Gestures {
-
-            let cols = 2;
-            let gap = 10.0;
-            let cell_w = (r.right_card.width - 32.0 - gap) / cols as f32;
-            let cell_h = 68.0;
-            for (i, b) in state.config.gesture.bindings.iter().enumerate() {
-                let col = i % cols;
-                let row = i / cols;
-                let cx = r.right_card.x + 16.0 + col as f32 * (cell_w + gap);
-                let cy = r.right_card.y + 52.0 + row as f32 * (cell_h + gap);
-                if cy + cell_h > r.right_card.bottom() - 10.0 {
-                    break;
-                }
-                let cell = Rect::new(cx, cy, cell_w, cell_h);
-                canvas.fill_rounded_rect(cell, CornerRadius::uniform(10.0), row_bg);
-                canvas.stroke_rounded_rect(
-                    cell,
-                    CornerRadius::uniform(10.0),
-                    border.with_alpha(0.55),
-                    1.0,
-                );
-
-                let arrow_str: String = b
-                    .sequence
-                    .chars()
-                    .map(|c| match c {
-                        'U' => '↑',
-                        'D' => '↓',
-                        'L' => '←',
-                        'R' => '→',
-                        other => other,
-                    })
-                    .collect();
-
-                let pill = Rect::new(cell.x + 10.0, cell.y + 15.0, 58.0, 38.0);
-                canvas.fill_rounded_rect(
-                    pill,
-                    CornerRadius::uniform(8.0),
-                    Color::from_hex(0x0284C7).with_alpha(0.18),
-                );
-                canvas.stroke_rounded_rect(
-                    pill,
-                    CornerRadius::uniform(8.0),
-                    Color::from_hex(0x38BDF8).with_alpha(0.45),
-                    1.0,
-                );
-                canvas.draw_text(
-                    &arrow_str,
-                    pill,
-                    &TextStyle {
-                        font_family: "Segoe UI".into(),
-                        font_size: 17.0,
-                        weight: FontWeight::Bold,
-                        color: Color::from_hex(0x38BDF8),
-                        align: TextAlign::Center,
-                        ..Default::default()
-                    },
-                );
-                canvas.draw_text(
-                    &b.label,
-                    Rect::new(pill.right() + 12.0, cell.y + 14.0, cell.width - 88.0, 22.0),
-                    &TextStyle {
-                        font_family: "Microsoft YaHei UI".into(),
-                        font_size: 13.0,
-                        weight: FontWeight::SemiBold,
-                        color: text_primary,
-                        ..Default::default()
-                    },
-                );
-                let hint = match b.action {
-                    ActionId::BrowserBack => "浏览器 / 资源管理器后退",
-                    ActionId::BrowserForward => "浏览器 / 资源管理器前进",
-                    ActionId::ScrollTop => "快速滚动到页面顶部",
-                    ActionId::ScrollBottom => "快速滚动到页面底部",
-                    ActionId::CloseTab => "发送关闭标签页命令",
-                    ActionId::ReopenTab => "恢复刚关闭的标签页",
-                    ActionId::PrevTab => "切换到上一个标签页",
-                    ActionId::NextTab => "切换到下一个标签页",
-                    ActionId::ToggleMaximizeWindow => "最大化或还原前台窗口",
-                    ActionId::MinimizeWindow => "最小化当前前台窗口",
-                    ActionId::ToggleTopmost => "切换当前窗口置顶状态",
-                    ActionId::CloseWindow => "向当前前台窗口发送关闭",
-                    ActionId::Copy => "复制选中内容",
-                    ActionId::Paste => "粘贴剪贴板内容",
-                    ActionId::OpenSettings => "打开控制中心",
-                    ActionId::TogglePaused => "暂停或恢复服务",
-                };
-                canvas.draw_text(
-                    hint,
-                    Rect::new(pill.right() + 12.0, cell.y + 37.0, cell.width - 88.0, 18.0),
-                    &TextStyle {
-                        font_family: "Microsoft YaHei UI".into(),
-                        font_size: 10.5,
-                        color: text_muted,
-                        ..Default::default()
-                    },
-                );
-            }
+            paint_gestures_tab(
+                canvas,
+                r.right_card,
+                &state.config.gesture,
+                &self.gesture_tab,
+                self.cursor_pos,
+                dark,
+                row_bg,
+                border,
+                text_primary,
+                text_muted,
+            );
         } else if self.right_tab == RightTab::Monitor {
             let ms = state.monitor_state.borrow();
             paint_monitor_settings(
@@ -3415,7 +3375,34 @@ impl WindowDelegate for SettingsWindowDelegate {
             }
         }
 
-        // Right-card tab switching, Rack/Monitor settings, & unified 3-column History card interaction
+        // Keyboard / Char / IME / Wheel events inside Custom Gestures tab
+        if self.right_tab == RightTab::Gestures
+            && matches!(
+                event,
+                Event::Key(_) | Event::Char(_) | Event::Composition(_) | Event::Wheel(_)
+            )
+        {
+            let outcome = {
+                let mut s = self.shared.borrow_mut();
+                handle_gestures_tab_event(event, r.right_card, &mut s.config.gesture, &mut self.gesture_tab)
+            };
+            let hwnd = *self.self_hwnd.borrow();
+            match outcome {
+                GestureTabOutcome::None => {}
+                GestureTabOutcome::Repaint => return EventResponse::HANDLED,
+                GestureTabOutcome::Toast(msg) => {
+                    show_toast(&self.shared, hwnd, msg);
+                    return EventResponse::HANDLED;
+                }
+                GestureTabOutcome::ConfigChanged(msg) => {
+                    self.shared.borrow().save_config();
+                    show_toast(&self.shared, hwnd, msg);
+                    return EventResponse::HANDLED;
+                }
+            }
+        }
+
+        // Right-card tab switching, Custom Gestures, Rack/Monitor settings, & unified History interaction
         if let Event::Mouse(m) = event {
             let is_hot = |p: Point| {
                 r.tab_gestures.contains(p)
@@ -3437,7 +3424,7 @@ impl WindowDelegate for SettingsWindowDelegate {
 
                 if matches!(
                     self.right_tab,
-                    RightTab::History | RightTab::Rack | RightTab::Monitor
+                    RightTab::Gestures | RightTab::History | RightTab::Rack | RightTab::Monitor
                 ) && (was_right || now_right)
                 {
                     repaint = true;
@@ -3447,6 +3434,12 @@ impl WindowDelegate for SettingsWindowDelegate {
                 }
                 if now_hot {
                     ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
+                } else if self.right_tab == RightTab::Gestures && now_right {
+                    let cur = {
+                        let s = self.shared.borrow();
+                        cursor_for_gestures_tab(r.right_card, &s.config.gesture, &self.gesture_tab, m.position)
+                    };
+                    ctx.push_command(WindowCommand::SetCursor(cur));
                 } else if self.right_tab == RightTab::Monitor && now_right {
                     let mr = build_monitor_tab_rects(r.right_card);
                     let hit = mr.btn_toggle.contains(m.position)
@@ -3494,6 +3487,35 @@ impl WindowDelegate for SettingsWindowDelegate {
             } else if matches!(m.kind, MouseEventKind::Leave) {
                 if self.cursor_pos.take().is_some() {
                     repaint = true;
+                }
+            }
+
+            // Forward mouse interactions (including drag drawing on the trajectory pad) to Gestures tab
+            if self.right_tab == RightTab::Gestures
+                && (self.gesture_tab.is_editing() || r.right_card.contains(m.position))
+                && !r.tab_gestures.contains(m.position)
+                && !r.tab_rack.contains(m.position)
+                && !r.tab_monitor.contains(m.position)
+                && !r.tab_history.contains(m.position)
+                && !r.titlebar.contains(m.position)
+            {
+                let outcome = {
+                    let mut s = self.shared.borrow_mut();
+                    handle_gestures_tab_event(event, r.right_card, &mut s.config.gesture, &mut self.gesture_tab)
+                };
+                let hwnd = *self.self_hwnd.borrow();
+                match outcome {
+                    GestureTabOutcome::None => {}
+                    GestureTabOutcome::Repaint => return EventResponse::HANDLED,
+                    GestureTabOutcome::Toast(msg) => {
+                        show_toast(&self.shared, hwnd, msg);
+                        return EventResponse::HANDLED;
+                    }
+                    GestureTabOutcome::ConfigChanged(msg) => {
+                        self.shared.borrow().save_config();
+                        show_toast(&self.shared, hwnd, msg);
+                        return EventResponse::HANDLED;
+                    }
                 }
             }
 
@@ -4054,6 +4076,35 @@ impl WindowDelegate for SettingsWindowDelegate {
         }
 
         if let Event::Mouse(m) = event {
+            // Forward mouse interactions (including drag drawing on the trajectory pad) to Gestures tab
+            if self.right_tab == RightTab::Gestures
+                && (self.gesture_tab.is_editing() || r.right_card.contains(m.position))
+                && !r.tab_gestures.contains(m.position)
+                && !r.tab_rack.contains(m.position)
+                && !r.tab_monitor.contains(m.position)
+                && !r.tab_history.contains(m.position)
+                && !r.titlebar.contains(m.position)
+            {
+                let outcome = {
+                    let mut s = self.shared.borrow_mut();
+                    handle_gestures_tab_event(event, r.right_card, &mut s.config.gesture, &mut self.gesture_tab)
+                };
+                let hwnd = *self.self_hwnd.borrow();
+                match outcome {
+                    GestureTabOutcome::None => {}
+                    GestureTabOutcome::Repaint => return EventResponse::HANDLED,
+                    GestureTabOutcome::Toast(msg) => {
+                        show_toast(&self.shared, hwnd, msg);
+                        return EventResponse::HANDLED;
+                    }
+                    GestureTabOutcome::ConfigChanged(msg) => {
+                        self.shared.borrow().save_config();
+                        show_toast(&self.shared, hwnd, msg);
+                        return EventResponse::HANDLED;
+                    }
+                }
+            }
+
             if let MouseEventKind::Down(MouseButton::Left) = m.kind {
                 if r.titlebar.contains(m.position)
                     && !r.btn_close.contains(m.position)
@@ -4082,6 +4133,16 @@ impl WindowDelegate for SettingsWindowDelegate {
     fn on_timer(&mut self, _hwnd: HWND, timer_id: usize) -> bool {
         if timer_id != TIMER_RACK_EDGE {
             return false;
+        }
+        let mut need_repaint = false;
+        if self.right_tab == RightTab::Gestures && self.gesture_tab.needs_caret_blink() {
+            if let Some(ref ed) = self.gesture_tab.editor {
+                let phase = (ed.caret_epoch.elapsed().as_millis() / 530) % 2 == 0;
+                if phase != self.last_caret_phase {
+                    self.last_caret_phase = phase;
+                    need_repaint = true;
+                }
+            }
         }
         let check = {
             let s = self.shared.borrow();
@@ -4115,7 +4176,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                 }
             }
         }
-        false
+        need_repaint
     }
 
     fn on_custom_message(&mut self, hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> bool {

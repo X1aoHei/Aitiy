@@ -23,7 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
@@ -503,9 +504,10 @@ unsafe extern "system" fn wnd_proc(
 
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
         | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KEYUP
-        | WM_CHAR => {
+        | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR => {
             let mut commands = Vec::new();
             let mut needs_repaint = false;
+            let mut handled = false;
 
             if let Ok(mut state) = state_cell.try_borrow_mut() {
                 let dpi = state.surface.dpi_scale();
@@ -568,9 +570,9 @@ unsafe extern "system" fn wnd_proc(
                             position: pos,
                         }))
                     }
-                    WM_KEYDOWN | WM_KEYUP => Some(Event::Key(KeyEvent {
+                    WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => Some(Event::Key(KeyEvent {
                         vk_code: wparam.0 as u32,
-                        is_down: msg == WM_KEYDOWN,
+                        is_down: msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN,
                         is_repeat: (lparam.0 & (1 << 30)) != 0,
                     })),
                     WM_CHAR => char::from_u32(wparam.0 as u32).map(|ch| Event::Char(CharEvent { ch })),
@@ -580,6 +582,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(ev) = event {
                     let mut ctx = EventCtx::default();
                     let resp = state.delegate.on_event(&ev, size, &mut ctx);
+                    handled = resp.handled;
                     needs_repaint = resp.needs_repaint || ctx.needs_repaint;
                     commands = ctx.commands;
                 }
@@ -653,6 +656,9 @@ unsafe extern "system" fn wnd_proc(
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+            }
+            if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && !handled {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             return LRESULT(0);
         }

@@ -25,6 +25,8 @@ pub enum GestureTriggerButton {
 pub enum ActionId {
     BrowserBack,
     BrowserForward,
+    RefreshPage,
+    NewTab,
     CloseTab,
     ReopenTab,
     PrevTab,
@@ -37,8 +39,178 @@ pub enum ActionId {
     ScrollBottom,
     Copy,
     Paste,
+    Undo,
+    Redo,
+    Screenshot,
+    ToggleRack,
+    ToggleMonitor,
+    OpenHistory,
+    ShowDesktop,
+    VolumeMute,
     OpenSettings,
     TogglePaused,
+    /// User-recorded arbitrary keyboard shortcut sequence (Windows Virtual-Key codes).
+    CustomHotkey { vks: Vec<u16> },
+    /// Launch an executable, folder path, or URL via Windows ShellExecute.
+    LaunchCommand { command: String },
+}
+
+/// Convert a direction sequence like `"DRU"` into display arrows `"↓→↑"`.
+pub fn format_gesture_arrows(sequence: &str) -> String {
+    sequence
+        .chars()
+        .map(|c| match c {
+            'U' | 'u' => '↑',
+            'D' | 'd' => '↓',
+            'L' | 'l' => '←',
+            'R' | 'r' => '→',
+            other => other,
+        })
+        .collect()
+}
+
+/// Human-readable short label for any Windows Virtual-Key code in a hotkey combo.
+pub fn format_hotkey_vk(vk: u16) -> String {
+    match normalize_toggle_vk(vk as u32) {
+        0x11 => "Ctrl".into(),
+        0x10 => "Shift".into(),
+        0x12 => "Alt".into(),
+        0x5B | 0x5C => "Win".into(),
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x1B => "Esc".into(),
+        0x20 => "Space".into(),
+        0x21 => "PgUp".into(),
+        0x22 => "PgDn".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
+        0x2D => "Ins".into(),
+        0x2E => "Del".into(),
+        0xAD => "Mute".into(),
+        0xAE => "Vol-".into(),
+        0xAF => "Vol+".into(),
+        0xB0 => "NextTrack".into(),
+        0xB1 => "PrevTrack".into(),
+        0xB3 => "PlayPause".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
+        c @ 0x30..=0x39 => ((c as u8) as char).to_string(),
+        c @ 0x41..=0x5A => ((c as u8) as char).to_string(),
+        c @ 0x70..=0x7B => format!("F{}", c - 0x70 + 1),
+        other => format!("VK_{other:02X}"),
+    }
+}
+
+/// Format a list of Windows Virtual-Key codes as `"Ctrl+Shift+I"`.
+pub fn format_hotkey_combo(vks: &[u16]) -> String {
+    if vks.is_empty() {
+        return "未设置".into();
+    }
+    vks.iter()
+        .map(|&vk| format_hotkey_vk(vk))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Default short Chinese display label for an `ActionId`.
+pub fn action_default_label(action: &ActionId) -> String {
+    match action {
+        ActionId::BrowserBack => "后退".into(),
+        ActionId::BrowserForward => "前进".into(),
+        ActionId::RefreshPage => "刷新页面".into(),
+        ActionId::NewTab => "新建标签页".into(),
+        ActionId::CloseTab => "关闭标签页".into(),
+        ActionId::ReopenTab => "恢复关闭标签".into(),
+        ActionId::PrevTab => "上一个标签页".into(),
+        ActionId::NextTab => "下一个标签页".into(),
+        ActionId::MinimizeWindow => "最小化窗口".into(),
+        ActionId::ToggleMaximizeWindow => "最大化 / 还原".into(),
+        ActionId::CloseWindow => "关闭当前窗口".into(),
+        ActionId::ToggleTopmost => "切换窗口置顶".into(),
+        ActionId::ScrollTop => "回到顶部".into(),
+        ActionId::ScrollBottom => "滚到底部".into(),
+        ActionId::Copy => "复制".into(),
+        ActionId::Paste => "粘贴".into(),
+        ActionId::Undo => "撤销".into(),
+        ActionId::Redo => "重做".into(),
+        ActionId::Screenshot => "屏幕截图".into(),
+        ActionId::ToggleRack => "呼出悬浮晾衣架".into(),
+        ActionId::ToggleMonitor => "开关硬件监控".into(),
+        ActionId::OpenHistory => "打开历史记录".into(),
+        ActionId::ShowDesktop => "显示桌面".into(),
+        ActionId::VolumeMute => "静音切换".into(),
+        ActionId::OpenSettings => "打开控制中心".into(),
+        ActionId::TogglePaused => "暂停 / 恢复服务".into(),
+        ActionId::CustomHotkey { vks } => format!("热键 {}", format_hotkey_combo(vks)),
+        ActionId::LaunchCommand { command } => {
+            let trimmed = command.trim();
+            if trimmed.is_empty() {
+                "启动程序".into()
+            } else {
+                let short = trimmed
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(trimmed);
+                format!("打开 {short}")
+            }
+        }
+    }
+}
+
+/// Concise subtitle describing what an `ActionId` performs.
+pub fn action_description(action: &ActionId) -> String {
+    match action {
+        ActionId::BrowserBack => "浏览器 / 资源管理器后退".into(),
+        ActionId::BrowserForward => "浏览器 / 资源管理器前进".into(),
+        ActionId::RefreshPage => "刷新当前页面 (F5)".into(),
+        ActionId::NewTab => "打开新的标签页 (Ctrl+T)".into(),
+        ActionId::CloseTab => "关闭当前标签页 (Ctrl+W)".into(),
+        ActionId::ReopenTab => "恢复刚关闭的标签页 (Ctrl+Shift+T)".into(),
+        ActionId::PrevTab => "切换到上一个标签页 (Ctrl+Shift+Tab)".into(),
+        ActionId::NextTab => "切换到下一个标签页 (Ctrl+Tab)".into(),
+        ActionId::ToggleMaximizeWindow => "最大化或还原前台窗口".into(),
+        ActionId::MinimizeWindow => "最小化当前前台窗口".into(),
+        ActionId::ToggleTopmost => "切换当前窗口置顶状态".into(),
+        ActionId::CloseWindow => "向当前前台窗口发送关闭".into(),
+        ActionId::ScrollTop => "快速滚动到页面顶部 (Home)".into(),
+        ActionId::ScrollBottom => "快速滚动到页面底部 (End)".into(),
+        ActionId::Copy => "复制选中内容 (Ctrl+C)".into(),
+        ActionId::Paste => "粘贴剪贴板内容 (Ctrl+V)".into(),
+        ActionId::Undo => "撤销上一步操作 (Ctrl+Z)".into(),
+        ActionId::Redo => "重做操作 (Ctrl+Y)".into(),
+        ActionId::Screenshot => "启动 Aitiy 屏幕截图 & 长图".into(),
+        ActionId::ToggleRack => "展开或收起悬浮晾衣架".into(),
+        ActionId::ToggleMonitor => "显示或隐藏硬件实时监控".into(),
+        ActionId::OpenHistory => "打开截图与剪贴板历史画廊".into(),
+        ActionId::ShowDesktop => "快速显示桌面 (Win+D)".into(),
+        ActionId::VolumeMute => "切换系统扬声器静音".into(),
+        ActionId::OpenSettings => "打开 Aitiy 控制中心".into(),
+        ActionId::TogglePaused => "暂停或恢复全局服务".into(),
+        ActionId::CustomHotkey { vks } => format!("自定义热键 · {}", format_hotkey_combo(vks)),
+        ActionId::LaunchCommand { command } => {
+            let c = command.trim();
+            if c.is_empty() {
+                "启动自定义程序或网址".into()
+            } else {
+                format!("启动 · {c}")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,5 +527,37 @@ mod tests {
         assert_eq!(format_vk_short_name(0x20), "Space");
         assert!(parsed.is_process_excluded("CS2.EXE"));
         assert!(!parsed.is_process_excluded("notepad.exe"));
+    }
+
+    #[test]
+    fn custom_gesture_actions_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.gesture.bindings.push(GestureBinding {
+            sequence: "DRU".into(),
+            label: "打开开发者工具".into(),
+            action: ActionId::CustomHotkey {
+                vks: vec![0x11, 0x10, 0x49],
+            },
+        });
+        cfg.gesture.bindings.push(GestureBinding {
+            sequence: "LUR".into(),
+            label: "打开终端".into(),
+            action: ActionId::LaunchCommand {
+                command: "wt.exe".into(),
+            },
+        });
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.gesture.bindings.len(), 14);
+        assert_eq!(format_gesture_arrows("DRU"), "↓→↑");
+        assert_eq!(format_hotkey_combo(&[0x11, 0x10, 0x49]), "Ctrl+Shift+I");
+        assert!(matches!(
+            parsed.gesture.bindings[12].action,
+            ActionId::CustomHotkey { ref vks } if vks == &[0x11, 0x10, 0x49]
+        ));
+        assert!(matches!(
+            parsed.gesture.bindings[13].action,
+            ActionId::LaunchCommand { ref command } if command == "wt.exe"
+        ));
     }
 }
