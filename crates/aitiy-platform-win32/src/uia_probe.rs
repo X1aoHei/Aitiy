@@ -587,6 +587,8 @@ impl SnowAirProbeEngine {
         };
         let len = unsafe { children.Length().unwrap_or(0) };
         let win_rect = tree.win_rect;
+        let orig_nodes_len = tree.nodes.len();
+        tree.nodes[node_idx].children.clear();
 
         for i in 0..len {
             if (i & 0x3F) == 0
@@ -594,6 +596,9 @@ impl SnowAirProbeEngine {
                     || stop.load(Ordering::Relaxed)
                     || latest_gen.load(Ordering::Acquire) != my_gen)
             {
+                // Roll back partial children so retrying this node later never duplicates entries
+                tree.nodes.truncate(orig_nodes_len);
+                tree.nodes[node_idx].children.clear();
                 return false;
             }
             if tree.nodes.len() >= 12_000 {

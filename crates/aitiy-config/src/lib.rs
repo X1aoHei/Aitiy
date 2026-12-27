@@ -163,8 +163,7 @@ pub fn action_default_label(action: &ActionId) -> String {
             } else {
                 let short = trimmed
                     .rsplit(['/', '\\'])
-                    .next()
-                    .filter(|s| !s.is_empty())
+                    .find(|s| !s.is_empty())
                     .unwrap_or(trimmed);
                 format!("打开 {short}")
             }
@@ -222,6 +221,7 @@ pub struct GestureBinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GestureConfig {
     pub enabled: bool,
     pub trigger_button: GestureTriggerButton,
@@ -392,6 +392,7 @@ impl Default for MonitorConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub dark_mode: bool,
     pub paused: bool,
@@ -479,12 +480,17 @@ impl AppConfig {
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {
             Ok(raw) => match serde_json::from_str::<Self>(&raw) {
-                Ok(cfg) => {
+                Ok(mut cfg) => {
+                    for b in &mut cfg.gesture.bindings {
+                        b.sequence = b.sequence.trim().to_ascii_uppercase();
+                    }
                     info!(path = %path.display(), "Loaded Aitiy-RS config");
                     cfg
                 }
                 Err(e) => {
-                    warn!(path = %path.display(), error = %e, "Invalid config JSON, using defaults");
+                    warn!(path = %path.display(), error = %e, "Invalid config JSON, backing up and using defaults");
+                    let bak = path.with_extension("json.bak");
+                    let _ = fs::copy(path, bak);
                     Self::default()
                 }
             },
@@ -497,11 +503,16 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &json)?;
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(path, json)?;
+        }
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -80,28 +80,72 @@ impl RackStore {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let orig_len = parsed.items.len();
         let mut thumbs = HashMap::new();
         let mut valid_items = Vec::with_capacity(parsed.items.len());
         for item in parsed.items {
             if item.kind == RackCardKind::Image {
-                if let Some(ref tf) = item.thumb_file {
-                    let tp = base_dir.join("thumbs").join(tf);
-                    if let Ok(img) = ScreenshotImage::load_png(&tp) {
-                        thumbs.insert(item.id, img);
-                        valid_items.push(item);
+                let loaded = item
+                    .thumb_file
+                    .as_ref()
+                    .and_then(|tf| ScreenshotImage::load_png(&base_dir.join("thumbs").join(tf)).ok());
+                if let Some(img) = loaded {
+                    thumbs.insert(item.id, img);
+                    valid_items.push(item);
+                } else {
+                    if let Some(ref f) = item.full_file {
+                        let _ = fs::remove_file(base_dir.join("full").join(f));
+                    }
+                    if let Some(ref t) = item.thumb_file {
+                        let _ = fs::remove_file(base_dir.join("thumbs").join(t));
                     }
                 }
             } else {
                 valid_items.push(item);
             }
         }
+
+        // Sweep genuinely orphaned rack_*.png files (>60s old) in full/ and thumbs/
+        let ref_full: HashSet<&str> = valid_items
+            .iter()
+            .filter_map(|i| i.full_file.as_deref())
+            .collect();
+        let ref_thumbs: HashSet<&str> = valid_items
+            .iter()
+            .filter_map(|i| i.thumb_file.as_deref())
+            .collect();
+        let now_sys = SystemTime::now();
+        for (sub, refs) in [("full", &ref_full), ("thumbs", &ref_thumbs)] {
+            if let Ok(rd) = fs::read_dir(base_dir.join(sub)) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    if s.starts_with("rack_") && s.ends_with(".png") && !refs.contains(s.as_ref()) {
+                        let is_stale = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| now_sys.duration_since(t).ok())
+                            .is_some_and(|age| age.as_secs() >= 60);
+                        if is_stale {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+
         let max_id = valid_items.iter().map(|i| i.id).max().unwrap_or(0);
-        Self {
+        let store = Self {
             base_dir,
             next_id: parsed.next_id.max(max_id + 1).max(1),
             items: valid_items,
             thumbs,
+        };
+        if store.items.len() != orig_len {
+            store.save_index();
         }
+        store
     }
 
     pub fn base_dir(&self) -> &Path {
@@ -143,9 +187,13 @@ impl RackStore {
         let _ = fs::create_dir_all(base_dir.join("full"));
         let full_name = format!("rack_{id}.png");
         let thumb_name = format!("rack_{id}_thumb.png");
-        img.save_png(&base_dir.join("full").join(&full_name))?;
+        let full_path = base_dir.join("full").join(&full_name);
+        img.save_png(&full_path)?;
         let thumb = make_rack_thumb(img, 320, 240);
-        thumb.save_png(&base_dir.join("thumbs").join(&thumb_name))?;
+        if let Err(e) = thumb.save_png(&base_dir.join("thumbs").join(&thumb_name)) {
+            let _ = fs::remove_file(&full_path);
+            return Err(e);
+        }
         let aspect = if img.height > 0 {
             (img.width as f32 / img.height as f32).clamp(0.45, 2.8)
         } else {
@@ -178,11 +226,13 @@ impl RackStore {
     /// Inserts an already-written image card (deduplicating against the latest card's hash).
     /// Returns the index where the item sits on the clothesline.
     pub fn insert_image_item(&mut self, item: RackItem, thumb: ScreenshotImage) -> usize {
-        if let Some(pos) = self
-            .items
-            .iter()
-            .position(|e| e.kind == RackCardKind::Image && e.content_hash == item.content_hash && item.content_hash != 0)
-        {
+        if let Some(pos) = self.items.iter().position(|e| {
+            e.kind == RackCardKind::Image
+                && e.width == item.width
+                && e.height == item.height
+                && e.content_hash == item.content_hash
+                && item.content_hash != 0
+        }) {
             // Clean up duplicate files we just wrote and move existing card to end (newest)
             self.delete_files_for(&item);
             let existing = self.items.remove(pos);
@@ -273,12 +323,23 @@ impl RackStore {
 
     pub fn set_caption(&mut self, id: u64, caption: String) -> bool {
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-            if item.kind == RackCardKind::Note {
-                if !caption.trim().is_empty() {
+            match item.kind {
+                RackCardKind::Note => {
+                    if caption.trim().is_empty() {
+                        return false;
+                    }
                     item.text = caption;
                 }
-            } else {
-                item.caption = caption;
+                RackCardKind::Text => {
+                    if caption.trim().is_empty() {
+                        return false;
+                    }
+                    item.hex_color = parse_hex_color(caption.trim());
+                    item.text = caption;
+                }
+                RackCardKind::Image => {
+                    item.caption = caption;
+                }
             }
             self.save_index();
             return true;

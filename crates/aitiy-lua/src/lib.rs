@@ -2,10 +2,10 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aitiy_selection::{encode_base64, encode_url};
-use mlua::Lua;
+use mlua::{HookTriggers, Lua, String as LuaString, VmState};
 use thiserror::Error;
 use tracing::info;
 
@@ -41,7 +41,8 @@ impl ScriptManager {
 local clip = aitiy.clipboard.get_text()
 local target = (clip and #clip > 0 and #clip < 200) and clip or "https://aitiy.com"
 aitiy.ui.show_qrcode(target)
-aitiy.ui.notify("已运行 hello_qrcode.lua: " .. string.sub(target, 1, 20))
+local cut = (utf8 and utf8.offset and utf8.offset(target, 21)) or (#target + 1)
+aitiy.ui.notify("已运行 hello_qrcode.lua: " .. string.sub(target, 1, cut - 1))
 "#,
             );
         }
@@ -85,30 +86,61 @@ pub trait LuaHost {
     fn app_toggle_paused(&mut self);
 }
 
-/// Executes a Lua script with the full `aitiy.*` standard API bound.
+/// Executes a Lua script in a sandboxed VM with memory/time limits and the `aitiy.*` API bound.
 pub fn run_lua_script(script: &str, host: Rc<RefCell<dyn LuaHost>>) -> Result<(), LuaRuntimeError> {
     let lua = Lua::new();
+    let _ = lua.set_memory_limit(16 * 1024 * 1024);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(10_000),
+        move |_lua, _debug| {
+            if Instant::now() >= deadline {
+                Err(mlua::Error::RuntimeError(
+                    "脚本执行超时（已限制在 5 秒内）".into(),
+                ))
+            } else {
+                Ok(VmState::Continue)
+            }
+        },
+    );
+
     let globals = lua.globals();
+    // Remove dangerous stdlib globals so user scripts cannot terminate the host or bypass aitiy.shell
+    for dangerous in ["os", "io", "package", "debug", "dofile", "loadfile"] {
+        let _ = globals.set(dangerous, mlua::Value::Nil);
+    }
+
     let aitiy = lua.create_table()?;
 
-    // aitiy.sleep(ms)
-    aitiy.set(
-        "sleep",
-        lua.create_function(|_, ms: u64| {
-            std::thread::sleep(Duration::from_millis(ms.min(5000)));
-            Ok(())
-        })?,
-    )?;
+    // aitiy.sleep(ms) — capped to remaining script budget so UI never freezes indefinitely
+    let sleep_budget_ms = Rc::new(RefCell::new(3000u64));
+    {
+        let budget = Rc::clone(&sleep_budget_ms);
+        aitiy.set(
+            "sleep",
+            lua.create_function(move |_, ms: u64| {
+                let mut rem = budget.borrow_mut();
+                let wait = ms.min(*rem);
+                *rem = rem.saturating_sub(wait);
+                drop(rem);
+                if wait > 0 {
+                    std::thread::sleep(Duration::from_millis(wait));
+                }
+                Ok(())
+            })?,
+        )?;
+    }
 
     // aitiy.text.*
     let text_tbl = lua.create_table()?;
     text_tbl.set(
         "encode_base64",
-        lua.create_function(|_, s: String| Ok(encode_base64(&s)))?,
+        lua.create_function(|_, s: LuaString| Ok(encode_base64(&s.to_string_lossy())))?,
     )?;
     text_tbl.set(
         "encode_url",
-        lua.create_function(|_, s: String| Ok(encode_url(&s)))?,
+        lua.create_function(|_, s: LuaString| Ok(encode_url(&s.to_string_lossy())))?,
     )?;
     aitiy.set("text", text_tbl)?;
 
@@ -118,8 +150,8 @@ pub fn run_lua_script(script: &str, host: Rc<RefCell<dyn LuaHost>>) -> Result<()
         let h = Rc::clone(&host);
         ui_tbl.set(
             "notify",
-            lua.create_function(move |_, msg: String| {
-                h.borrow_mut().notify(&msg);
+            lua.create_function(move |_, msg: LuaString| {
+                h.borrow_mut().notify(&msg.to_string_lossy());
                 Ok(())
             })?,
         )?;
@@ -128,8 +160,8 @@ pub fn run_lua_script(script: &str, host: Rc<RefCell<dyn LuaHost>>) -> Result<()
         let h = Rc::clone(&host);
         ui_tbl.set(
             "show_qrcode",
-            lua.create_function(move |_, text: String| {
-                h.borrow_mut().show_qrcode(&text);
+            lua.create_function(move |_, text: LuaString| {
+                h.borrow_mut().show_qrcode(&text.to_string_lossy());
                 Ok(())
             })?,
         )?;
@@ -149,8 +181,8 @@ pub fn run_lua_script(script: &str, host: Rc<RefCell<dyn LuaHost>>) -> Result<()
         let h = Rc::clone(&host);
         clip_tbl.set(
             "set_text",
-            lua.create_function(move |_, text: String| {
-                h.borrow_mut().clipboard_set_text(&text);
+            lua.create_function(move |_, text: LuaString| {
+                h.borrow_mut().clipboard_set_text(&text.to_string_lossy());
                 Ok(())
             })?,
         )?;
@@ -163,8 +195,8 @@ pub fn run_lua_script(script: &str, host: Rc<RefCell<dyn LuaHost>>) -> Result<()
         let h = Rc::clone(&host);
         shell_tbl.set(
             "open",
-            lua.create_function(move |_, target: String| {
-                h.borrow_mut().shell_open(&target);
+            lua.create_function(move |_, target: LuaString| {
+                h.borrow_mut().shell_open(&target.to_string_lossy());
                 Ok(())
             })?,
         )?;
@@ -279,5 +311,27 @@ mod tests {
         let h = host.borrow();
         assert_eq!(h.notified, vec!["Encoded: QWl0aXk="]);
         assert_eq!(h.qr_shown, vec!["https://aitiy.com"]);
+    }
+
+    #[test]
+    fn lua_sandbox_blocks_os_and_handles_chinese_utf8_truncation() {
+        let host = Rc::new(RefCell::new(MockHost {
+            notified: Vec::new(),
+            qr_shown: Vec::new(),
+        }));
+        // os / io must be nil in sandboxed VM
+        let script = r#"
+            assert(os == nil, "os must be disabled")
+            assert(io == nil, "io must be disabled")
+            local target = "这是一段很长的中文测试剪贴板内容用来验证不会因为字节截断报错"
+            local cut = (utf8 and utf8.offset and utf8.offset(target, 21)) or (#target + 1)
+            aitiy.ui.notify(string.sub(target, 1, cut - 1))
+            -- Even raw mid-UTF-8 byte slicing must not fail host conversion
+            aitiy.ui.notify(string.sub(target, 1, 20))
+        "#;
+        run_lua_script(script, host.clone()).unwrap();
+        let h = host.borrow();
+        assert_eq!(h.notified.len(), 2);
+        assert_eq!(h.notified[0].chars().count(), 20);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,7 +66,7 @@ impl HistoryEntry {
 pub struct HistoryStore {
     base_dir: PathBuf,
     entries: Vec<HistoryEntry>,
-    thumbs: HashMap<u64, ScreenshotImage>,
+    thumbs: HashMap<u64, Option<ScreenshotImage>>,
 }
 
 impl HistoryStore {
@@ -86,15 +86,48 @@ impl HistoryStore {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
 
+        let orig_len = entries.len();
         // Keep only entries whose backing PNG still exists on disk
         entries.retain(|e| base_dir.join(&e.file_name).is_file());
-        entries.truncate(MAX_HISTORY_ITEMS);
+        if entries.len() > MAX_HISTORY_ITEMS {
+            for old in entries.drain(MAX_HISTORY_ITEMS..) {
+                let _ = fs::remove_file(base_dir.join(&old.file_name));
+            }
+        }
 
-        Self {
+        // Sweep genuinely orphaned item_*.png files left by earlier crashed runs (>60s old)
+        let referenced: HashSet<&str> = entries.iter().map(|e| e.file_name.as_str()).collect();
+        let now_sys = SystemTime::now();
+        if let Ok(rd) = fs::read_dir(&base_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("item_")
+                    && name_str.ends_with(".png")
+                    && !referenced.contains(name_str.as_ref())
+                {
+                    let is_stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| now_sys.duration_since(t).ok())
+                        .is_some_and(|age| age.as_secs() >= 60);
+                    if is_stale {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+
+        let store = Self {
             base_dir,
             entries,
             thumbs: HashMap::new(),
+        };
+        if store.entries.len() != orig_len {
+            store.save_index();
         }
+        store
     }
 
     pub fn base_dir(&self) -> &Path {
@@ -150,7 +183,7 @@ impl HistoryStore {
     pub fn insert_recorded(&mut self, entry: HistoryEntry, thumb: ScreenshotImage) {
         let id = entry.id;
         self.entries.insert(0, entry);
-        self.thumbs.insert(id, thumb);
+        self.thumbs.insert(id, Some(thumb));
 
         while self.entries.len() > MAX_HISTORY_ITEMS {
             if let Some(old) = self.entries.pop() {
@@ -162,15 +195,17 @@ impl HistoryStore {
     }
 
     /// Returns cached thumbnail, lazily loading & shrinking from disk once if not yet cached.
+    /// Caches decode failures as `None` so corrupt/deleted PNGs never stall every `WM_PAINT`.
     pub fn ensure_thumbnail(&mut self, id: u64) -> Option<&ScreenshotImage> {
         if !self.thumbs.contains_key(&id) {
             let file_name = self.entries.iter().find(|e| e.id == id)?.file_name.clone();
             let path = self.base_dir.join(file_name);
-            let loaded = ScreenshotImage::load_png(&path).ok()?;
-            let thumb = loaded.make_thumbnail(THUMB_MAX_W, THUMB_MAX_H);
+            let thumb = ScreenshotImage::load_png(&path)
+                .ok()
+                .map(|loaded| loaded.make_thumbnail(THUMB_MAX_W, THUMB_MAX_H));
             self.thumbs.insert(id, thumb);
         }
-        self.thumbs.get(&id)
+        self.thumbs.get(&id).and_then(|opt| opt.as_ref())
     }
 
     /// Loads the full-resolution BGRA image from disk for re-pinning or copying.
@@ -210,7 +245,13 @@ impl HistoryStore {
     fn save_index(&self) {
         let _ = fs::create_dir_all(&self.base_dir);
         if let Ok(json) = serde_json::to_string_pretty(&self.entries) {
-            let _ = fs::write(self.base_dir.join("index.json"), json);
+            let tmp = self.base_dir.join("index.json.tmp");
+            if fs::write(&tmp, &json).is_ok() {
+                if fs::rename(&tmp, self.base_dir.join("index.json")).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                    let _ = fs::write(self.base_dir.join("index.json"), json);
+                }
+            }
         }
     }
 }

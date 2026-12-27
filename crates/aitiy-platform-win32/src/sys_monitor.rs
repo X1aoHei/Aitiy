@@ -467,7 +467,8 @@ unsafe fn read_pdh_temp_array(counter: PDH_HCOUNTER, high_precision: bool) -> Op
     if buf_size == 0 || item_count == 0 {
         return None;
     }
-    let mut raw = vec![0u8; buf_size as usize];
+    let words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut raw = vec![0u64; words];
     let status = unsafe {
         PdhGetFormattedCounterArrayW(
             counter,

@@ -15,6 +15,7 @@ use tracing::{info, warn};
 pub const DEFAULT_PORT: u16 = 19725;
 pub const FRAME_MAGIC: [u8; 4] = *b"ATRS";
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DECODED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_VIEWERS: usize = 2;
 
 #[derive(Debug, Error)]
@@ -27,10 +28,19 @@ pub enum RemoteScreenError {
     FrameTooLarge(usize),
     #[error("decoded frame size mismatch")]
     SizeMismatch,
+    #[error("stopped")]
+    Stopped,
 }
 
 /// Downscales a BGRA32 image by 2x using fast subsampling for low-latency LAN streaming.
 pub fn downscale_bgra_half(src: &ScreenshotImage) -> ScreenshotImage {
+    let expected = (src.width as usize)
+        .checked_mul(src.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(usize::MAX);
+    if src.width == 0 || src.height == 0 || src.bgra.len() < expected {
+        return ScreenshotImage::new(0, 0, Vec::new());
+    }
     let dw = (src.width / 2).max(1);
     let dh = (src.height / 2).max(1);
     let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
@@ -50,6 +60,19 @@ pub fn downscale_bgra_half(src: &ScreenshotImage) -> ScreenshotImage {
 
 /// Encodes a `ScreenshotImage` into a framed zlib-compressed packet.
 pub fn encode_frame(img: &ScreenshotImage) -> Result<Vec<u8>, RemoteScreenError> {
+    if img.width == 0 || img.height == 0 {
+        return Err(RemoteScreenError::SizeMismatch);
+    }
+    let w_u16 = u16::try_from(img.width).map_err(|_| RemoteScreenError::SizeMismatch)?;
+    let h_u16 = u16::try_from(img.height).map_err(|_| RemoteScreenError::SizeMismatch)?;
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(RemoteScreenError::SizeMismatch)?;
+    if img.bgra.len() != expected || expected > MAX_DECODED_FRAME_BYTES {
+        return Err(RemoteScreenError::SizeMismatch);
+    }
+
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
     enc.write_all(&img.bgra)?;
     let compressed = enc.finish()?;
@@ -59,45 +82,118 @@ pub fn encode_frame(img: &ScreenshotImage) -> Result<Vec<u8>, RemoteScreenError>
 
     let mut packet = Vec::with_capacity(12 + compressed.len());
     packet.extend_from_slice(&FRAME_MAGIC);
-    packet.extend_from_slice(&(img.width as u16).to_le_bytes());
-    packet.extend_from_slice(&(img.height as u16).to_le_bytes());
+    packet.extend_from_slice(&w_u16.to_le_bytes());
+    packet.extend_from_slice(&h_u16.to_le_bytes());
     packet.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
     packet.extend_from_slice(&compressed);
     Ok(packet)
 }
 
-/// Reads and decodes one framed packet from a stream.
-pub fn read_frame<R: Read>(reader: &mut R) -> Result<ScreenshotImage, RemoteScreenError> {
+/// Reads exactly `buf.len()` bytes without losing partial framing across transient read timeouts.
+fn read_exact_interruptible<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+) -> Result<(), RemoteScreenError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(RemoteScreenError::Stopped);
+        }
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(RemoteScreenError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "peer closed stream",
+                )));
+            }
+            Ok(n) => filled += n,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(e) => return Err(RemoteScreenError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Reads and decodes one framed packet from a stream (interruptible by `stop`).
+pub fn read_frame_interruptible<R: Read>(
+    reader: &mut R,
+    stop: &AtomicBool,
+) -> Result<ScreenshotImage, RemoteScreenError> {
     let mut header = [0u8; 12];
-    reader.read_exact(&mut header)?;
+    read_exact_interruptible(reader, &mut header, stop)?;
     if header[0..4] != FRAME_MAGIC {
         return Err(RemoteScreenError::InvalidMagic);
     }
     let width = u16::from_le_bytes([header[4], header[5]]) as u32;
     let height = u16::from_le_bytes([header[6], header[7]]) as u32;
     let payload_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if width == 0 || height == 0 {
+        return Err(RemoteScreenError::SizeMismatch);
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(RemoteScreenError::SizeMismatch)?;
+    if expected > MAX_DECODED_FRAME_BYTES {
+        return Err(RemoteScreenError::FrameTooLarge(expected));
+    }
     if payload_len > MAX_FRAME_PAYLOAD_BYTES {
         return Err(RemoteScreenError::FrameTooLarge(payload_len));
     }
 
     let mut compressed = vec![0u8; payload_len];
-    reader.read_exact(&mut compressed)?;
+    read_exact_interruptible(reader, &mut compressed, stop)?;
 
-    let mut dec = ZlibDecoder::new(&compressed[..]);
-    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    dec.read_to_end(&mut bgra)?;
+    let dec = ZlibDecoder::new(&compressed[..]);
+    let mut bgra = Vec::with_capacity(expected.min(4 * 1024 * 1024));
+    // Hard cap decompression to `expected + 1` bytes to defeat zlib decompression bombs
+    dec.take((expected as u64) + 1).read_to_end(&mut bgra)?;
 
-    if bgra.len() != (width as usize) * (height as usize) * 4 {
+    if bgra.len() != expected {
         return Err(RemoteScreenError::SizeMismatch);
     }
     Ok(ScreenshotImage::new(width, height, bgra))
 }
 
+/// Reads and decodes one framed packet from a stream.
+pub fn read_frame<R: Read>(reader: &mut R) -> Result<ScreenshotImage, RemoteScreenError> {
+    let never_stop = AtomicBool::new(false);
+    read_frame_interruptible(reader, &never_stop)
+}
+
+struct ViewerSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ViewerSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn is_peer_closed(stream: &TcpStream) -> bool {
+    let _ = stream.set_nonblocking(true);
+    let mut probe = [0u8; 1];
+    let closed = match stream.peek(&mut probe) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(_) => true,
+    };
+    let _ = stream.set_nonblocking(false);
+    closed
+}
+
 /// Background LAN remote screen host server.
-/// Never blocks the caller/UI thread on `stop()` or `Drop` (signals atomic stop and detaches).
 pub struct RemoteScreenServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    accept_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl RemoteScreenServer {
@@ -113,57 +209,67 @@ impl RemoteScreenServer {
         let capture = Arc::new(capture_fn);
         let active_viewers = Arc::new(AtomicUsize::new(0));
 
-        thread::spawn(move || {
+        let accept_handle = thread::spawn(move || {
             info!(%addr, "RemoteScreenServer listening");
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, peer)) => {
-                        if active_viewers.load(Ordering::Relaxed) >= MAX_VIEWERS {
+                        if active_viewers.load(Ordering::Acquire) >= MAX_VIEWERS {
                             warn!(%peer, "RemoteScreen viewer limit reached, rejecting");
                             continue;
                         }
-                        active_viewers.fetch_add(1, Ordering::Relaxed);
+                        active_viewers.fetch_add(1, Ordering::AcqRel);
+                        let slot_guard = ViewerSlotGuard(Arc::clone(&active_viewers));
                         info!(%peer, "RemoteScreen viewer connected");
                         let _ = stream.set_nodelay(true);
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let stop_client = Arc::clone(&stop_bg);
                         let cap_client = Arc::clone(&capture);
-                        let viewers_counter = Arc::clone(&active_viewers);
                         thread::spawn(move || {
+                            let _guard = slot_guard;
                             let mut last_hash: Option<u64> = None;
                             let mut idle_streak: u32 = 0;
                             while !stop_client.load(Ordering::Relaxed) {
+                                if idle_streak > 0 && idle_streak % 3 == 0 && is_peer_closed(&stream)
+                                {
+                                    break;
+                                }
                                 if let Some(raw) = cap_client() {
                                     let scaled = downscale_bgra_half(&raw);
-                                    let h = quick_frame_hash(&scaled.bgra);
-                                    if last_hash != Some(h) {
-                                        last_hash = Some(h);
-                                        idle_streak = 0;
-                                        match encode_frame(&scaled) {
-                                            Ok(pkt) => {
-                                                if stream.write_all(&pkt).is_err() {
+                                    if scaled.width > 0 && scaled.height > 0 {
+                                        let h = quick_frame_hash(&scaled.bgra);
+                                        if last_hash != Some(h) {
+                                            last_hash = Some(h);
+                                            idle_streak = 0;
+                                            match encode_frame(&scaled) {
+                                                Ok(pkt) => {
+                                                    if stream.write_all(&pkt).is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    warn!(error = %e, "RemoteScreen encode failed");
                                                     break;
                                                 }
                                             }
-                                            Err(e) => {
-                                                warn!(error = %e, "RemoteScreen encode failed");
-                                                break;
-                                            }
+                                        } else {
+                                            idle_streak = idle_streak.saturating_add(1);
                                         }
                                     } else {
                                         idle_streak = idle_streak.saturating_add(1);
                                     }
+                                } else {
+                                    idle_streak = idle_streak.saturating_add(1);
                                 }
                                 // Adaptive sleep: 80ms when active, 350ms when desktop is static
                                 let sleep_ms = if idle_streak >= 5 { 350 } else { 80 };
                                 thread::sleep(Duration::from_millis(sleep_ms));
                             }
-                            viewers_counter.fetch_sub(1, Ordering::Relaxed);
                             info!(%peer, "RemoteScreen viewer disconnected");
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(80));
+                        thread::sleep(Duration::from_millis(25));
                     }
                     Err(e) => {
                         warn!(error = %e, "RemoteScreen accept error");
@@ -174,15 +280,22 @@ impl RemoteScreenServer {
             info!(%addr, "RemoteScreenServer stopped");
         });
 
-        Ok(Self { addr, stop })
+        Ok(Self {
+            addr,
+            stop,
+            accept_handle: Some(accept_handle),
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.accept_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -193,11 +306,12 @@ impl Drop for RemoteScreenServer {
 }
 
 /// Non-blocking LAN remote screen viewer client.
-/// Connects on a background thread (never stalls UI thread!) and tracks `frame_seq`
-/// so the viewer only repaints when a new frame actually arrives.
+/// Connects on a background thread (never stalls UI thread!) and stores frames behind `Arc`
+/// so painting never copies multi-MB BGRA buffers and keeps D2D texture cache pointers stable.
 pub struct RemoteScreenClient {
-    latest_frame: Arc<Mutex<Option<ScreenshotImage>>>,
+    latest_frame: Arc<Mutex<Option<Arc<ScreenshotImage>>>>,
     frame_seq: Arc<AtomicU64>,
+    connected: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
 }
@@ -206,11 +320,13 @@ impl RemoteScreenClient {
     pub fn connect_async(addr: String) -> Self {
         let latest_frame = Arc::new(Mutex::new(None));
         let frame_seq = Arc::new(AtomicU64::new(0));
+        let connected = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(format!("正在连接 {addr}...")));
         let stop = Arc::new(AtomicBool::new(false));
 
         let frame_bg = Arc::clone(&latest_frame);
         let seq_bg = Arc::clone(&frame_seq);
+        let conn_bg = Arc::clone(&connected);
         let status_bg = Arc::clone(&status);
         let stop_bg = Arc::clone(&stop);
 
@@ -231,25 +347,22 @@ impl RemoteScreenClient {
                 }
             };
             let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            conn_bg.store(true, Ordering::Release);
             if let Ok(mut st) = status_bg.lock() {
                 *st = "已连接，等待画面帧...".into();
             }
 
             while !stop_bg.load(Ordering::Relaxed) {
-                match read_frame(&mut stream) {
+                match read_frame_interruptible(&mut stream, &stop_bg) {
                     Ok(img) => {
-                        if let Ok(mut guard) = frame_bg.lock() {
-                            *guard = Some(img);
-                        }
+                        let new_arc = Arc::new(img);
+                        let old = frame_bg.lock().ok().and_then(|mut g| g.replace(new_arc));
+                        drop(old);
                         seq_bg.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(RemoteScreenError::Io(ref e))
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::TimedOut =>
-                    {
-                        continue;
-                    }
+                    Err(RemoteScreenError::Stopped) => break,
                     Err(_) => {
+                        conn_bg.store(false, Ordering::Release);
                         if let Ok(mut st) = status_bg.lock() {
                             *st = "远端连接已断开".into();
                         }
@@ -257,11 +370,13 @@ impl RemoteScreenClient {
                     }
                 }
             }
+            conn_bg.store(false, Ordering::Release);
         });
 
         Self {
             latest_frame,
             frame_seq,
+            connected,
             status,
             stop,
         }
@@ -271,13 +386,17 @@ impl RemoteScreenClient {
         self.frame_seq.load(Ordering::Relaxed)
     }
 
-    pub fn latest_frame(&self) -> Option<ScreenshotImage> {
-        self.latest_frame.try_lock().ok().and_then(|g| g.clone())
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    pub fn latest_frame(&self) -> Option<Arc<ScreenshotImage>> {
+        self.latest_frame.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn status_text(&self) -> String {
         self.status
-            .try_lock()
+            .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "连接中...".into())
     }
@@ -322,8 +441,29 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         let frame = received.expect("should receive frame over loopback TCP");
-        assert_eq!(frame.width, 8);
-        assert_eq!(frame.height, 6);
+        assert!(frame.width == 8);
+        assert!(frame.height == 6);
         assert!(client.frame_seq() >= 1);
+    }
+
+    #[test]
+    fn read_frame_rejects_zero_dimensions_and_oversized_header() {
+        // Zero width header
+        let mut zero_hdr = Vec::new();
+        zero_hdr.extend_from_slice(&FRAME_MAGIC);
+        zero_hdr.extend_from_slice(&0u16.to_le_bytes());
+        zero_hdr.extend_from_slice(&10u16.to_le_bytes());
+        zero_hdr.extend_from_slice(&0u32.to_le_bytes());
+        let mut cur = std::io::Cursor::new(zero_hdr);
+        assert!(matches!(read_frame(&mut cur), Err(RemoteScreenError::SizeMismatch)));
+
+        // 5000x5000 = 100 MB decoded > 64 MB cap
+        let mut huge_hdr = Vec::new();
+        huge_hdr.extend_from_slice(&FRAME_MAGIC);
+        huge_hdr.extend_from_slice(&5000u16.to_le_bytes());
+        huge_hdr.extend_from_slice(&5000u16.to_le_bytes());
+        huge_hdr.extend_from_slice(&0u32.to_le_bytes());
+        let mut cur2 = std::io::Cursor::new(huge_hdr);
+        assert!(matches!(read_frame(&mut cur2), Err(RemoteScreenError::FrameTooLarge(_))));
     }
 }

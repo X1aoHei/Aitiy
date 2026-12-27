@@ -9,14 +9,15 @@ use aitiy_platform_win32::{
     RackMenuCommand,
 };
 use aitiy_screenshot::{RackCardKind, RackItem, RackStore, ScreenshotImage};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SetFocus, VK_CONTROL, VK_SHIFT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowLongW, KillTimer, SetForegroundWindow, SetTimer, SetWindowLongW,
-    GWL_EXSTYLE, WM_APP, WS_EX_NOACTIVATE,
+    GetCursorPos, GetWindowLongW, KillTimer, PostMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongW, GWL_EXSTYLE, WM_APP, WM_CLOSE, WS_EX_NOACTIVATE,
 };
 use zui_backend_win32::{D2DCanvas, Win32Window, WindowDelegate};
 use zui_core::{
@@ -27,6 +28,7 @@ use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle, WindowConfig};
 
 const TIMER_RACK_ANIM: usize = 11;
 const TIMER_RACK_CARET: usize = 12;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_AITIY_RACK_SYNC: u32 = WM_APP + 220;
 
 /// Actions emitted by the Rack window back to the main application controller.
@@ -279,6 +281,7 @@ pub struct RackWindowDelegate {
     cursor_pos: Option<Point>,
     hovered_card: Option<usize>,
     hover_card_since: Option<Instant>,
+    hover_preview_shown: bool,
     hovered_envelope: bool,
     hovered_basket: bool,
     hovered_collapse: bool,
@@ -314,7 +317,15 @@ impl RackWindowDelegate {
             (c.work_area, c.expanded)
         };
         let win_w = work_area.width.round().max(800.0) as u32;
-        let win_h = 460u32; // Accommodates rope + cards + hover preview popover / inline note editor across DPIs
+        let sys_dpi = unsafe { GetDpiForSystem() };
+        let dpi_scale = if sys_dpi == 0 {
+            1.0
+        } else {
+            (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
+        };
+        let win_h = (460.0 * dpi_scale)
+            .round()
+            .min(work_area.height.max(460.0)) as u32;
         let hwnd_raw = Rc::new(RefCell::new(0isize));
         let delegate = Self {
             ctrl: Rc::clone(&ctrl),
@@ -322,6 +333,7 @@ impl RackWindowDelegate {
             cursor_pos: None,
             hovered_card: None,
             hover_card_since: None,
+            hover_preview_shown: false,
             hovered_envelope: false,
             hovered_basket: false,
             hovered_collapse: false,
@@ -505,9 +517,6 @@ impl RackWindowDelegate {
                     let drop_y = (1.0 - ease_out_back(t)) * 46.0 * s;
                     y -= drop_y;
                 }
-            }
-            if self.hovered_card == Some(idx) && self.dragging_card.is_none() {
-                y -= 4.0 * s;
             }
 
             slots.push(CardSlot {
@@ -1252,15 +1261,16 @@ impl RackWindowDelegate {
 
     fn editor_box_rect(&self, size: Size) -> Option<Rect> {
         let ed = self.editor.as_ref()?;
-        let w = 344.0;
+        let w = 344.0f32.min((size.width - 32.0).max(240.0));
         let h = 152.0;
         let x = match ed {
-            EditorMode::NewNote { .. } => 28.0,
+            EditorMode::NewNote { .. } => 28.0f32.min((size.width - w - 16.0).max(8.0)),
             EditorMode::EditCaption { anchor_x, .. } => {
                 (*anchor_x - w * 0.5).clamp(16.0, (size.width - w - 16.0).max(16.0))
             }
         };
-        Some(Rect::new(x, 148.0, w, h))
+        let y = 148.0f32.min((size.height - h - 8.0).max(8.0));
+        Some(Rect::new(x, y, w, h))
     }
 
     fn editor_subrects(&self, box_r: Rect) -> (Rect, Rect, Rect) {
@@ -1268,6 +1278,66 @@ impl RackWindowDelegate {
         let btn_save = Rect::new(box_r.right() - 14.0 - 72.0, box_r.bottom() - 36.0, 72.0, 26.0);
         let btn_cancel = Rect::new(btn_save.x - 8.0 - 54.0, box_r.bottom() - 36.0, 54.0, 26.0);
         (input_r, btn_cancel, btn_save)
+    }
+
+    fn cancel_drag(&mut self) {
+        let had_capture = self.press_card.is_some() || self.dragging_card.is_some();
+        self.press_card = None;
+        self.dragging_card = None;
+        self.drag_insert_idx = None;
+        self.drag_pull_down = false;
+        if had_capture {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    fn clear_card_transient_indices(&mut self) {
+        self.hovered_card = None;
+        self.hover_card_since = None;
+        self.hover_preview_shown = false;
+        self.last_click_card = None;
+        self.last_click_time = None;
+        let mut c = self.ctrl.borrow_mut();
+        c.copied_toast_idx = None;
+        c.copied_toast_until = None;
+    }
+
+    fn start_anim_timer(&self) {
+        let raw = *self.hwnd_raw.borrow();
+        if raw != 0 {
+            unsafe {
+                let _ = SetTimer(
+                    Some(HWND(raw as *mut std::ffi::c_void)),
+                    TIMER_RACK_ANIM,
+                    16,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn reset_transient_state_on_hide(&mut self) {
+        self.editor = None;
+        self.blur_after_typing();
+        self.cancel_drag();
+        self.cursor_pos = None;
+        self.hovered_card = None;
+        self.hover_card_since = None;
+        self.hover_preview_shown = false;
+        self.hovered_envelope = false;
+        self.hovered_basket = false;
+        self.hovered_collapse = false;
+        self.hovered_theme_btn = false;
+        let raw = *self.hwnd_raw.borrow();
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_RACK_ANIM);
+                let _ = KillTimer(Some(hwnd), TIMER_RACK_CARET);
+            }
+        }
     }
 
     fn commit_editor(&mut self) {
@@ -1286,6 +1356,7 @@ impl RackWindowDelegate {
                         c.scroll_x = 1_000_000.0;
                     }
                     drop(c);
+                    self.start_anim_timer();
                     (self.on_action)(RackHostAction::Toast("便签已上绳".into()));
                 }
             }
@@ -1397,6 +1468,7 @@ impl RackWindowDelegate {
     }
 
     fn focus_for_typing(&mut self) {
+        self.ctrl.borrow_mut().hover_leave_at = None;
         self.caret_epoch = Instant::now();
         let raw = *self.hwnd_raw.borrow();
         if raw != 0 {
@@ -1569,14 +1641,19 @@ impl WindowDelegate for RackWindowDelegate {
                     }
                     if let Some(item) = c.store.items().get(slot.idx) {
                         let thumb = c.store.thumb(item.id);
+                        let is_hov = self.hovered_card == Some(slot.idx);
+                        let mut paint_rect = slot.rect;
+                        if is_hov && self.dragging_card.is_none() {
+                            paint_rect.y -= 4.0 * s;
+                        }
                         self.paint_card(
                             canvas,
                             item,
                             thumb,
-                            slot.rect,
+                            paint_rect,
                             slot.rope_y,
                             pal,
-                            self.hovered_card == Some(slot.idx),
+                            is_hov,
                             true,
                             s,
                         );
@@ -2068,6 +2145,7 @@ impl WindowDelegate for RackWindowDelegate {
                     self.cursor_pos = None;
                     self.hovered_card = None;
                     self.hover_card_since = None;
+                    self.hover_preview_shown = false;
                     self.hovered_envelope = false;
                     self.hovered_basket = false;
                     self.hovered_collapse = false;
@@ -2075,22 +2153,24 @@ impl WindowDelegate for RackWindowDelegate {
                     let mut c = self.ctrl.borrow_mut();
                     if c.config.display_mode == 0 && self.editor.is_none() && self.dragging_card.is_none() && !self.in_context_menu {
                         c.hover_leave_at = Some(Instant::now());
-                        let raw = *self.hwnd_raw.borrow();
-                        if raw != 0 {
-                            unsafe {
-                                let _ = SetTimer(
-                                    Some(HWND(raw as *mut std::ffi::c_void)),
-                                    TIMER_RACK_ANIM,
-                                    16,
-                                    None,
-                                );
-                            }
-                        }
+                        drop(c);
+                        self.start_anim_timer();
                     }
                     return EventResponse::HANDLED;
                 }
                 MouseEventKind::Move => {
                     self.cursor_pos = Some(m.position);
+
+                    // Guard against stuck drag/press if mouse button was released externally
+                    if self.press_card.is_some() || self.dragging_card.is_some() {
+                        let ldown = unsafe {
+                            (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        };
+                        if !ldown {
+                            self.cancel_drag();
+                            repaint = true;
+                        }
+                    }
 
                     if let Some(pidx) = self.press_card {
                         let dist = ((m.position.x - self.press_pos.x).powi(2)
@@ -2172,31 +2252,32 @@ impl WindowDelegate for RackWindowDelegate {
                         let (input_r, btn_cancel, btn_save) = self.editor_subrects(box_r);
                         if input_r.contains(m.position) {
                             _ctx.push_command(WindowCommand::SetCursor(CursorIcon::Text));
-                        } else if box_r.contains(m.position) {
+                        } else if box_r.contains(m.position)
+                            || next_env
+                            || next_bsk
+                            || next_col
+                            || next_thm
+                            || over_scroll
+                            || over_empty_note
+                            || next_card.is_some()
+                        {
                             _ctx.push_command(WindowCommand::SetCursor(CursorIcon::Pointer));
-                        } else if next_env || next_bsk || next_col || next_thm || over_scroll || over_empty_note || next_card.is_some() {
-                            _ctx.push_command(WindowCommand::SetCursor(CursorIcon::Pointer));
+                        } else {
+                            _ctx.push_command(WindowCommand::SetCursor(CursorIcon::Default));
                         }
                         if btn_cancel.contains(m.position) || btn_save.contains(m.position) || box_r.contains(m.position) {
                             repaint = true;
                         }
                     } else if next_env || next_bsk || next_col || next_thm || over_scroll || over_empty_note || next_card.is_some() {
                         _ctx.push_command(WindowCommand::SetCursor(CursorIcon::Pointer));
+                    } else {
+                        _ctx.push_command(WindowCommand::SetCursor(CursorIcon::Default));
                     }
                     if next_card != self.hovered_card {
                         self.hover_card_since = next_card.map(|_| Instant::now());
+                        self.hover_preview_shown = false;
                         if next_card.is_some() {
-                            let raw = *self.hwnd_raw.borrow();
-                            if raw != 0 {
-                                unsafe {
-                                    let _ = SetTimer(
-                                        Some(HWND(raw as *mut std::ffi::c_void)),
-                                        TIMER_RACK_ANIM,
-                                        16,
-                                        None,
-                                    );
-                                }
-                            }
+                            self.start_anim_timer();
                         }
                     }
                     if next_env != self.hovered_envelope
@@ -2245,8 +2326,9 @@ impl WindowDelegate for RackWindowDelegate {
                             self.focus_for_typing();
                             return EventResponse::HANDLED;
                         } else {
+                            // Commit and stop here so stale pre-commit layout never mis-hits a shifted card
                             self.commit_editor();
-                            repaint = true;
+                            return EventResponse::HANDLED;
                         }
                     }
 
@@ -2315,11 +2397,14 @@ impl WindowDelegate for RackWindowDelegate {
                     if layout.cards_clip.contains(m.position) {
                         if let Some(slot) = layout.slots.iter().find(|s| s.rect.contains(m.position)) {
                             let s = self.ctrl.borrow().scale();
-                            let (btn_rm, btn_act) = self.card_quick_buttons(slot.rect, s);
+                            let mut visual_rect = slot.rect;
+                            if self.hovered_card == Some(slot.idx) && self.dragging_card.is_none() {
+                                visual_rect.y -= 4.0 * s;
+                            }
+                            let (btn_rm, btn_act) = self.card_quick_buttons(visual_rect, s);
                             if btn_rm.contains(m.position) {
                                 self.ctrl.borrow_mut().store.remove_at(slot.idx);
-                                self.hovered_card = None;
-                                self.hover_card_since = None;
+                                self.clear_card_transient_indices();
                                 return EventResponse::HANDLED;
                             }
                             if btn_act.contains(m.position) {
@@ -2340,7 +2425,11 @@ impl WindowDelegate for RackWindowDelegate {
                                         self.editor = Some(EditorMode::EditCaption {
                                             item_id: id,
                                             anchor_x: slot.rect.x + slot.rect.width * 0.5,
-                                            text: if kind == RackCardKind::Note { text } else { caption },
+                                            text: if matches!(kind, RackCardKind::Note | RackCardKind::Text) {
+                                                text
+                                            } else {
+                                                caption
+                                            },
                                         });
                                         self.focus_for_typing();
                                     }
@@ -2350,6 +2439,13 @@ impl WindowDelegate for RackWindowDelegate {
                             self.press_card = Some(slot.idx);
                             self.press_pos = m.position;
                             self.drag_pos = m.position;
+                            self.ctrl.borrow_mut().hover_leave_at = None;
+                            let raw = *self.hwnd_raw.borrow();
+                            if raw != 0 {
+                                unsafe {
+                                    SetCapture(HWND(raw as *mut std::ffi::c_void));
+                                }
+                            }
                             return EventResponse::HANDLED;
                         }
                     }
@@ -2377,6 +2473,9 @@ impl WindowDelegate for RackWindowDelegate {
                 MouseEventKind::Up(MouseButton::Left) => {
                     if let Some(drag_idx) = self.dragging_card.take() {
                         self.press_card = None;
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
                         let pull_down = self.drag_pull_down;
                         self.drag_pull_down = false;
                         let ins_opt = self.drag_insert_idx.take();
@@ -2402,6 +2501,9 @@ impl WindowDelegate for RackWindowDelegate {
                     }
 
                     if let Some(idx) = self.press_card.take() {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
                         let now = Instant::now();
                         let is_dbl = self.last_click_card == Some(idx)
                             && self
@@ -2427,7 +2529,11 @@ impl WindowDelegate for RackWindowDelegate {
                                     self.editor = Some(EditorMode::EditCaption {
                                         item_id: id,
                                         anchor_x: ax,
-                                        text: if kind == RackCardKind::Note { text } else { caption },
+                                        text: if matches!(kind, RackCardKind::Note | RackCardKind::Text) {
+                                            text
+                                        } else {
+                                            caption
+                                        },
                                     });
                                     self.focus_for_typing();
                                 }
@@ -2440,120 +2546,175 @@ impl WindowDelegate for RackWindowDelegate {
                     }
                 }
                 MouseEventKind::Up(MouseButton::Right) => {
-                    if let Some(slot) = layout.slots.iter().find(|s| s.rect.contains(m.position)) {
-                        let idx = slot.idx;
-                        let anchor_x = slot.rect.x + slot.rect.width * 0.5;
-                        let info = {
-                            let c = self.ctrl.borrow();
-                            c.store.items().get(idx).map(|it| {
-                                (
-                                    it.id,
-                                    it.kind,
-                                    it.text.clone(),
-                                    it.caption.clone(),
-                                    c.store.full_path(it),
-                                    c.config.theme,
-                                    c.config.size,
-                                )
-                            })
-                        };
-                        let Some((item_id, kind, text, caption, full_path, cur_theme, cur_size)) = info else {
-                            return EventResponse::HANDLED;
-                        };
-                        let raw = *self.hwnd_raw.borrow();
-                        if raw == 0 {
-                            return EventResponse::HANDLED;
-                        }
-                        self.in_context_menu = true;
-                        let cmd = show_rack_context_menu(
-                            HWND(raw as *mut std::ffi::c_void),
-                            kind == RackCardKind::Image,
-                            full_path.is_some(),
-                            cur_theme,
-                            cur_size,
-                        );
-                        self.in_context_menu = false;
+                    let on_fixture = layout.envelope_rect.is_some_and(|r| r.contains(m.position))
+                        || layout.basket_rect.is_some_and(|r| r.contains(m.position));
+                    if !on_fixture && layout.cards_clip.contains(m.position) {
+                        if let Some(slot) = layout.slots.iter().find(|s| s.rect.contains(m.position)) {
+                            let idx = slot.idx;
+                            let anchor_x = slot.rect.x + slot.rect.width * 0.5;
+                            let info = {
+                                let c = self.ctrl.borrow();
+                                c.store.items().get(idx).map(|it| {
+                                    (
+                                        it.id,
+                                        it.kind,
+                                        it.text.clone(),
+                                        it.caption.clone(),
+                                        c.store.full_path(it),
+                                        c.config.theme,
+                                        c.config.size,
+                                    )
+                                })
+                            };
+                            let Some((item_id, kind, text, caption, full_path, cur_theme, cur_size)) = info else {
+                                return EventResponse::HANDLED;
+                            };
+                            let raw = *self.hwnd_raw.borrow();
+                            if raw == 0 {
+                                return EventResponse::HANDLED;
+                            }
+                            self.ctrl.borrow_mut().hover_leave_at = None;
+                            self.in_context_menu = true;
+                            let cmd = show_rack_context_menu(
+                                HWND(raw as *mut std::ffi::c_void),
+                                kind == RackCardKind::Image,
+                                full_path.is_some(),
+                                cur_theme,
+                                cur_size,
+                            );
+                            self.in_context_menu = false;
 
-                        if let Some(cmd) = cmd {
-                            match cmd {
-                                RackMenuCommand::Copy => self.copy_card_at(idx),
-                                RackMenuCommand::Pin => {
-                                    let mut pt = windows::Win32::Foundation::POINT::default();
-                                    unsafe {
-                                        let _ = GetCursorPos(&mut pt);
+                            // Re-resolve item_id after modal TrackPopupMenu in case background updates shifted indices
+                            let cur_idx = self
+                                .ctrl
+                                .borrow()
+                                .store
+                                .items()
+                                .iter()
+                                .position(|i| i.id == item_id);
+
+                            if let Some(cmd) = cmd {
+                                match cmd {
+                                    RackMenuCommand::Copy => {
+                                        if let Some(ci) = cur_idx {
+                                            self.copy_card_at(ci);
+                                        }
                                     }
-                                    self.pin_card_at(idx, pt.x - 100, pt.y + 40);
-                                }
-                                RackMenuCommand::EditCaption => {
-                                    self.editor = Some(EditorMode::EditCaption {
-                                        item_id,
-                                        anchor_x,
-                                        text: if kind == RackCardKind::Note { text } else { caption },
-                                    });
-                                    self.focus_for_typing();
-                                }
-                                RackMenuCommand::SaveAs => self.save_card_at(idx),
-                                RackMenuCommand::OpenLocation => {
-                                    if let Some(p) = full_path {
-                                        (self.on_action)(RackHostAction::RevealInExplorer(p));
+                                    RackMenuCommand::Pin => {
+                                        if let Some(ci) = cur_idx {
+                                            let mut pt = windows::Win32::Foundation::POINT::default();
+                                            unsafe {
+                                                let _ = GetCursorPos(&mut pt);
+                                            }
+                                            self.pin_card_at(ci, pt.x - 100, pt.y + 40);
+                                        }
                                     }
-                                }
-                                RackMenuCommand::RemoveItem => {
-                                    self.ctrl.borrow_mut().store.remove_at(idx);
-                                    self.hovered_card = None;
-                                }
-                                RackMenuCommand::RemoveLeft => {
-                                    let n = self.ctrl.borrow_mut().store.remove_left_of(idx);
-                                    self.hovered_card = None;
-                                    (self.on_action)(RackHostAction::Toast(format!("已取下左侧 {n} 张卡片")));
-                                }
-                                RackMenuCommand::RemoveRight => {
-                                    let n = self.ctrl.borrow_mut().store.remove_right_of(idx);
-                                    self.hovered_card = None;
-                                    (self.on_action)(RackHostAction::Toast(format!("已取下右侧 {n} 张卡片")));
-                                }
-                                RackMenuCommand::KeepOnly => {
-                                    let n = self.ctrl.borrow_mut().store.keep_only(idx);
-                                    self.hovered_card = None;
-                                    (self.on_action)(RackHostAction::Toast(format!("已取下其余 {n} 张卡片")));
-                                }
-                                RackMenuCommand::RemoveAll => {
-                                    let n = self.ctrl.borrow_mut().store.clear_all();
-                                    self.hovered_card = None;
-                                    (self.on_action)(RackHostAction::Toast(format!("已取下全部 {n} 张卡片")));
-                                }
-                                RackMenuCommand::SetTheme(t) => {
-                                    let cfg = {
+                                    RackMenuCommand::EditCaption => {
+                                        if cur_idx.is_some() {
+                                            self.editor = Some(EditorMode::EditCaption {
+                                                item_id,
+                                                anchor_x,
+                                                text: if matches!(kind, RackCardKind::Note | RackCardKind::Text) {
+                                                    text
+                                                } else {
+                                                    caption
+                                                },
+                                            });
+                                            self.focus_for_typing();
+                                        }
+                                    }
+                                    RackMenuCommand::SaveAs => {
+                                        if let Some(ci) = cur_idx {
+                                            self.save_card_at(ci);
+                                        }
+                                    }
+                                    RackMenuCommand::OpenLocation => {
+                                        if let Some(p) = full_path {
+                                            (self.on_action)(RackHostAction::RevealInExplorer(p));
+                                        }
+                                    }
+                                    RackMenuCommand::RemoveItem => {
+                                        if let Some(ci) = cur_idx {
+                                            self.ctrl.borrow_mut().store.remove_at(ci);
+                                            self.clear_card_transient_indices();
+                                        }
+                                    }
+                                    RackMenuCommand::RemoveLeft => {
+                                        if let Some(ci) = cur_idx {
+                                            let n = self.ctrl.borrow_mut().store.remove_left_of(ci);
+                                            self.clear_card_transient_indices();
+                                            (self.on_action)(RackHostAction::Toast(format!("已取下左侧 {n} 张卡片")));
+                                        }
+                                    }
+                                    RackMenuCommand::RemoveRight => {
+                                        if let Some(ci) = cur_idx {
+                                            let n = self.ctrl.borrow_mut().store.remove_right_of(ci);
+                                            self.clear_card_transient_indices();
+                                            (self.on_action)(RackHostAction::Toast(format!("已取下右侧 {n} 张卡片")));
+                                        }
+                                    }
+                                    RackMenuCommand::KeepOnly => {
+                                        if let Some(ci) = cur_idx {
+                                            let n = self.ctrl.borrow_mut().store.keep_only(ci);
+                                            self.clear_card_transient_indices();
+                                            (self.on_action)(RackHostAction::Toast(format!("已取下其余 {n} 张卡片")));
+                                        }
+                                    }
+                                    RackMenuCommand::RemoveAll => {
+                                        let n = self.ctrl.borrow_mut().store.clear_all();
+                                        self.clear_card_transient_indices();
+                                        (self.on_action)(RackHostAction::Toast(format!("已取下全部 {n} 张卡片")));
+                                    }
+                                    RackMenuCommand::SetTheme(t) => {
+                                        let cfg = {
+                                            let mut c = self.ctrl.borrow_mut();
+                                            c.config.theme = t;
+                                            c.config.clone()
+                                        };
+                                        (self.on_action)(RackHostAction::ConfigChanged(cfg));
+                                    }
+                                    RackMenuCommand::SetSize(sz) => {
+                                        let cfg = {
+                                            let mut c = self.ctrl.borrow_mut();
+                                            c.config.size = sz;
+                                            c.config.clone()
+                                        };
+                                        (self.on_action)(RackHostAction::ConfigChanged(cfg));
+                                    }
+                                    RackMenuCommand::RetractRack => {
                                         let mut c = self.ctrl.borrow_mut();
-                                        c.config.theme = t;
-                                        c.config.clone()
-                                    };
-                                    (self.on_action)(RackHostAction::ConfigChanged(cfg));
-                                }
-                                RackMenuCommand::SetSize(sz) => {
-                                    let cfg = {
-                                        let mut c = self.ctrl.borrow_mut();
-                                        c.config.size = sz;
-                                        c.config.clone()
-                                    };
-                                    (self.on_action)(RackHostAction::ConfigChanged(cfg));
-                                }
-                                RackMenuCommand::RetractRack => {
-                                    let mut c = self.ctrl.borrow_mut();
-                                    c.target_slide = 0.0;
-                                    c.last_tick = Instant::now();
-                                    unsafe {
-                                        let _ = SetTimer(
-                                            Some(HWND(raw as *mut std::ffi::c_void)),
-                                            TIMER_RACK_ANIM,
-                                            16,
-                                            None,
-                                        );
+                                        c.target_slide = 0.0;
+                                        c.last_tick = Instant::now();
+                                        drop(c);
+                                        self.start_anim_timer();
                                     }
                                 }
                             }
+                            // If dismissed outside the active band in Hover mode, arm auto-retract
+                            if self.editor.is_none() {
+                                let (is_hover_mode, wa, s) = {
+                                    let c = self.ctrl.borrow();
+                                    (c.config.display_mode == 0 && c.target_slide > 0.5, c.work_area, c.scale())
+                                };
+                                if is_hover_mode {
+                                    let mut pt = windows::Win32::Foundation::POINT::default();
+                                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                                        let sys_dpi = unsafe { GetDpiForSystem() };
+                                        let dpi = if sys_dpi == 0 { 1.0 } else { (sys_dpi as f32 / 96.0).clamp(1.0, 3.0) };
+                                        let band_h = 185.0 * s * dpi;
+                                        let inside = (pt.x as f32) >= wa.x
+                                            && (pt.x as f32) <= wa.right()
+                                            && (pt.y as f32) >= wa.y
+                                            && (pt.y as f32) <= wa.y + band_h;
+                                        if !inside {
+                                            self.ctrl.borrow_mut().hover_leave_at = Some(Instant::now());
+                                            self.start_anim_timer();
+                                        }
+                                    }
+                                }
+                            }
+                            return EventResponse::HANDLED;
                         }
-                        return EventResponse::HANDLED;
                     }
                 }
                 _ => {}
@@ -2622,6 +2783,33 @@ impl WindowDelegate for RackWindowDelegate {
                 if c.target_slide <= 0.01 && c.expanded {
                     c.expanded = false;
                     hide_window = true;
+                } else if c.config.display_mode == 0
+                    && c.target_slide > 0.5
+                    && c.hover_leave_at.is_none()
+                    && self.cursor_pos.is_none()
+                    && self.editor.is_none()
+                    && self.dragging_card.is_none()
+                    && !self.in_context_menu
+                {
+                    // If cursor left before first WM_MOUSEMOVE ever arrived, arm auto-retract
+                    let mut pt = windows::Win32::Foundation::POINT::default();
+                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                        let sys_dpi = unsafe { GetDpiForSystem() };
+                        let dpi = if sys_dpi == 0 {
+                            1.0
+                        } else {
+                            (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
+                        };
+                        let band_h = 185.0 * c.scale() * dpi;
+                        let inside = (pt.x as f32) >= c.work_area.x
+                            && (pt.x as f32) <= c.work_area.right()
+                            && (pt.y as f32) >= c.work_area.y
+                            && (pt.y as f32) <= c.work_area.y + band_h;
+                        if !inside {
+                            c.hover_leave_at = Some(now);
+                            need_keep_timer = true;
+                        }
+                    }
                 }
             }
 
@@ -2637,13 +2825,14 @@ impl WindowDelegate for RackWindowDelegate {
                 }
             }
 
-            // Hover preview 260ms dwell timer trigger
+            // Hover preview 260ms dwell timer trigger (guaranteed to fire once even across delayed ticks)
             if let Some(since) = self.hover_card_since {
-                let elapsed = now.duration_since(since);
-                if elapsed < Duration::from_millis(285) {
-                    need_keep_timer = true;
-                    if elapsed >= Duration::from_millis(260) {
+                if !self.hover_preview_shown {
+                    if now.duration_since(since) >= Duration::from_millis(260) {
+                        self.hover_preview_shown = true;
                         need_repaint = true;
+                    } else {
+                        need_keep_timer = true;
                     }
                 }
             }
@@ -2661,12 +2850,10 @@ impl WindowDelegate for RackWindowDelegate {
         }
 
         if hide_window {
+            self.reset_transient_state_on_hide();
+            // Post WM_CLOSE so Win32Window::wnd_proc trims DCompSurface VRAM before SW_HIDE!
             unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_RACK_ANIM);
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                );
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             return false;
         }
@@ -2685,11 +2872,26 @@ impl WindowDelegate for RackWindowDelegate {
             }
             return true;
         }
+        if msg == WM_CAPTURECHANGED {
+            self.cancel_drag();
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return true;
+        }
         false
     }
 
     fn on_close_requested(&mut self) -> bool {
-        true // Hide instead of destroying persistent Rack window
+        self.reset_transient_state_on_hide();
+        {
+            let mut c = self.ctrl.borrow_mut();
+            c.expanded = false;
+            c.slide_t = 0.0;
+            c.target_slide = 0.0;
+            c.hover_leave_at = None;
+        }
+        true // Hide (and trim DCompSurface VRAM) instead of destroying persistent Rack window
     }
 }
 

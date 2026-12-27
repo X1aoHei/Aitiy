@@ -272,7 +272,7 @@ impl LongStitcher {
         // Append newly revealed scrolling rows from `next[seam_in_next .. seam_in_next + append_rows]`
         self.canvas
             .bgra
-            .reserve_exact((append_rows + static_tail) * row_bytes);
+            .reserve((append_rows + static_tail) * row_bytes);
         self.canvas.bgra.extend_from_slice(
             &next.bgra[seam_in_next * row_bytes..(seam_in_next + append_rows) * row_bytes],
         );

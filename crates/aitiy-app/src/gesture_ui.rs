@@ -1163,7 +1163,9 @@ fn paint_gesture_editor(
         cfg.bindings
             .iter()
             .enumerate()
-            .find(|(i, b)| b.sequence == draft.sequence && draft.editing_index != Some(*i))
+            .find(|(i, b)| {
+                b.sequence.eq_ignore_ascii_case(&draft.sequence) && draft.editing_index != Some(*i)
+            })
             .map(|(_, b)| b.label.as_str())
     };
 
@@ -1183,7 +1185,7 @@ fn paint_gesture_editor(
         let spaced_arrows: String = draft
             .sequence
             .chars()
-            .map(|c| match c {
+            .map(|c| match c.to_ascii_uppercase() {
                 'U' => "↑",
                 'D' => "↓",
                 'L' => "←",
@@ -1823,6 +1825,18 @@ fn paint_text_input(
         ..Default::default()
     };
 
+    let tw = if text.is_empty() {
+        0.0
+    } else {
+        canvas.measure_text(text, 4096.0, &style).width
+    };
+    let scroll_x = if tw > inner.width - 4.0 {
+        tw - (inner.width - 4.0)
+    } else {
+        0.0
+    };
+
+    canvas.push_clip_rect(inner);
     if text.is_empty() {
         canvas.draw_text(
             placeholder,
@@ -1833,16 +1847,16 @@ fn paint_text_input(
             },
         );
     } else {
-        canvas.draw_text(text, inner, &style);
+        canvas.draw_text(
+            text,
+            Rect::new(inner.x - scroll_x, inner.y, 4096.0, inner.height),
+            &style,
+        );
     }
+    canvas.pop_clip();
 
     if focused && (caret_epoch.elapsed().as_millis() / 530) % 2 == 0 {
-        let tw = if text.is_empty() {
-            0.0
-        } else {
-            canvas.measure_text(text, 4096.0, &style).width
-        };
-        let cx = (inner.x + tw + 1.0).min(inner.right() - 1.0);
+        let cx = (inner.x + tw - scroll_x + 1.0).clamp(inner.x, inner.right() - 1.0);
         canvas.draw_line(
             Point::new(cx, rect.y + 8.0),
             Point::new(cx, rect.bottom() - 8.0),
@@ -2050,6 +2064,7 @@ pub fn handle_gestures_tab_event(
                                         draft.focus = GestureEditorFocus::None;
                                         if !draft.label_user_edited || draft.label.trim().is_empty() {
                                             draft.label = (*title).to_string();
+                                            draft.label_user_edited = false;
                                         }
                                         return GestureTabOutcome::Repaint;
                                     }
@@ -2074,6 +2089,7 @@ pub fn handle_gestures_tab_event(
                                         draft.focus = GestureEditorFocus::None;
                                         if !draft.label_user_edited || draft.label.trim().is_empty() {
                                             draft.label = format!("打开 {title}");
+                                            draft.label_user_edited = false;
                                         }
                                         return GestureTabOutcome::Repaint;
                                     }
@@ -2159,10 +2175,14 @@ pub fn handle_gestures_tab_event(
                 let norm_vk = normalize_toggle_vk(k.vk_code);
                 match draft.focus {
                     GestureEditorFocus::HotkeyRecorder => {
-                        if norm_vk == 0x1B {
-                            // Esc cancels recording
-                            draft.focus = GestureEditorFocus::None;
-                            return GestureTabOutcome::Repaint;
+                        if k.is_repeat {
+                            return GestureTabOutcome::None;
+                        }
+                        // Ignore IME composition VK_PROCESSKEY (0xE5) & VK_PACKET (0xE7)
+                        if norm_vk == 0xE5 || norm_vk == 0xE7 {
+                            return GestureTabOutcome::Toast(
+                                "当前处于中文输入法，请切换英文输入法后再按组合键".into(),
+                            );
                         }
                         if is_modifier_vk(norm_vk) {
                             return GestureTabOutcome::Repaint;
@@ -2179,6 +2199,11 @@ pub fn handle_gestures_tab_event(
                         }
                         if is_vk_pressed(VK_LWIN.0) || is_vk_pressed(VK_RWIN.0) {
                             combo.push(0x5B);
+                        }
+                        // Plain Esc cancels recording; Esc + modifiers (e.g. Ctrl+Shift+Esc) is recorded!
+                        if norm_vk == 0x1B && combo.is_empty() {
+                            draft.focus = GestureEditorFocus::None;
+                            return GestureTabOutcome::Repaint;
                         }
                         combo.push(norm_vk as u16);
                         draft.hotkey_vks = combo;
@@ -2216,12 +2241,18 @@ pub fn handle_gestures_tab_event(
                             return GestureTabOutcome::Repaint;
                         }
                         if ctrl && norm_vk == 0x56 {
-                            // Ctrl+V paste
+                            // Ctrl+V paste (strip control chars including NUL and honor field length cap)
                             if let Ok(Some(clip)) = get_clipboard_text() {
+                                let (max_len, cur_len) = if is_name {
+                                    (32usize, draft.label.chars().count())
+                                } else {
+                                    (260usize, draft.command_text.chars().count())
+                                };
+                                let rem = max_len.saturating_sub(cur_len);
                                 let clean: String = clip
                                     .chars()
-                                    .filter(|c| *c != '\r' && *c != '\n')
-                                    .take(260)
+                                    .filter(|c| !c.is_control())
+                                    .take(rem)
                                     .collect();
                                 if !clean.is_empty() {
                                     if is_name {
@@ -2273,15 +2304,23 @@ pub fn handle_gestures_tab_event(
                     return GestureTabOutcome::None;
                 };
                 if draft.focus == GestureEditorFocus::NameInput {
-                    draft.label.push_str(&comp.text);
-                    draft.label_user_edited = true;
-                    draft.caret_epoch = Instant::now();
-                    return GestureTabOutcome::Repaint;
+                    let rem = 32usize.saturating_sub(draft.label.chars().count());
+                    let clean: String = comp.text.chars().filter(|c| !c.is_control()).take(rem).collect();
+                    if !clean.is_empty() {
+                        draft.label.push_str(&clean);
+                        draft.label_user_edited = true;
+                        draft.caret_epoch = Instant::now();
+                        return GestureTabOutcome::Repaint;
+                    }
                 } else if draft.focus == GestureEditorFocus::CommandInput {
-                    draft.command_text.push_str(&comp.text);
-                    draft.refresh_auto_label();
-                    draft.caret_epoch = Instant::now();
-                    return GestureTabOutcome::Repaint;
+                    let rem = 260usize.saturating_sub(draft.command_text.chars().count());
+                    let clean: String = comp.text.chars().filter(|c| !c.is_control()).take(rem).collect();
+                    if !clean.is_empty() {
+                        draft.command_text.push_str(&clean);
+                        draft.refresh_auto_label();
+                        draft.caret_epoch = Instant::now();
+                        return GestureTabOutcome::Repaint;
+                    }
                 }
             }
             _ => {}
@@ -2387,7 +2426,7 @@ fn commit_draft(cfg: &mut GestureConfig, tab: &mut GestureTabState) -> GestureTa
     } else {
         draft.label.trim().to_string()
     };
-    let sequence = draft.sequence.clone();
+    let sequence = draft.sequence.trim().to_ascii_uppercase();
     let arrows = format_gesture_arrows(&sequence);
     let new_binding = GestureBinding {
         sequence: sequence.clone(),
@@ -2397,17 +2436,17 @@ fn commit_draft(cfg: &mut GestureConfig, tab: &mut GestureTabState) -> GestureTa
 
     let editing_idx = draft.editing_index;
     if let Some(idx) = editing_idx {
-        // Remove any other duplicate sequence before updating in-place
+        // Remove ALL other duplicate sequences before updating in-place
         let mut target_idx = idx;
-        if let Some(dup_idx) = cfg
-            .bindings
-            .iter()
-            .position(|b| b.sequence == sequence)
-            .filter(|&d| d != idx)
-        {
-            cfg.bindings.remove(dup_idx);
-            if dup_idx < target_idx {
-                target_idx -= 1;
+        let mut i = 0;
+        while i < cfg.bindings.len() {
+            if i != target_idx && cfg.bindings[i].sequence.eq_ignore_ascii_case(&sequence) {
+                cfg.bindings.remove(i);
+                if i < target_idx {
+                    target_idx -= 1;
+                }
+            } else {
+                i += 1;
             }
         }
         if target_idx < cfg.bindings.len() {
@@ -2417,9 +2456,21 @@ fn commit_draft(cfg: &mut GestureConfig, tab: &mut GestureTabState) -> GestureTa
             cfg.bindings.push(new_binding);
             tab.page = (cfg.bindings.len() - 1) / GESTURES_PER_PAGE;
         }
-    } else if let Some(dup_idx) = cfg.bindings.iter().position(|b| b.sequence == sequence) {
-        cfg.bindings[dup_idx] = new_binding;
-        tab.page = dup_idx / GESTURES_PER_PAGE;
+    } else if let Some(first_dup) = cfg
+        .bindings
+        .iter()
+        .position(|b| b.sequence.eq_ignore_ascii_case(&sequence))
+    {
+        cfg.bindings[first_dup] = new_binding;
+        let mut i = first_dup + 1;
+        while i < cfg.bindings.len() {
+            if cfg.bindings[i].sequence.eq_ignore_ascii_case(&sequence) {
+                cfg.bindings.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        tab.page = first_dup / GESTURES_PER_PAGE;
     } else {
         cfg.bindings.push(new_binding);
         tab.page = (cfg.bindings.len() - 1) / GESTURES_PER_PAGE;

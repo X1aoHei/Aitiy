@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use aitiy_remote_screen::RemoteScreenClient;
+use aitiy_screenshot::ScreenshotImage;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::KillTimer;
 use zui_backend_win32::{D2DCanvas, Win32Window, WindowDelegate};
@@ -19,7 +21,9 @@ const TIMER_REMOTE_FRAME: usize = 3;
 pub struct RemoteViewerDelegate {
     addr: String,
     client: RemoteScreenClient,
+    cached_frame: Option<Arc<ScreenshotImage>>,
     last_seq: u64,
+    last_connected: bool,
     last_status: String,
     btn_close: Button,
     on_closed: Rc<RefCell<Option<Box<dyn FnOnce()>>>>,
@@ -31,7 +35,9 @@ impl RemoteViewerDelegate {
         let delegate = Self {
             addr: addr.to_string(),
             client,
+            cached_frame: None,
             last_seq: 0,
+            last_connected: false,
             last_status: String::new(),
             btn_close: Button::new(
                 "",
@@ -105,7 +111,44 @@ impl WindowDelegate for RemoteViewerDelegate {
             (size.height - 46.0).max(1.0),
         );
         if let Some(frame) = self.client.latest_frame() {
+            self.cached_frame = Some(frame);
+        }
+        if let Some(ref frame) = self.cached_frame {
             canvas.draw_image_bgra(&frame.bgra, frame.width, frame.height, view, 1.0);
+            if !self.client.is_connected() {
+                canvas.fill_rect(view, Color::rgba(0.0, 0.0, 0.0, 0.56));
+                let pill_w = 240.0f32.min(view.width - 24.0).max(120.0);
+                let pill = Rect::new(
+                    view.x + (view.width - pill_w) * 0.5,
+                    view.y + (view.height - 40.0) * 0.5,
+                    pill_w,
+                    40.0,
+                );
+                canvas.fill_rounded_rect(
+                    pill,
+                    CornerRadius::uniform(10.0),
+                    Color::from_hex(0x0F172A).with_alpha(0.92),
+                );
+                canvas.stroke_rounded_rect(
+                    pill,
+                    CornerRadius::uniform(10.0),
+                    Color::from_hex(0xEF4444).with_alpha(0.8),
+                    1.2,
+                );
+                let st = self.client.status_text();
+                canvas.draw_text(
+                    &st,
+                    pill,
+                    &TextStyle {
+                        font_family: "Microsoft YaHei UI".into(),
+                        font_size: 13.5,
+                        weight: FontWeight::SemiBold,
+                        color: Color::from_hex(0xFCA5A5),
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+            }
         } else {
             canvas.fill_rect(view, Color::from_hex(0x020617));
             let st = self.client.status_text();
@@ -152,16 +195,14 @@ impl WindowDelegate for RemoteViewerDelegate {
             return false;
         }
         let seq = self.client.frame_seq();
-        if seq != self.last_seq {
+        let connected = self.client.is_connected();
+        let st = self.client.status_text();
+        let changed = seq != self.last_seq || connected != self.last_connected || st != self.last_status;
+        if changed {
             self.last_seq = seq;
+            self.last_connected = connected;
+            self.last_status = st;
             return true;
-        }
-        if seq == 0 {
-            let st = self.client.status_text();
-            if st != self.last_status {
-                self.last_status = st;
-                return true;
-            }
         }
         false
     }
