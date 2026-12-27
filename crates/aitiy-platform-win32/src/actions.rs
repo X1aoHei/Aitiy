@@ -4,6 +4,7 @@ use std::time::Duration;
 use aitiy_platform::{ActionExecutor, PlatformError};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -11,11 +12,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
-    GetParent, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, HWND_NOTOPMOST,
-    HWND_TOPMOST, SB_LINEDOWN, SB_LINERIGHT, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, WM_CLOSE, WM_HSCROLL, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_VSCROLL, WS_EX_TOPMOST,
+    GetLayeredWindowAttributes, GetParent, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
+    GW_HWNDNEXT, HWND_NOTOPMOST, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+    SB_LINEDOWN, SB_LINERIGHT, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    WM_CLOSE, WM_HSCROLL, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_VSCROLL, WS_EX_LAYERED, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
 };
 
 use crate::hook_thread::AITIY_INJECTED_TAG;
@@ -239,10 +242,41 @@ pub fn resolve_scroll_targets(x: i32, y: i32) -> ScrollTargetChain {
             if hwnd_pid(cur) != own_pid
                 && unsafe { IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() }
             {
-                let mut r = RECT::default();
-                if unsafe { GetWindowRect(cur, &mut r).is_ok() } && point_in_rect(r, x, y) {
-                    hit = cur;
-                    break;
+                let ex = unsafe { GetWindowLongW(cur, GWL_EXSTYLE) as u32 };
+                let skip_transparent = (ex & WS_EX_TRANSPARENT.0) != 0;
+                let mut cloaked: u32 = 0;
+                let _ = unsafe {
+                    DwmGetWindowAttribute(
+                        cur,
+                        DWMWA_CLOAKED,
+                        &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+                        std::mem::size_of::<u32>() as u32,
+                    )
+                };
+                let mut zero_alpha = false;
+                if (ex & WS_EX_LAYERED.0) != 0 {
+                    let mut alpha: u8 = 255;
+                    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                    if unsafe {
+                        GetLayeredWindowAttributes(cur, None, Some(&mut alpha), Some(&mut flags))
+                    }
+                    .is_ok()
+                        && (flags & LWA_ALPHA) != LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
+                        && alpha == 0
+                    {
+                        zero_alpha = true;
+                    }
+                }
+                if !skip_transparent && cloaked == 0 && !zero_alpha {
+                    let mut r = RECT::default();
+                    if unsafe { GetWindowRect(cur, &mut r).is_ok() }
+                        && (r.right - r.left) > 2
+                        && (r.bottom - r.top) > 2
+                        && point_in_rect(r, x, y)
+                    {
+                        hit = cur;
+                        break;
+                    }
                 }
             }
             cur = unsafe { GetWindow(cur, GW_HWNDNEXT).unwrap_or_default() };

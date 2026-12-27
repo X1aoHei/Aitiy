@@ -161,7 +161,7 @@ impl DedicatedHookThread {
 
             unsafe {
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -199,13 +199,17 @@ impl Drop for DedicatedHookThread {
 
 fn notify_ui_coalesced(flags: &HookSharedFlags, hwnd_raw: isize, msg: u32) {
     if hwnd_raw != 0 && !flags.notify_pending.swap(true, Ordering::AcqRel) {
-        unsafe {
-            let _ = PostMessageW(
+        let ok = unsafe {
+            PostMessageW(
                 Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
                 msg,
                 WPARAM(0),
                 LPARAM(0),
-            );
+            )
+            .is_ok()
+        };
+        if !ok {
+            flags.notify_pending.store(false, Ordering::Release);
         }
     }
 }

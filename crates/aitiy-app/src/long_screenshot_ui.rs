@@ -19,6 +19,7 @@ use aitiy_screenshot::{
 use tracing::info;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_APP, WM_CLOSE};
 use zui_backend_win32::{D2DCanvas, Win32Window, WindowDelegate};
@@ -337,7 +338,14 @@ impl LongScreenshotDelegate {
         // 2. Position the floating preview/control panel next to the capture box in physical coords
         let panel_w = 308u32;
         let panel_h = 526u32;
-        let est_phys_w = (panel_w as f32) * 1.25;
+        let sys_dpi = unsafe { GetDpiForSystem() };
+        let dpi_scale = if sys_dpi == 0 {
+            1.0
+        } else {
+            (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
+        };
+        let est_phys_w = (panel_w as f32) * dpi_scale;
+        let est_phys_h = (panel_h as f32) * dpi_scale;
         let px = if capture_rect.right() + 18.0 + est_phys_w <= work_area.right() {
             (capture_rect.right() + 18.0) as i32
         } else if capture_rect.x - 18.0 - est_phys_w >= work_area.x {
@@ -349,7 +357,7 @@ impl LongScreenshotDelegate {
             .y
             .clamp(
                 work_area.y + 8.0,
-                (work_area.bottom() - panel_h as f32 - 8.0).max(work_area.y + 8.0),
+                (work_area.bottom() - est_phys_h - 8.0).max(work_area.y + 8.0),
             ) as i32;
 
         let key_name = format_vk_short_name(hook_flags.long_scroll_toggle_vk.load(Ordering::Acquire));

@@ -1,18 +1,23 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 
 use aitiy_config::MonitorConfig;
 use aitiy_platform_win32::{
-    format_gb_pair, format_net_speed, show_monitor_context_menu, HardwareSnapshot,
+    format_gb_pair, format_net_speed, show_monitor_context_menu, HardwareSnapshot, HookSharedFlags,
     MonitorMenuCommand,
 };
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowRect, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_TRANSPARENT,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use zui_backend_win32::{D2DCanvas, Win32Window, WindowDelegate};
 use zui_core::{
@@ -108,19 +113,25 @@ pub fn format_temp_short(temp_c: Option<f32>) -> String {
 
 /// Applies live window properties (visibility, size, click-through, capture exclusion)
 /// onto the persistent floating monitor window without recreating it.
-pub fn sync_monitor_window(win: &Win32Window, cfg: &MonitorConfig) {
+/// When the layout size changes (compact <-> card), preserves the nearest screen edge
+/// and clamps the window cleanly inside its monitor's work area, returning the new
+/// `(x, y)` coordinates if moved so callers can persist them.
+pub fn sync_monitor_window(win: &Win32Window, cfg: &MonitorConfig) -> Option<(i32, i32)> {
     let hwnd = win.hwnd();
     win.set_exclude_from_capture(cfg.exclude_from_capture);
+    let mut moved_pos = None;
 
     unsafe {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
         let want_pass = cfg.click_through;
-        let has_pass = (ex & (WS_EX_TRANSPARENT.0 as i32)) != 0;
-        if want_pass != has_pass {
+        let pass_bits = (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) as i32;
+        let has_pass = (ex & pass_bits) == pass_bits;
+        let has_any = (ex & pass_bits) != 0;
+        if (want_pass && !has_pass) || (!want_pass && has_any) {
             let next_ex = if want_pass {
-                ex | (WS_EX_TRANSPARENT.0 as i32)
+                ex | pass_bits
             } else {
-                ex & !(WS_EX_TRANSPARENT.0 as i32)
+                ex & !pass_bits
             };
             let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex);
             let _ = SetWindowPos(
@@ -143,15 +154,55 @@ pub fn sync_monitor_window(win: &Win32Window, cfg: &MonitorConfig) {
         };
         let pw = (lw as f32 * scale).round() as i32;
         let ph = (lh as f32 * scale).round() as i32;
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            pw,
-            ph,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+
+        let mut cur = RECT::default();
+        if GetWindowRect(hwnd, &mut cur).is_ok()
+            && (cur.right - cur.left != pw || cur.bottom - cur.top != ph)
+        {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let wa = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                }
+            };
+            let max_x = (wa.right - pw).max(wa.left);
+            let max_y = (wa.bottom - ph).max(wa.top);
+            let anchor_right = (wa.right - cur.right).abs() < (cur.left - wa.left).abs();
+            let anchor_bottom = (wa.bottom - cur.bottom).abs() < (cur.top - wa.top).abs();
+            let target_x = if anchor_right { cur.right - pw } else { cur.left };
+            let target_y = if anchor_bottom { cur.bottom - ph } else { cur.top };
+            let new_x = target_x.clamp(wa.left, max_x);
+            let new_y = target_y.clamp(wa.top, max_y);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                new_x,
+                new_y,
+                pw,
+                ph,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            moved_pos = Some((new_x, new_y));
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                pw,
+                ph,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 
     if cfg.enabled {
@@ -160,6 +211,7 @@ pub fn sync_monitor_window(win: &Win32Window, cfg: &MonitorConfig) {
     } else {
         win.hide();
     }
+    moved_pos
 }
 
 pub fn reset_monitor_position(win: &Win32Window, cfg: &mut MonitorConfig, work_area: Rect) {
@@ -186,6 +238,7 @@ pub struct MonitorWindowDelegate {
     state: Rc<RefCell<MonitorSharedState>>,
     work_area: Rect,
     hwnd_raw: Rc<RefCell<isize>>,
+    hook_flags: Arc<HookSharedFlags>,
     cursor_pos: Option<Point>,
     last_click_at: Option<Instant>,
     on_action: Box<dyn FnMut(MonitorHostAction)>,
@@ -195,6 +248,7 @@ impl MonitorWindowDelegate {
     pub fn spawn(
         state: Rc<RefCell<MonitorSharedState>>,
         work_area: Rect,
+        hook_flags: Arc<HookSharedFlags>,
         on_action: Box<dyn FnMut(MonitorHostAction)>,
     ) -> Result<Rc<Win32Window>, zui_render::SurfaceError> {
         let cfg = state.borrow().config.clone();
@@ -203,16 +257,29 @@ impl MonitorWindowDelegate {
         } else {
             (CARD_W, CARD_H)
         };
-        let default_x = (work_area.right() - w as f32 - 20.0).max(work_area.x + 12.0) as i32;
-        let default_y = (work_area.bottom() - h as f32 - 18.0).max(work_area.y + 12.0) as i32;
-        let x = cfg.pos_x.unwrap_or(default_x);
-        let y = cfg.pos_y.unwrap_or(default_y);
+        let sys_dpi = unsafe { GetDpiForSystem() };
+        let dpi_scale = if sys_dpi == 0 {
+            1.0
+        } else {
+            (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
+        };
+        let phys_w = (w as f32 * dpi_scale).round();
+        let phys_h = (h as f32 * dpi_scale).round();
+        let min_x = work_area.x.round() as i32;
+        let min_y = work_area.y.round() as i32;
+        let max_x = ((work_area.right() - phys_w).round() as i32).max(min_x);
+        let max_y = ((work_area.bottom() - phys_h).round() as i32).max(min_y);
+        let default_x = ((work_area.right() - phys_w - 20.0).round() as i32).clamp(min_x, max_x);
+        let default_y = ((work_area.bottom() - phys_h - 18.0).round() as i32).clamp(min_y, max_y);
+        let x = cfg.pos_x.unwrap_or(default_x).clamp(min_x, max_x);
+        let y = cfg.pos_y.unwrap_or(default_y).clamp(min_y, max_y);
 
         let hwnd_raw = Rc::new(RefCell::new(0isize));
         let delegate = Self {
             state: Rc::clone(&state),
             work_area,
             hwnd_raw: Rc::clone(&hwnd_raw),
+            hook_flags,
             cursor_pos: None,
             last_click_at: None,
             on_action,
@@ -975,12 +1042,18 @@ impl WindowDelegate for MonitorWindowDelegate {
                         let c = &self.state.borrow().config;
                         (c.compact_mode, c.click_through, c.exclude_from_capture)
                     };
-                    if let Some(cmd) = show_monitor_context_menu(
+                    let prev_busy = self.hook_flags.overlay_busy.swap(true, Ordering::AcqRel);
+                    let menu_cmd = show_monitor_context_menu(
                         HWND(raw as *mut std::ffi::c_void),
                         cm,
                         ct,
                         ec,
-                    ) {
+                    );
+                    self.hook_flags
+                        .overlay_busy
+                        .store(prev_busy, Ordering::Release);
+                    self.hook_flags.arm_right_click_cooldown(200);
+                    if let Some(cmd) = menu_cmd {
                         match cmd {
                             MonitorMenuCommand::ToggleLayout => {
                                 self.save_current_pos();

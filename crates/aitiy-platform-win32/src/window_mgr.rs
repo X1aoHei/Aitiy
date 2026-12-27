@@ -11,12 +11,12 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SystemParametersInfoW, GWL_EXSTYLE,
-    LWA_ALPHA, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SystemParametersInfoW, GWL_EXSTYLE, LWA_ALPHA, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use zui_core::{Point, Rect};
 
@@ -130,9 +130,10 @@ impl WindowManager for Win32WindowManager {
     }
 }
 
-/// Returns `true` if the screen point lies over the Windows taskbar or system tray overflow popup.
-/// Uses zero-IPC `FindWindowW` + `GetWindowRect` so it NEVER sends cross-process messages
-/// inside `WH_MOUSE_LL`.
+/// Returns `true` if the screen point lies over a VISIBLE, non-cloaked Windows taskbar
+/// (primary or any multi-monitor secondary taskbar) or currently visible system tray overflow popup.
+/// Uses zero-IPC `FindWindowExW` + `DwmGetWindowAttribute` + `GetWindowRect` so it NEVER sends
+/// cross-process messages inside `WH_MOUSE_LL`.
 pub fn is_point_on_taskbar(pt: Point) -> bool {
     let x = pt.x as i32;
     let y = pt.y as i32;
@@ -143,19 +144,40 @@ pub fn is_point_on_taskbar(pt: Point) -> bool {
         "TopLevelWindowForOverflowXamlIsland",
     ] {
         let name = HSTRING::from(cls);
-        unsafe {
-            if let Ok(hwnd) = FindWindowW(&name, None) {
-                if !hwnd.0.is_null() {
-                    let mut rc = RECT::default();
-                    if GetWindowRect(hwnd, &mut rc).is_ok()
-                        && x >= rc.left
-                        && x < rc.right
-                        && y >= rc.top
-                        && y < rc.bottom
-                    {
-                        return true;
-                    }
-                }
+        let mut after: Option<HWND> = None;
+        for _ in 0..16 {
+            let Ok(hwnd) = (unsafe { FindWindowExW(None, after, &name, None) }) else {
+                break;
+            };
+            if hwnd.0.is_null() {
+                break;
+            }
+            after = Some(hwnd);
+            if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+                continue;
+            }
+            let mut cloaked: u32 = 0;
+            let _ = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+            if cloaked != 0 {
+                continue;
+            }
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc).is_ok() }
+                && (rc.right - rc.left) > 2
+                && (rc.bottom - rc.top) > 2
+                && x >= rc.left
+                && x < rc.right
+                && y >= rc.top
+                && y < rc.bottom
+            {
+                return true;
             }
         }
     }

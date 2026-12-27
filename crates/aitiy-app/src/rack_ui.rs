@@ -1,23 +1,25 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aitiy_config::RackConfig;
 use aitiy_platform_win32::{
     copy_bgra_to_clipboard, get_clipboard_text, set_clipboard_text, show_rack_context_menu,
-    RackMenuCommand,
+    HookSharedFlags, RackMenuCommand,
 };
 use aitiy_screenshot::{RackCardKind, RackItem, RackStore, ScreenshotImage};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowLongW, KillTimer, PostMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongW, GWL_EXSTYLE, WM_APP, WM_CLOSE, WS_EX_NOACTIVATE,
+    GetCursorPos, GetWindowLongW, KillTimer, SetForegroundWindow, SetTimer, SetWindowLongW,
+    SetWindowPos, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WM_APP, WS_EX_NOACTIVATE,
 };
 use zui_backend_win32::{D2DCanvas, Win32Window, WindowDelegate};
 use zui_core::{
@@ -42,6 +44,40 @@ pub enum RackHostAction {
     Toast(String),
     ConfigChanged(RackConfig),
     RevealInExplorer(PathBuf),
+    HideIfRetracted,
+    SetTallCanvas(bool),
+}
+
+/// Resizes the Rack HWND height between compact clothesline band (so always-on mode never blocks
+/// clicks on underlying apps) and tall canvas height (only while hover preview / editor / pull-down drag is active).
+pub fn resize_rack_window_height(win: &Win32Window, ctrl: &RackController, tall: bool) {
+    let hwnd = win.hwnd();
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi_scale = if dpi == 0 {
+        1.0
+    } else {
+        (dpi as f32 / 96.0).clamp(1.0, 3.0)
+    };
+    let win_w = ctrl.work_area.width.round().max(800.0) as i32;
+    let logical_h = if tall {
+        460.0
+    } else {
+        (192.0 * ctrl.scale()).max(168.0)
+    };
+    let win_h = (logical_h * dpi_scale)
+        .round()
+        .min(ctrl.work_area.height.max(168.0)) as i32;
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            win_w,
+            win_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// Shared mutable controller for the SnowAir-style top-of-screen Clothesline Rack.
@@ -60,6 +96,9 @@ pub struct RackController {
     pub entrance_item_id: Option<u64>,
     pub entrance_started: Option<Instant>,
     pub work_area: Rect,
+    /// Shared mirror of `RackWindowDelegate::tall_canvas` so config/size updates
+    /// never shrink the HWND while an inline editor, hover preview, or drag is active.
+    pub tall_canvas: bool,
 }
 
 impl RackController {
@@ -79,6 +118,7 @@ impl RackController {
             entrance_item_id: None,
             entrance_started: None,
             work_area,
+            tall_canvas: false,
         }
     }
 
@@ -278,6 +318,8 @@ struct RackLayout {
 pub struct RackWindowDelegate {
     ctrl: Rc<RefCell<RackController>>,
     hwnd_raw: Rc<RefCell<isize>>,
+    hook_flags: Arc<HookSharedFlags>,
+    tall_canvas: bool,
     cursor_pos: Option<Point>,
     hovered_card: Option<usize>,
     hover_card_since: Option<Instant>,
@@ -310,11 +352,12 @@ pub struct RackWindowDelegate {
 impl RackWindowDelegate {
     pub fn spawn(
         ctrl: Rc<RefCell<RackController>>,
+        hook_flags: Arc<HookSharedFlags>,
         on_action: Box<dyn FnMut(RackHostAction)>,
     ) -> Result<Rc<Win32Window>, zui_render::SurfaceError> {
-        let (work_area, initially_visible) = {
+        let (work_area, initially_visible, rack_scale) = {
             let c = ctrl.borrow();
-            (c.work_area, c.expanded)
+            (c.work_area, c.expanded, c.scale())
         };
         let win_w = work_area.width.round().max(800.0) as u32;
         let sys_dpi = unsafe { GetDpiForSystem() };
@@ -323,13 +366,17 @@ impl RackWindowDelegate {
         } else {
             (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
         };
-        let win_h = (460.0 * dpi_scale)
+        // Start with compact clothesline height so always-on mode never blocks clicks below the cards;
+        // dynamically expands to 460*dpi ONLY while hover preview, drag-to-pin, or inline editor is open!
+        let win_h = ((192.0 * rack_scale).max(168.0) * dpi_scale)
             .round()
-            .min(work_area.height.max(460.0)) as u32;
+            .min(work_area.height.max(168.0)) as u32;
         let hwnd_raw = Rc::new(RefCell::new(0isize));
         let delegate = Self {
             ctrl: Rc::clone(&ctrl),
             hwnd_raw: Rc::clone(&hwnd_raw),
+            hook_flags,
+            tall_canvas: false,
             cursor_pos: None,
             hovered_card: None,
             hover_card_since: None,
@@ -1129,9 +1176,12 @@ impl RackWindowDelegate {
     ) {
         let pop_w = 292.0f32;
         let pop_h = if item.kind == RackCardKind::Image { 208.0 } else { 140.0 };
+        if size.height < pop_h + 48.0 {
+            return;
+        }
         let px = (slot.rect.x + (slot.rect.width - pop_w) * 0.5)
             .clamp(12.0, (size.width - pop_w - 12.0).max(12.0));
-        let py = (slot.rect.bottom() + 14.0).min(size.height - pop_h - 8.0);
+        let py = (slot.rect.bottom() + 14.0).min((size.height - pop_h - 8.0).max(8.0));
         let pop = Rect::new(px, py, pop_w, pop_h);
 
         // Soft layered ambient shadow
@@ -1280,6 +1330,23 @@ impl RackWindowDelegate {
         (input_r, btn_cancel, btn_save)
     }
 
+    fn clear_hover_state(&mut self) {
+        self.hovered_card = None;
+        self.hover_card_since = None;
+        self.hover_preview_shown = false;
+    }
+
+    fn update_canvas_height(&mut self) {
+        let want_tall = self.editor.is_some()
+            || self.hover_preview_shown
+            || self.dragging_card.is_some();
+        if want_tall != self.tall_canvas {
+            self.tall_canvas = want_tall;
+            self.ctrl.borrow_mut().tall_canvas = want_tall;
+            (self.on_action)(RackHostAction::SetTallCanvas(want_tall));
+        }
+    }
+
     fn cancel_drag(&mut self) {
         let had_capture = self.press_card.is_some() || self.dragging_card.is_some();
         self.press_card = None;
@@ -1291,6 +1358,7 @@ impl RackWindowDelegate {
                 let _ = ReleaseCapture();
             }
         }
+        self.update_canvas_height();
     }
 
     fn clear_card_transient_indices(&mut self) {
@@ -1302,6 +1370,8 @@ impl RackWindowDelegate {
         let mut c = self.ctrl.borrow_mut();
         c.copied_toast_idx = None;
         c.copied_toast_until = None;
+        drop(c);
+        self.update_canvas_height();
     }
 
     fn start_anim_timer(&self) {
@@ -1330,6 +1400,7 @@ impl RackWindowDelegate {
         self.hovered_basket = false;
         self.hovered_collapse = false;
         self.hovered_theme_btn = false;
+        self.update_canvas_height();
         let raw = *self.hwnd_raw.borrow();
         if raw != 0 {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
@@ -1364,6 +1435,8 @@ impl RackWindowDelegate {
                 self.ctrl.borrow_mut().store.set_caption(item_id, text);
             }
         }
+        self.clear_hover_state();
+        self.update_canvas_height();
     }
 
     fn copy_card_at(&mut self, idx: usize) {
@@ -1468,8 +1541,10 @@ impl RackWindowDelegate {
     }
 
     fn focus_for_typing(&mut self) {
+        self.clear_hover_state();
         self.ctrl.borrow_mut().hover_leave_at = None;
         self.caret_epoch = Instant::now();
+        self.update_canvas_height();
         let raw = *self.hwnd_raw.borrow();
         if raw != 0 {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
@@ -2078,6 +2153,8 @@ impl WindowDelegate for RackWindowDelegate {
                         0x1B => {
                             self.editor = None;
                             self.blur_after_typing();
+                            self.clear_hover_state();
+                            self.update_canvas_height();
                             return EventResponse::HANDLED;
                         }
                         0x0D => {
@@ -2150,6 +2227,7 @@ impl WindowDelegate for RackWindowDelegate {
                     self.hovered_basket = false;
                     self.hovered_collapse = false;
                     self.hovered_theme_btn = false;
+                    self.update_canvas_height();
                     let mut c = self.ctrl.borrow_mut();
                     if c.config.display_mode == 0 && self.editor.is_none() && self.dragging_card.is_none() && !self.in_context_menu {
                         c.hover_leave_at = Some(Instant::now());
@@ -2177,7 +2255,9 @@ impl WindowDelegate for RackWindowDelegate {
                             + (m.position.y - self.press_pos.y).powi(2))
                         .sqrt();
                         if dist >= 7.0 {
+                            self.clear_hover_state();
                             self.dragging_card = Some(pidx);
+                            self.update_canvas_height();
                         }
                     }
 
@@ -2276,6 +2356,7 @@ impl WindowDelegate for RackWindowDelegate {
                     if next_card != self.hovered_card {
                         self.hover_card_since = next_card.map(|_| Instant::now());
                         self.hover_preview_shown = false;
+                        self.update_canvas_height();
                         if next_card.is_some() {
                             self.start_anim_timer();
                         }
@@ -2305,6 +2386,8 @@ impl WindowDelegate for RackWindowDelegate {
                             if btn_cancel.contains(m.position) {
                                 self.editor = None;
                                 self.blur_after_typing();
+                                self.clear_hover_state();
+                                self.update_canvas_height();
                                 return EventResponse::HANDLED;
                             }
                             if btn_save.contains(m.position) {
@@ -2333,6 +2416,8 @@ impl WindowDelegate for RackWindowDelegate {
                     }
 
                     if layout.theme_btn_rect.contains(m.position) {
+                        self.clear_hover_state();
+                        self.update_canvas_height();
                         let (cfg, next_name) = {
                             let mut c = self.ctrl.borrow_mut();
                             c.config.theme = (c.config.theme + 1) % 4;
@@ -2497,6 +2582,8 @@ impl WindowDelegate for RackWindowDelegate {
                                 self.ctrl.borrow_mut().store.reorder(drag_idx, target);
                             }
                         }
+                        self.clear_hover_state();
+                        self.update_canvas_height();
                         return EventResponse::HANDLED;
                     }
 
@@ -2573,8 +2660,11 @@ impl WindowDelegate for RackWindowDelegate {
                             if raw == 0 {
                                 return EventResponse::HANDLED;
                             }
+                            self.clear_hover_state();
+                            self.update_canvas_height();
                             self.ctrl.borrow_mut().hover_leave_at = None;
                             self.in_context_menu = true;
+                            let prev_busy = self.hook_flags.overlay_busy.swap(true, Ordering::AcqRel);
                             let cmd = show_rack_context_menu(
                                 HWND(raw as *mut std::ffi::c_void),
                                 kind == RackCardKind::Image,
@@ -2582,6 +2672,10 @@ impl WindowDelegate for RackWindowDelegate {
                                 cur_theme,
                                 cur_size,
                             );
+                            self.hook_flags
+                                .overlay_busy
+                                .store(prev_busy, Ordering::Release);
+                            self.hook_flags.arm_right_click_cooldown(200);
                             self.in_context_menu = false;
 
                             // Re-resolve item_id after modal TrackPopupMenu in case background updates shifted indices
@@ -2690,8 +2784,10 @@ impl WindowDelegate for RackWindowDelegate {
                                     }
                                 }
                             }
-                            // If dismissed outside the active band in Hover mode, arm auto-retract
+                            // Keep canvas compact after context menu unless inline editor opened
                             if self.editor.is_none() {
+                                self.clear_hover_state();
+                                self.update_canvas_height();
                                 let (is_hover_mode, wa, s) = {
                                     let c = self.ctrl.borrow();
                                     (c.config.display_mode == 0 && c.target_slide > 0.5, c.work_area, c.scale())
@@ -2825,14 +2921,16 @@ impl WindowDelegate for RackWindowDelegate {
                 }
             }
 
-            // Hover preview 260ms dwell timer trigger (guaranteed to fire once even across delayed ticks)
-            if let Some(since) = self.hover_card_since {
-                if !self.hover_preview_shown {
-                    if now.duration_since(since) >= Duration::from_millis(260) {
-                        self.hover_preview_shown = true;
-                        need_repaint = true;
-                    } else {
-                        need_keep_timer = true;
+            // Hover preview 260ms dwell timer trigger (only when no editor/drag/menu is active)
+            if self.editor.is_none() && self.dragging_card.is_none() && !self.in_context_menu {
+                if let Some(since) = self.hover_card_since {
+                    if !self.hover_preview_shown {
+                        if now.duration_since(since) >= Duration::from_millis(260) {
+                            self.hover_preview_shown = true;
+                            need_repaint = true;
+                        } else {
+                            need_keep_timer = true;
+                        }
                     }
                 }
             }
@@ -2849,12 +2947,14 @@ impl WindowDelegate for RackWindowDelegate {
             }
         }
 
+        if self.hover_preview_shown {
+            self.update_canvas_height();
+        }
+
         if hide_window {
             self.reset_transient_state_on_hide();
-            // Post WM_CLOSE so Win32Window::wnd_proc trims DCompSurface VRAM before SW_HIDE!
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+            // Defer hide onto settings HWND so expand_now() cannot race and win.hide() trims VRAM cleanly!
+            (self.on_action)(RackHostAction::HideIfRetracted);
             return false;
         }
         if !need_keep_timer {

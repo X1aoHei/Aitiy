@@ -7,6 +7,7 @@ use aitiy_editor::{
 use aitiy_platform_win32::{copy_bgra_to_clipboard, get_clipboard_text};
 use aitiy_screenshot::{ScreenshotImage, ScrollDirection};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT,
 };
@@ -121,10 +122,30 @@ impl LongPreviewDelegate {
         on_action: Box<dyn FnMut(LongPreviewAction)>,
         on_closed: Box<dyn FnOnce()>,
     ) -> Result<Rc<Win32Window>, zui_render::SurfaceError> {
-        let win_w = (work_area.width * 0.72).clamp(760.0, 1080.0).round() as u32;
-        let win_h = (work_area.height * 0.82).clamp(560.0, 820.0).round() as u32;
-        let wx = (work_area.x + (work_area.width - win_w as f32) * 0.5).round() as i32;
-        let wy = (work_area.y + (work_area.height - win_h as f32) * 0.5).round() as i32;
+        let sys_dpi = unsafe { GetDpiForSystem() };
+        let dpi_scale = if sys_dpi == 0 {
+            1.0
+        } else {
+            (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
+        };
+        let logical_wa_w = (work_area.width / dpi_scale).max(480.0);
+        let logical_wa_h = (work_area.height / dpi_scale).max(400.0);
+        let win_w = (logical_wa_w * 0.78)
+            .clamp(640.0, 1080.0)
+            .min((logical_wa_w - 24.0).max(480.0))
+            .round() as u32;
+        let win_h = (logical_wa_h * 0.84)
+            .clamp(480.0, 820.0)
+            .min((logical_wa_h - 24.0).max(400.0))
+            .round() as u32;
+        let phys_w = (win_w as f32) * dpi_scale;
+        let phys_h = (win_h as f32) * dpi_scale;
+        let wx = (work_area.x + (work_area.width - phys_w) * 0.5)
+            .max(work_area.x + 8.0)
+            .round() as i32;
+        let wy = (work_area.y + (work_area.height - phys_h) * 0.5)
+            .max(work_area.y + 8.0)
+            .round() as i32;
 
         let tool_bg = Color::from_hex(0x1E293B);
         let tool_hover = Color::from_hex(0x334155);

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use tracing::{error, info, warn};
 use windows::core::{HSTRING, PCWSTR};
@@ -12,21 +12,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, IsWindow, KillTimer, LoadCursorW, LoadIconW, LoadImageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCAPTION, HTCLIENT, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, HWND_TOPMOST, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SHOWWINDOW, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, LoadIconW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    GWLP_USERDATA, HICON, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG,
+    SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, HWND_TOPMOST,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use zui_core::{
     CharEvent, CursorIcon, Event, EventCtx, EventResponse, KeyEvent, MouseButton, MouseEvent,
@@ -53,7 +53,7 @@ pub fn post_quit() {
 pub fn run_win32_message_loop() {
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -83,18 +83,26 @@ pub trait WindowDelegate {
 struct WindowState {
     surface: DCompSurface,
     delegate: Box<dyn WindowDelegate>,
-    tracking_mouse: bool,
     current_cursor: CursorIcon,
     pending_high_surrogate: Option<u16>,
     quit_on_destroy: bool,
     topmost: bool,
 }
 
+/// Wrapper stored in `GWLP_USERDATA`. Mouse-leave tracking flags live outside
+/// `RefCell<WindowState>` so re-entrant `WM_MOUSELEAVE` messages arriving during
+/// modal menus/dialogs (`TrackPopupMenu`, etc.) never wedge `tracking_mouse = true`.
+struct WindowBox {
+    state: RefCell<WindowState>,
+    tracking_mouse: Cell<bool>,
+    pending_mouse_leave: Cell<bool>,
+}
+
 pub struct Win32Window {
     hwnd: HWND,
     no_activate: bool,
     topmost: bool,
-    state: Box<RefCell<WindowState>>,
+    state: Box<WindowBox>,
 }
 
 impl Win32Window {
@@ -157,10 +165,9 @@ impl Win32Window {
                 ex_style |= WS_EX_TOPMOST;
             }
             if config.click_through {
-                ex_style |= WS_EX_TRANSPARENT;
-                if !config.transparent {
-                    ex_style |= WS_EX_LAYERED;
-                }
+                // On Windows 10/11, cross-process click-through requires WS_EX_LAYERED | WS_EX_TRANSPARENT
+                // even when WS_EX_NOREDIRECTIONBITMAP (DirectComposition) is set.
+                ex_style |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
             }
             if config.no_activate {
                 ex_style |= WS_EX_NOACTIVATE;
@@ -239,24 +246,33 @@ impl Win32Window {
             };
             let _ = SetWindowPos(hwnd, insert_after, pos_x, pos_y, phys_w, phys_h, pos_flags);
 
-            let surface = DCompSurface::new(
+            let surface = match DCompSurface::new(
                 hwnd,
                 logical_size,
                 dpi_scale,
                 !config.initially_visible,
-            )?;
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = DestroyWindow(hwnd);
+                    return Err(e);
+                }
+            };
 
-            let state = Box::new(RefCell::new(WindowState {
-                surface,
-                delegate,
-                tracking_mouse: false,
-                current_cursor: CursorIcon::Default,
-                pending_high_surrogate: None,
-                quit_on_destroy,
-                topmost: config.topmost,
-            }));
+            let state = Box::new(WindowBox {
+                state: RefCell::new(WindowState {
+                    surface,
+                    delegate,
+                    current_cursor: CursorIcon::Default,
+                    pending_high_surrogate: None,
+                    quit_on_destroy,
+                    topmost: config.topmost,
+                }),
+                tracking_mouse: Cell::new(false),
+                pending_mouse_leave: Cell::new(false),
+            });
 
-            let state_ptr = &*state as *const RefCell<WindowState> as isize;
+            let state_ptr = &*state as *const WindowBox as isize;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
 
             if config.initially_visible {
@@ -320,7 +336,7 @@ impl Win32Window {
     }
 
     pub fn show(&self) {
-        if let Ok(mut state) = self.state.try_borrow_mut() {
+        if let Ok(mut state) = self.state.state.try_borrow_mut() {
             let _ = state.surface.ensure_allocated();
         }
         unsafe {
@@ -360,10 +376,12 @@ impl Win32Window {
     }
 
     pub fn hide(&self) {
+        self.state.tracking_mouse.set(false);
+        self.state.pending_mouse_leave.set(false);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        if let Ok(mut state) = self.state.try_borrow_mut() {
+        if let Ok(mut state) = self.state.state.try_borrow_mut() {
             state.surface.trim();
         }
     }
@@ -418,17 +436,19 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowState>;
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowBox;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
-    let state_cell = unsafe { &*ptr };
+    let wbox = unsafe { &*ptr };
+    let state_cell = &wbox.state;
 
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
 
         WM_PAINT => {
+            let mut needs_reinvalidate = false;
             if let Ok(mut state) = state_cell.try_borrow_mut() {
                 let size = state.surface.logical_size();
                 let dpi = state.surface.dpi_scale();
@@ -440,9 +460,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Err(e) = state_ref.surface.recover() {
                         error!("Failed to recover DCompSurface: {e}");
                     } else {
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
+                        needs_reinvalidate = true;
                     }
                 } else if let Err(e) = res {
                     warn!("Frame render error: {e}");
@@ -450,6 +468,9 @@ unsafe extern "system" fn wnd_proc(
             }
             unsafe {
                 let _ = ValidateRect(Some(hwnd), None);
+                if needs_reinvalidate {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             return LRESULT(0);
         }
@@ -507,6 +528,12 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
         | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KEYUP
         | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR => {
+            if msg == WM_MOUSELEAVE {
+                // Always clear tracking_mouse even if state_cell is currently borrowed
+                // (e.g. during a modal TrackPopupMenu inside WM_RBUTTONUP).
+                wbox.tracking_mouse.set(false);
+            }
+
             let mut commands = Vec::new();
             let mut needs_repaint = false;
             let mut handled = false;
@@ -515,19 +542,20 @@ unsafe extern "system" fn wnd_proc(
                 let dpi = state.surface.dpi_scale();
                 let size = state.surface.logical_size();
 
-                if msg == WM_MOUSEMOVE && !state.tracking_mouse {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut tme);
+                if msg == WM_MOUSEMOVE {
+                    wbox.pending_mouse_leave.set(false);
+                    if !wbox.tracking_mouse.get() {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe {
+                            let _ = TrackMouseEvent(&mut tme);
+                        }
+                        wbox.tracking_mouse.set(true);
                     }
-                    state.tracking_mouse = true;
-                } else if msg == WM_MOUSELEAVE {
-                    state.tracking_mouse = false;
                 }
 
                 let pos = lparam_to_logical_point(lparam, dpi);
@@ -604,6 +632,21 @@ unsafe extern "system" fn wnd_proc(
                     needs_repaint = resp.needs_repaint || ctx.needs_repaint;
                     commands = ctx.commands;
                 }
+
+                // If WM_MOUSELEAVE arrived while on_event was running a modal loop (e.g. TrackPopupMenu),
+                // deliver a synthetic Leave now when the cursor is actually outside this window.
+                if wbox.pending_mouse_leave.take() && cursor_is_outside_hwnd(hwnd) {
+                    let mut leave_ctx = EventCtx::default();
+                    let leave_ev = Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Leave,
+                        position: Point::new(-1.0, -1.0),
+                    });
+                    let leave_resp = state.delegate.on_event(&leave_ev, size, &mut leave_ctx);
+                    needs_repaint = needs_repaint || leave_resp.needs_repaint || leave_ctx.needs_repaint;
+                    commands.extend(leave_ctx.commands);
+                }
+            } else if msg == WM_MOUSELEAVE {
+                wbox.pending_mouse_leave.set(true);
             }
 
             for cmd in commands {
@@ -714,17 +757,16 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             let hide_instead = state_cell
                 .try_borrow_mut()
-                .map(|mut s| {
-                    let hide = s.delegate.on_close_requested();
-                    if hide {
-                        s.surface.trim();
-                    }
-                    hide
-                })
+                .map(|mut s| s.delegate.on_close_requested())
                 .unwrap_or(false);
             if hide_instead {
+                wbox.tracking_mouse.set(false);
+                wbox.pending_mouse_leave.set(false);
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                if let Ok(mut s) = state_cell.try_borrow_mut() {
+                    s.surface.trim();
                 }
                 return LRESULT(0);
             }
@@ -745,10 +787,28 @@ unsafe extern "system" fn wnd_proc(
         }
 
         _ => {
-            let handled = state_cell
-                .try_borrow_mut()
-                .map(|mut s| s.delegate.on_custom_message(hwnd, msg, wparam.0, lparam.0))
-                .unwrap_or(false);
+            let mut needs_repaint = false;
+            let handled = if let Ok(mut s) = state_cell.try_borrow_mut() {
+                let h = s.delegate.on_custom_message(hwnd, msg, wparam.0, lparam.0);
+                if wbox.pending_mouse_leave.take() && cursor_is_outside_hwnd(hwnd) {
+                    let size = s.surface.logical_size();
+                    let mut leave_ctx = EventCtx::default();
+                    let leave_ev = Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Leave,
+                        position: Point::new(-1.0, -1.0),
+                    });
+                    let leave_resp = s.delegate.on_event(&leave_ev, size, &mut leave_ctx);
+                    needs_repaint = leave_resp.needs_repaint || leave_ctx.needs_repaint;
+                }
+                h
+            } else {
+                false
+            };
+            if needs_repaint {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
             if handled {
                 return LRESULT(0);
             }
@@ -756,6 +816,18 @@ unsafe extern "system" fn wnd_proc(
     }
 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn cursor_is_outside_hwnd(hwnd: HWND) -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        let mut rc = RECT::default();
+        if GetCursorPos(&mut pt).is_err() || GetWindowRect(hwnd, &mut rc).is_err() {
+            return true;
+        }
+        let in_rect = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
+        !in_rect || WindowFromPoint(pt) != hwnd
+    }
 }
 
 fn lparam_to_logical_point(lparam: LPARAM, dpi_scale: f32) -> Point {

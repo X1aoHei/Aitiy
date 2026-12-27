@@ -325,13 +325,14 @@ impl AdlProbe {
             let mut num = 0i32;
             let _ = num_fn(ctx, &mut num);
             let mut best_idx = None;
-            let mut buf = [0u8; 4096];
+            let mut buf_words = [0u64; 512]; // 4096 bytes, 8-byte aligned for ADLPMLogDataOutput
             for idx in 0..num.min(16) {
-                buf.fill(0);
-                if query_pmlog(ctx, idx, buf.as_mut_ptr()) == 0 {
-                    let has_temp = read_pmlog_sensor(&buf, ADL_PMLOG_TEMPERATURE_SOC).is_some()
-                        || read_pmlog_sensor(&buf, ADL_PMLOG_TEMPERATURE_EDGE).is_some()
-                        || read_pmlog_sensor(&buf, ADL_PMLOG_TEMPERATURE_GFX).is_some();
+                buf_words.fill(0);
+                if query_pmlog(ctx, idx, buf_words.as_mut_ptr() as *mut u8) == 0 {
+                    let buf = std::slice::from_raw_parts(buf_words.as_ptr() as *const u8, 4096);
+                    let has_temp = read_pmlog_sensor(buf, ADL_PMLOG_TEMPERATURE_SOC).is_some()
+                        || read_pmlog_sensor(buf, ADL_PMLOG_TEMPERATURE_EDGE).is_some()
+                        || read_pmlog_sensor(buf, ADL_PMLOG_TEMPERATURE_GFX).is_some();
                     if has_temp {
                         best_idx = Some(idx);
                         break;
@@ -354,15 +355,16 @@ impl AdlProbe {
 
     /// Returns `(soc_temp_c, gpu_temp_c)` in °C.
     fn read_temps(&self) -> (Option<f32>, Option<f32>) {
-        let mut buf = [0u8; 4096];
-        let rc = unsafe { (self.query_pmlog)(self.ctx, self.adapter_idx, buf.as_mut_ptr()) };
+        let mut buf_words = [0u64; 512];
+        let rc = unsafe { (self.query_pmlog)(self.ctx, self.adapter_idx, buf_words.as_mut_ptr() as *mut u8) };
         if rc != 0 {
             return (None, None);
         }
-        let soc = read_pmlog_sensor(&buf, ADL_PMLOG_TEMPERATURE_SOC);
-        let gpu = read_pmlog_sensor(&buf, ADL_PMLOG_TEMPERATURE_EDGE)
-            .or_else(|| read_pmlog_sensor(&buf, ADL_PMLOG_TEMPERATURE_GFX))
-            .or_else(|| read_pmlog_sensor(&buf, ADL_PMLOG_TEMPERATURE_HOTSPOT));
+        let buf = unsafe { std::slice::from_raw_parts(buf_words.as_ptr() as *const u8, 4096) };
+        let soc = read_pmlog_sensor(buf, ADL_PMLOG_TEMPERATURE_SOC);
+        let gpu = read_pmlog_sensor(buf, ADL_PMLOG_TEMPERATURE_EDGE)
+            .or_else(|| read_pmlog_sensor(buf, ADL_PMLOG_TEMPERATURE_GFX))
+            .or_else(|| read_pmlog_sensor(buf, ADL_PMLOG_TEMPERATURE_HOTSPOT));
         (soc, gpu)
     }
 }

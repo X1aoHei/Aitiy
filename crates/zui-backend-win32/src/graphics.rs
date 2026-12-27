@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
     D2D1_STROKE_STYLE_PROPERTIES1,
 };
+use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -71,20 +72,33 @@ impl NativeGraphicsDevice {
     pub fn shared() -> Result<Rc<Self>, SurfaceError> {
         SHARED_DEVICE.with(|slot| {
             if let Some(dev) = slot.borrow().as_ref() {
-                return Ok(Rc::clone(dev));
+                if unsafe { dev.d3d_device.GetDeviceRemovedReason().is_ok() } {
+                    return Ok(Rc::clone(dev));
+                }
             }
+            *slot.borrow_mut() = None;
             let dev = Rc::new(Self::new()?);
             *slot.borrow_mut() = Some(Rc::clone(&dev));
             Ok(dev)
         })
     }
 
-    pub fn reset_shared() -> Result<Rc<Self>, SurfaceError> {
-        let dev = Rc::new(Self::new()?);
+    pub fn reset_shared_if_same(old: &Rc<Self>) -> Result<Rc<Self>, SurfaceError> {
         SHARED_DEVICE.with(|slot| {
+            if let Some(cur) = slot.borrow().as_ref() {
+                if !Rc::ptr_eq(cur, old)
+                    && unsafe { cur.d3d_device.GetDeviceRemovedReason().is_ok() }
+                {
+                    return Ok(Rc::clone(cur));
+                }
+            }
+            // Clear stale dead device BEFORE calling Self::new() so a transient
+            // GPU driver reset failure never leaves a dead device cached.
+            *slot.borrow_mut() = None;
+            let dev = Rc::new(Self::new()?);
             *slot.borrow_mut() = Some(Rc::clone(&dev));
-        });
-        Ok(dev)
+            Ok(dev)
+        })
     }
 
     pub fn new() -> Result<Self, SurfaceError> {
@@ -206,10 +220,7 @@ pub(crate) struct CachedBitmap {
     pub bitmap: ID2D1Bitmap1,
 }
 
-/// Hardware-composited per-pixel alpha transparent surface backed by DirectComposition.
-/// Supports `trim()` when hidden to shrink backbuffers to 1x1 and reclaim VRAM immediately.
-pub struct DCompSurface {
-    hwnd: HWND,
+struct SurfaceResources {
     device: Rc<NativeGraphicsDevice>,
     d2d_context: ID2D1DeviceContext,
     solid_brush: Option<ID2D1SolidColorBrush>,
@@ -218,6 +229,21 @@ pub struct DCompSurface {
     target_bitmap: Option<ID2D1Bitmap1>,
     dcomp_target: IDCompositionTarget,
     dcomp_visual: IDCompositionVisual,
+}
+
+fn is_device_lost_hr(hr: windows::core::HRESULT) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED
+        || hr == DXGI_ERROR_DEVICE_RESET
+        || hr == D2DERR_RECREATE_TARGET
+}
+
+/// Hardware-composited per-pixel alpha transparent surface backed by DirectComposition.
+/// Supports `trim()` when hidden to shrink backbuffers to 1x1 and reclaim VRAM immediately.
+/// Device-dependent COM objects live inside `Option<SurfaceResources>` so `recover()` can drop
+/// the old `IDCompositionTarget` BEFORE calling `CreateTargetForHwnd(hwnd, true)`.
+pub struct DCompSurface {
+    hwnd: HWND,
+    res: Option<SurfaceResources>,
     logical_size: Size,
     dpi_scale: f32,
     trimmed: bool,
@@ -234,13 +260,13 @@ impl DCompSurface {
         Self::create_with_device(hwnd, device, logical_size, dpi_scale, start_trimmed)
     }
 
-    fn create_with_device(
+    fn build_resources(
         hwnd: HWND,
         device: Rc<NativeGraphicsDevice>,
         logical_size: Size,
         dpi_scale: f32,
         start_trimmed: bool,
-    ) -> Result<Self, SurfaceError> {
+    ) -> Result<SurfaceResources, SurfaceError> {
         unsafe {
             let d2d_context = device
                 .d2d_device
@@ -313,8 +339,7 @@ impl DCompSurface {
                 .Commit()
                 .map_err(|e| SurfaceError::Backend(format!("DComp Commit failed: {e}")))?;
 
-            let mut surface = Self {
-                hwnd,
+            let mut r = SurfaceResources {
                 device,
                 d2d_context,
                 solid_brush,
@@ -323,25 +348,42 @@ impl DCompSurface {
                 target_bitmap: None,
                 dcomp_target,
                 dcomp_visual,
-                logical_size,
-                dpi_scale,
-                trimmed: start_trimmed,
             };
             if !start_trimmed {
-                surface.bind_backbuffer()?;
+                Self::bind_backbuffer_res(&mut r, dpi_scale)?;
             }
-            Ok(surface)
+            Ok(r)
         }
     }
 
-    fn bind_backbuffer(&mut self) -> Result<(), SurfaceError> {
-        unsafe {
-            let back_buffer: IDXGISurface = self
-                .swap_chain
-                .GetBuffer(0)
-                .map_err(|e| SurfaceError::Backend(format!("GetBuffer(0) failed: {e}")))?;
+    fn create_with_device(
+        hwnd: HWND,
+        device: Rc<NativeGraphicsDevice>,
+        logical_size: Size,
+        dpi_scale: f32,
+        start_trimmed: bool,
+    ) -> Result<Self, SurfaceError> {
+        let r = Self::build_resources(hwnd, device, logical_size, dpi_scale, start_trimmed)?;
+        Ok(Self {
+            hwnd,
+            res: Some(r),
+            logical_size,
+            dpi_scale,
+            trimmed: start_trimmed,
+        })
+    }
 
-            let dpi = 96.0 * self.dpi_scale;
+    fn bind_backbuffer_res(r: &mut SurfaceResources, dpi_scale: f32) -> Result<(), SurfaceError> {
+        unsafe {
+            let back_buffer: IDXGISurface = r.swap_chain.GetBuffer(0).map_err(|e| {
+                if is_device_lost_hr(e.code()) {
+                    SurfaceError::DeviceLost
+                } else {
+                    SurfaceError::Backend(format!("GetBuffer(0) failed: {e}"))
+                }
+            })?;
+
+            let dpi = 96.0 * dpi_scale;
             let bitmap_props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -353,16 +395,20 @@ impl DCompSurface {
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
 
-            let bitmap = self
+            let bitmap = r
                 .d2d_context
                 .CreateBitmapFromDxgiSurface(&back_buffer, Some(&bitmap_props))
                 .map_err(|e| {
-                    SurfaceError::Backend(format!("CreateBitmapFromDxgiSurface failed: {e}"))
+                    if is_device_lost_hr(e.code()) {
+                        SurfaceError::DeviceLost
+                    } else {
+                        SurfaceError::Backend(format!("CreateBitmapFromDxgiSurface failed: {e}"))
+                    }
                 })?;
 
-            self.d2d_context.SetTarget(&bitmap);
-            self.d2d_context.SetDpi(dpi, dpi);
-            self.target_bitmap = Some(bitmap);
+            r.d2d_context.SetTarget(&bitmap);
+            r.d2d_context.SetDpi(dpi, dpi);
+            r.target_bitmap = Some(bitmap);
             Ok(())
         }
     }
@@ -373,20 +419,22 @@ impl DCompSurface {
         if self.trimmed {
             return;
         }
-        unsafe {
-            self.d2d_context.SetTarget(None);
-            self.target_bitmap = None;
-            self.cached_bitmaps.clear();
-            let _ = self.swap_chain.ResizeBuffers(
-                0,
-                1,
-                1,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-            );
-            let _ = self.device.dcomp_device.Commit();
+        if let Some(r) = self.res.as_mut() {
+            unsafe {
+                r.d2d_context.SetTarget(None);
+                r.target_bitmap = None;
+                r.cached_bitmaps.clear();
+                let _ = r.swap_chain.ResizeBuffers(
+                    0,
+                    1,
+                    1,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                );
+                let _ = r.device.dcomp_device.Commit();
+            }
+            r.device.trim_gpu_memory();
         }
-        self.device.trim_gpu_memory();
         self.trimmed = true;
     }
 
@@ -396,7 +444,11 @@ impl DCompSurface {
             return Ok(());
         }
         self.trimmed = false;
-        self.resize(self.logical_size, self.dpi_scale)
+        if let Err(e) = self.resize(self.logical_size, self.dpi_scale) {
+            self.trimmed = true;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Execute a frame draw closure and present with DirectComposition VSync.
@@ -404,25 +456,30 @@ impl DCompSurface {
     where
         F: FnOnce(&mut D2DCanvas<'_>),
     {
+        if self.res.is_none() {
+            return Err(SurfaceError::DeviceLost);
+        }
         if self.trimmed {
             self.ensure_allocated()?;
+        } else if self.res.as_ref().is_some_and(|r| r.target_bitmap.is_none()) {
+            self.resize(self.logical_size, self.dpi_scale)?;
         }
+        let r = self.res.as_mut().ok_or(SurfaceError::DeviceLost)?;
         unsafe {
-            self.d2d_context.BeginDraw();
+            r.d2d_context.BeginDraw();
             {
                 let mut canvas = D2DCanvas::new(
-                    &self.d2d_context,
-                    &self.device,
-                    self.solid_brush.as_ref(),
-                    &mut self.cached_bitmaps,
+                    &r.d2d_context,
+                    &r.device,
+                    r.solid_brush.as_ref(),
+                    &mut r.cached_bitmaps,
                 );
                 draw(&mut canvas);
             }
 
-            let end_res: WinResult<()> = self.d2d_context.EndDraw(None, None);
+            let end_res: WinResult<()> = r.d2d_context.EndDraw(None, None);
             if let Err(err) = end_res {
-                if err.code() == DXGI_ERROR_DEVICE_REMOVED || err.code() == DXGI_ERROR_DEVICE_RESET
-                {
+                if is_device_lost_hr(err.code()) {
                     warn!("D2D EndDraw reported device lost: {err}");
                     return Err(SurfaceError::DeviceLost);
                 }
@@ -431,18 +488,20 @@ impl DCompSurface {
 
             // DirectComposition synchronizes presentation with DWM VSync automatically;
             // SyncInterval = 0 avoids blocking the UI message loop.
-            let hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
-            if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+            let hr = r.swap_chain.Present(0, DXGI_PRESENT(0));
+            if is_device_lost_hr(hr) {
                 warn!("DXGI Present reported device lost: {hr:?}");
                 return Err(SurfaceError::DeviceLost);
             }
             hr.ok()
                 .map_err(|e| SurfaceError::Backend(format!("DXGI Present failed: {e}")))?;
 
-            self.device
-                .dcomp_device
-                .Commit()
-                .map_err(|e| SurfaceError::Backend(format!("DComp Commit failed: {e}")))?;
+            if let Err(err) = r.device.dcomp_device.Commit() {
+                if is_device_lost_hr(err.code()) {
+                    return Err(SurfaceError::DeviceLost);
+                }
+                return Err(SurfaceError::Backend(format!("DComp Commit failed: {err}")));
+            }
 
             Ok(())
         }
@@ -460,31 +519,39 @@ impl SurfaceBackend for DCompSurface {
         if self.trimmed {
             return Ok(());
         }
+        let r = self.res.as_mut().ok_or(SurfaceError::DeviceLost)?;
 
         let phys_w = (logical_size.width * dpi_scale).round().max(1.0) as u32;
         let phys_h = (logical_size.height * dpi_scale).round().max(1.0) as u32;
 
         unsafe {
-            self.d2d_context.SetTarget(None);
-            self.target_bitmap = None;
+            r.d2d_context.SetTarget(None);
+            r.target_bitmap = None;
 
-            self.swap_chain
-                .ResizeBuffers(
-                    0,
-                    phys_w,
-                    phys_h,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-                )
-                .map_err(|e| SurfaceError::Backend(format!("ResizeBuffers failed: {e}")))?;
+            if let Err(err) = r.swap_chain.ResizeBuffers(
+                0,
+                phys_w,
+                phys_h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+            ) {
+                if is_device_lost_hr(err.code()) {
+                    return Err(SurfaceError::DeviceLost);
+                }
+                return Err(SurfaceError::Backend(format!("ResizeBuffers failed: {err}")));
+            }
 
-            self.bind_backbuffer()?;
-            let _ = self.dcomp_visual.SetContent(&self.swap_chain);
-            let _ = self.dcomp_target.SetRoot(&self.dcomp_visual);
-            self.device
-                .dcomp_device
-                .Commit()
-                .map_err(|e| SurfaceError::Backend(format!("DComp Commit on resize failed: {e}")))?;
+            Self::bind_backbuffer_res(r, dpi_scale)?;
+            let _ = r.dcomp_visual.SetContent(&r.swap_chain);
+            let _ = r.dcomp_target.SetRoot(&r.dcomp_visual);
+            if let Err(err) = r.device.dcomp_device.Commit() {
+                if is_device_lost_hr(err.code()) {
+                    return Err(SurfaceError::DeviceLost);
+                }
+                return Err(SurfaceError::Backend(format!(
+                    "DComp Commit on resize failed: {err}"
+                )));
+            }
         }
         Ok(())
     }
@@ -495,15 +562,20 @@ impl SurfaceBackend for DCompSurface {
 
     fn recover(&mut self) -> Result<(), SurfaceError> {
         info!("Recovering DCompSurface after device loss...");
-        let device = NativeGraphicsDevice::reset_shared()?;
-        let rebuilt = Self::create_with_device(
+        // Release old IDCompositionTarget BEFORE CreateTargetForHwnd to avoid DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED!
+        let old_device = self.res.take().map(|r| r.device);
+        let device = match old_device {
+            Some(old) => NativeGraphicsDevice::reset_shared_if_same(&old)?,
+            None => NativeGraphicsDevice::shared()?,
+        };
+        let rebuilt = Self::build_resources(
             self.hwnd,
             device,
             self.logical_size,
             self.dpi_scale,
             self.trimmed,
         )?;
-        *self = rebuilt;
+        self.res = Some(rebuilt);
         Ok(())
     }
 }

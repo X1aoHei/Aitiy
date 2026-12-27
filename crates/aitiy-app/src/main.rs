@@ -59,13 +59,14 @@ use monitor_ui::{
     temp_color, MonitorHostAction, MonitorSharedState, MonitorWindowDelegate,
 };
 use pin_ui::PinWindowDelegate;
-use rack_ui::{RackController, RackHostAction, RackWindowDelegate};
+use rack_ui::{resize_rack_window_height, RackController, RackHostAction, RackWindowDelegate};
 use remote_ui::RemoteViewerDelegate;
 use screenshot_ui::{ScreenshotOverlayDelegate, ScreenshotResult};
 use selection_ui::{SelectionToolbarDelegate, SelectionToolbarResult};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
     VK_CONTROL,
@@ -104,6 +105,9 @@ enum AsyncUiTask {
     HideKeyEcho,
     HideFindMouse,
     HideGestureOverlay,
+    HideRack,
+    ResizeRackHeight(bool),
+    SyncMonitorWindow,
     InvalidateSettings,
     OpenHistoryGallery,
     OpenMonitorTab,
@@ -3793,10 +3797,17 @@ impl WindowDelegate for SettingsWindowDelegate {
                         if changed {
                             let cfg = s.config.monitor.clone();
                             s.monitor_state.borrow_mut().config = cfg.clone();
-                            s.save_config();
-                            if let Some(ref mwin) = s.monitor_win {
-                                sync_monitor_window(mwin, &cfg);
+                            let moved = s
+                                .monitor_win
+                                .as_ref()
+                                .and_then(|mwin| sync_monitor_window(mwin, &cfg));
+                            if let Some((nx, ny)) = moved {
+                                s.config.monitor.pos_x = Some(nx);
+                                s.config.monitor.pos_y = Some(ny);
+                                s.monitor_state.borrow_mut().config.pos_x = Some(nx);
+                                s.monitor_state.borrow_mut().config.pos_y = Some(ny);
                             }
+                            s.save_config();
                         }
                     }
                     if changed {
@@ -3875,8 +3886,12 @@ impl WindowDelegate for SettingsWindowDelegate {
                             let win_opt = s.rack_win.clone();
                             let mut rc = s.rack_ctrl.borrow_mut();
                             let prev_mode = rc.config.display_mode;
+                            let prev_size = rc.config.size;
                             rc.config = new_cfg.clone();
                             if let Some(win) = win_opt {
+                                if prev_size != new_cfg.size {
+                                    resize_rack_window_height(&win, &rc, rc.tall_canvas);
+                                }
                                 if !new_cfg.enabled {
                                     rc.retract_now(&win);
                                 } else if new_cfg.display_mode == 1 {
@@ -4506,6 +4521,43 @@ impl WindowDelegate for SettingsWindowDelegate {
                     AsyncUiTask::HideGestureOverlay => {
                         self.gesture_win.hide();
                     }
+                    AsyncUiTask::HideRack => {
+                        let (should_hide, win_opt) = {
+                            let s = self.shared.borrow();
+                            let rc = s.rack_ctrl.borrow();
+                            (!rc.expanded && rc.target_slide <= 0.01, s.rack_win.clone())
+                        };
+                        if should_hide {
+                            if let Some(win) = win_opt {
+                                win.hide();
+                            }
+                        }
+                    }
+                    AsyncUiTask::ResizeRackHeight(tall) => {
+                        let (ctrl, win_opt) = {
+                            let s = self.shared.borrow();
+                            (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
+                        };
+                        if let Some(win) = win_opt {
+                            resize_rack_window_height(&win, &ctrl.borrow(), tall);
+                        }
+                    }
+                    AsyncUiTask::SyncMonitorWindow => {
+                        let (cfg, win_opt) = {
+                            let s = self.shared.borrow();
+                            (s.config.monitor.clone(), s.monitor_win.clone())
+                        };
+                        if let Some(mwin) = win_opt {
+                            if let Some((nx, ny)) = sync_monitor_window(&mwin, &cfg) {
+                                let mut s = self.shared.borrow_mut();
+                                s.config.monitor.pos_x = Some(nx);
+                                s.config.monitor.pos_y = Some(ny);
+                                s.monitor_state.borrow_mut().config.pos_x = Some(nx);
+                                s.monitor_state.borrow_mut().config.pos_y = Some(ny);
+                                s.save_config();
+                            }
+                        }
+                    }
                     AsyncUiTask::InvalidateSettings => unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     },
@@ -4826,10 +4878,20 @@ fn main() {
 
     let settings_hwnd_cell = Rc::new(RefCell::new(HWND::default()));
 
+    let sys_dpi = unsafe { GetDpiForSystem() };
+    let dpi_scale = if sys_dpi == 0 {
+        1.0
+    } else {
+        (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
+    };
     let ke_w = 580;
     let ke_h = 72;
-    let ke_x = (work_area.x + (work_area.width - ke_w as f32) * 0.5) as i32;
-    let ke_y = (work_area.bottom() - ke_h as f32 - 36.0) as i32;
+    let ke_phys_w = (ke_w as f32) * dpi_scale;
+    let ke_phys_h = (ke_h as f32) * dpi_scale;
+    let ke_x = (work_area.x + (work_area.width - ke_phys_w) * 0.5)
+        .max(work_area.x + 8.0) as i32;
+    let ke_y = (work_area.bottom() - ke_phys_h - (36.0 * dpi_scale))
+        .max(work_area.y + 8.0) as i32;
     let keyecho_win = Rc::new(
         Win32Window::create(
             WindowConfig {
@@ -4913,49 +4975,73 @@ fn main() {
     *settings_hwnd_cell.borrow_mut() = settings_win.hwnd();
 
     // Spawn the persistent Top-of-Screen Clothesline Rack window ("悬浮晾衣架")
+    // Uses Weak<RefCell<SharedAppState>> to avoid Rc reference cycles so SharedAppState drops cleanly on exit!
     {
-        let rack_action_shared = Rc::clone(&shared);
+        let rack_action_weak = Rc::downgrade(&shared);
         let settings_hwnd_for_rack = settings_win.hwnd();
         match RackWindowDelegate::spawn(
             Rc::clone(&rack_ctrl),
-            Box::new(move |act| match act {
-                RackHostAction::OpenHistoryGallery => {
-                    if let Ok(mut s) = rack_action_shared.try_borrow_mut() {
-                        s.pending_tasks.push_back(AsyncUiTask::OpenHistoryGallery);
+            Arc::clone(&hook_flags),
+            Box::new(move |act| {
+                let Some(rack_action_shared) = rack_action_weak.upgrade() else {
+                    return;
+                };
+                match act {
+                    RackHostAction::OpenHistoryGallery => {
+                        if let Ok(mut s) = rack_action_shared.try_borrow_mut() {
+                            s.pending_tasks.push_back(AsyncUiTask::OpenHistoryGallery);
+                        }
+                        post_app_msg(settings_hwnd_for_rack, WM_AITIY_DRAIN_TASKS);
                     }
-                    post_app_msg(settings_hwnd_for_rack, WM_AITIY_DRAIN_TASKS);
-                }
-                RackHostAction::PinImage {
-                    image,
-                    screen_x,
-                    screen_y,
-                } => {
-                    spawn_image_pin(
-                        Rc::clone(&rack_action_shared),
-                        settings_hwnd_for_rack,
+                    RackHostAction::PinImage {
                         image,
                         screen_x,
                         screen_y,
-                        true,
-                    );
-                }
-                RackHostAction::Toast(msg) => {
-                    show_toast(&rack_action_shared, settings_hwnd_for_rack, msg);
-                }
-                RackHostAction::ConfigChanged(cfg) => {
-                    {
-                        let mut s = rack_action_shared.borrow_mut();
-                        s.config.rack = cfg;
-                        s.save_config();
+                    } => {
+                        spawn_image_pin(
+                            rack_action_shared,
+                            settings_hwnd_for_rack,
+                            image,
+                            screen_x,
+                            screen_y,
+                            true,
+                        );
                     }
-                    unsafe {
-                        let _ = InvalidateRect(Some(settings_hwnd_for_rack), None, false);
+                    RackHostAction::Toast(msg) => {
+                        show_toast(&rack_action_shared, settings_hwnd_for_rack, msg);
                     }
-                }
-                RackHostAction::RevealInExplorer(path) => {
-                    let _ = std::process::Command::new("explorer.exe")
-                        .arg(format!("/select,\"{}\"", path.display()))
-                        .spawn();
+                    RackHostAction::ConfigChanged(cfg) => {
+                        {
+                            let mut s = rack_action_shared.borrow_mut();
+                            s.config.rack = cfg;
+                            s.save_config();
+                            let tall = s.rack_ctrl.borrow().tall_canvas;
+                            s.pending_tasks
+                                .push_back(AsyncUiTask::ResizeRackHeight(tall));
+                        }
+                        post_app_msg(settings_hwnd_for_rack, WM_AITIY_DRAIN_TASKS);
+                        unsafe {
+                            let _ = InvalidateRect(Some(settings_hwnd_for_rack), None, false);
+                        }
+                    }
+                    RackHostAction::RevealInExplorer(path) => {
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(format!("/select,\"{}\"", path.display()))
+                            .spawn();
+                    }
+                    RackHostAction::HideIfRetracted => {
+                        if let Ok(mut s) = rack_action_shared.try_borrow_mut() {
+                            s.pending_tasks.push_back(AsyncUiTask::HideRack);
+                        }
+                        post_app_msg(settings_hwnd_for_rack, WM_AITIY_DRAIN_TASKS);
+                    }
+                    RackHostAction::SetTallCanvas(tall) => {
+                        if let Ok(mut s) = rack_action_shared.try_borrow_mut() {
+                            s.pending_tasks
+                                .push_back(AsyncUiTask::ResizeRackHeight(tall));
+                        }
+                        post_app_msg(settings_hwnd_for_rack, WM_AITIY_DRAIN_TASKS);
+                    }
                 }
             }),
         ) {
@@ -4969,32 +5055,39 @@ fn main() {
     }
 
     // Spawn the persistent floating Hardware Monitor widget ("硬件实时监控")
+    // Uses Weak<RefCell<SharedAppState>> and defers sync_monitor_window onto WM_AITIY_DRAIN_TASKS
+    // so SetWindowPos -> WM_SIZE / hide() NEVER collide with MonitorWindowDelegate's RefCell borrow!
     {
-        let mon_action_shared = Rc::clone(&shared);
+        let mon_action_weak = Rc::downgrade(&shared);
         let settings_hwnd_for_mon = settings_win.hwnd();
         match MonitorWindowDelegate::spawn(
             Rc::clone(&monitor_state),
             work_area,
-            Box::new(move |act| match act {
-                MonitorHostAction::ConfigChanged(cfg) => {
-                    {
-                        let mut s = mon_action_shared.borrow_mut();
-                        s.config.monitor = cfg.clone();
-                        s.monitor_state.borrow_mut().config = cfg.clone();
-                        s.save_config();
-                        if let Some(ref mwin) = s.monitor_win {
-                            sync_monitor_window(mwin, &cfg);
+            Arc::clone(&hook_flags),
+            Box::new(move |act| {
+                let Some(mon_action_shared) = mon_action_weak.upgrade() else {
+                    return;
+                };
+                match act {
+                    MonitorHostAction::ConfigChanged(cfg) => {
+                        {
+                            let mut s = mon_action_shared.borrow_mut();
+                            s.config.monitor = cfg.clone();
+                            s.monitor_state.borrow_mut().config = cfg;
+                            s.save_config();
+                            s.pending_tasks.push_back(AsyncUiTask::SyncMonitorWindow);
+                        }
+                        post_app_msg(settings_hwnd_for_mon, WM_AITIY_DRAIN_TASKS);
+                        unsafe {
+                            let _ = InvalidateRect(Some(settings_hwnd_for_mon), None, false);
                         }
                     }
-                    unsafe {
-                        let _ = InvalidateRect(Some(settings_hwnd_for_mon), None, false);
+                    MonitorHostAction::OpenMonitorTab => {
+                        if let Ok(mut s) = mon_action_shared.try_borrow_mut() {
+                            s.pending_tasks.push_back(AsyncUiTask::OpenMonitorTab);
+                        }
+                        post_app_msg(settings_hwnd_for_mon, WM_AITIY_DRAIN_TASKS);
                     }
-                }
-                MonitorHostAction::OpenMonitorTab => {
-                    if let Ok(mut s) = mon_action_shared.try_borrow_mut() {
-                        s.pending_tasks.push_back(AsyncUiTask::OpenMonitorTab);
-                    }
-                    post_app_msg(settings_hwnd_for_mon, WM_AITIY_DRAIN_TASKS);
                 }
             }),
         ) {
@@ -5107,5 +5200,33 @@ fn main() {
         let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_RACK);
         let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_MONITOR);
     }
+    // Explicitly remove tray icon (while settings_win.hwnd() is still valid!) and release all
+    // child windows & servers cleanly before process exit so no ghost tray icon or handles remain.
+    let cleanup = {
+        let mut s = shared.borrow_mut();
+        let tray = s.tray.take();
+        let rack_win = s.rack_win.take();
+        let monitor_win = s.monitor_win.take();
+        let remote_viewer = s.remote_viewer.take();
+        let remote_server = s.remote_server.take();
+        let active_shot = s.active_screenshot.take();
+        let active_long = s.active_long_screenshot.take();
+        let active_prev = s.active_long_preview.take();
+        let active_sel = s.active_selection.take();
+        let pins = std::mem::take(&mut s.pins);
+        (
+            tray,
+            rack_win,
+            monitor_win,
+            remote_viewer,
+            remote_server,
+            active_shot,
+            active_long,
+            active_prev,
+            active_sel,
+            pins,
+        )
+    };
+    drop(cleanup);
     info!("Aitiy-RS exited cleanly");
 }
