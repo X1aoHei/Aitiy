@@ -2,12 +2,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use aitiy_editor::{
-    sample_mosaic_cells, Annotation, AnnotationStack, AnnotationTool, MosaicCell,
+    sample_mosaic_cells, Annotation, AnnotationStack, AnnotationTool, MosaicCell, TextAnnotStyle,
 };
-use aitiy_platform_win32::{copy_bgra_to_clipboard, draw_text_onto_bgra, get_clipboard_text};
+use aitiy_platform_win32::{copy_bgra_to_clipboard, get_clipboard_text};
 use aitiy_screenshot::{ScreenshotImage, ScrollDirection};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use zui_backend_win32::{D2DCanvas, Win32Window, WindowDelegate};
@@ -17,6 +18,12 @@ use zui_core::{
 };
 use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle, WindowConfig};
 use zui_widgets::{Button, IconKind};
+
+use crate::text_tool_ui::{
+    active_text_hit_rects_approx, apply_smart_stroke_contrast, bake_styled_text_win32,
+    build_text_subbar, handle_text_subbar_click, paint_active_text_box, paint_text_subbar,
+    text_subbar_tooltip, ActiveTextEdit, TextSubBarRects, TEXT_SUBBAR_H, TEXT_SUBBAR_W,
+};
 
 pub enum LongPreviewAction {
     Copied(ScreenshotImage),
@@ -61,7 +68,8 @@ pub struct LongPreviewDelegate {
     erasing: bool,
     erase_before: Option<Vec<Annotation>>,
     erase_changed: bool,
-    editing_text: Option<(Point, String)>,
+    editing_text: Option<ActiveTextEdit>,
+    text_style: TextAnnotStyle,
     annotations: AnnotationStack,
 
     cursor_pos: Option<Point>,
@@ -144,6 +152,7 @@ impl LongPreviewDelegate {
             erase_before: None,
             erase_changed: false,
             editing_text: None,
+            text_style: TextAnnotStyle::default(),
             annotations: AnnotationStack::default(),
             cursor_pos: None,
             hovered_tip: None,
@@ -230,6 +239,7 @@ impl LongPreviewDelegate {
             false,
         )?;
         win.bring_to_topmost();
+        win.set_timer(92, 260);
         unsafe {
             let _ = SetForegroundWindow(win.hwnd());
         }
@@ -352,14 +362,29 @@ impl LongPreviewDelegate {
         Rect::new(0.0, 0.0, self.image.width as f32, self.image.height as f32)
     }
 
+    fn text_subbar_rects(&self, l: &PreviewLayout, size: Size) -> TextSubBarRects {
+        let ax = (size.width - TEXT_SUBBAR_W) * 0.5;
+        let ay = (l.footer.y - TEXT_SUBBAR_H - 8.0).max(l.header.bottom() + 8.0);
+        build_text_subbar(ax, ay, size)
+    }
+
+    fn effective_img_text_style(&self) -> TextAnnotStyle {
+        let mut st = self.text_style;
+        // Scale logical font size & stroke width into image-pixel coordinates for crisp zoom parity
+        st.font_size = (st.font_size / self.zoom).clamp(12.0, 96.0);
+        st.stroke_width = (st.stroke_width / self.zoom).clamp(1.2, 10.0);
+        st
+    }
+
     fn commit_active_text(&mut self) {
-        if let Some((pos, text)) = self.editing_text.take() {
-            if !text.trim().is_empty() {
+        if let Some(edit) = self.editing_text.take() {
+            if !edit.text.trim().is_empty() {
+                let st = self.effective_img_text_style();
                 self.annotations.push(Annotation::Text {
-                    pos,
-                    text,
+                    pos: edit.pos,
+                    text: edit.text,
                     color: self.stroke_color,
-                    font_size: (19.0 / self.zoom).clamp(14.0, 42.0),
+                    style: st,
                 });
             }
         }
@@ -368,11 +393,11 @@ impl LongPreviewDelegate {
     fn bake_final_image(&mut self) -> ScreenshotImage {
         self.commit_active_text();
         let mut out = self.image.clone();
-        self.annotations.bake_into_bgra_with_text_raster(
+        self.annotations.bake_into_bgra_with_styled_text_raster(
             &mut out,
             Point::ZERO,
             1.0,
-            draw_text_onto_bgra,
+            bake_styled_text_win32,
         );
         out
     }
@@ -456,6 +481,12 @@ impl LongPreviewDelegate {
 
     fn finalize_active_drag(&mut self) -> bool {
         let mut changed = false;
+        if let Some(ref mut edit) = self.editing_text {
+            if edit.dragging {
+                edit.dragging = false;
+                changed = true;
+            }
+        }
         if self.panning {
             self.panning = false;
             changed = true;
@@ -612,60 +643,10 @@ impl WindowDelegate for LongPreviewDelegate {
             preview.paint_transformed(canvas, origin, scale);
         }
 
-        // Live inline text editor box (exact WYSIWYG font size matching committed text)
-        if let Some((img_pos, ref text)) = self.editing_text {
-            let sp = Point::new(origin.x + img_pos.x * scale, origin.y + img_pos.y * scale);
-            let display = if text.is_empty() {
-                "|".to_string()
-            } else {
-                format!("{text}|")
-            };
-            let img_fs = (19.0 / self.zoom).clamp(14.0, 42.0);
-            let fs = (img_fs * scale).clamp(11.0, 64.0);
-            let style = TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: fs,
-                weight: FontWeight::SemiBold,
-                color: self.stroke_color,
-                align: TextAlign::Leading,
-                top_aligned: true,
-                ..Default::default()
-            };
-            let measured = canvas.measure_text(&display, 460.0, &style);
-            let box_w = (measured.width + 18.0).clamp(120.0, 480.0);
-            let box_h = (measured.height + 12.0).max(32.0);
-            let box_rect = Rect::new(sp.x - 6.0, sp.y - 4.0, box_w, box_h);
-            canvas.fill_rounded_rect(
-                box_rect,
-                CornerRadius::uniform(5.0),
-                Color::from_hex(0x0F172A).with_alpha(0.80),
-            );
-            canvas.stroke_rounded_rect(
-                box_rect,
-                CornerRadius::uniform(5.0),
-                Color::from_hex(0x38BDF8),
-                1.4,
-            );
-            if text.is_empty() {
-                canvas.draw_text(
-                    "输入文字 (Enter 确认)",
-                    Rect::new(sp.x, sp.y, box_w - 10.0, box_h - 6.0),
-                    &TextStyle {
-                        font_family: "Microsoft YaHei UI".into(),
-                        font_size: 13.0,
-                        color: Color::from_hex(0x94A3B8),
-                        align: TextAlign::Leading,
-                        top_aligned: true,
-                        ..Default::default()
-                    },
-                );
-            } else {
-                canvas.draw_text(
-                    &display,
-                    Rect::new(sp.x, sp.y, box_w - 8.0, box_h + 20.0),
-                    &style,
-                );
-            }
+        // Live SnowAir-style transparent WYSIWYG inline text editor
+        if let Some(ref edit) = self.editing_text {
+            let eff = self.effective_img_text_style();
+            paint_active_text_box(canvas, edit, &eff, self.stroke_color, origin, scale);
         }
 
         // Live brush / ghost cursor inside viewport
@@ -812,9 +793,28 @@ impl WindowDelegate for LongPreviewDelegate {
         self.btn_copy.paint_at(canvas, l.copy);
         self.btn_save.paint_at(canvas, l.save);
 
-        // Hover tooltip above bottom tool icons
+        // SnowAir-style floating Text Typography Sub-Bar when Text tool is active
+        let sub_bar_opt = if self.tool == AnnotationTool::Text {
+            let sb = self.text_subbar_rects(&l, size);
+            paint_text_subbar(
+                canvas,
+                &sb,
+                &self.text_style,
+                self.stroke_color,
+                self.cursor_pos,
+            );
+            Some(sb)
+        } else {
+            None
+        };
+
+        // Hover tooltip above bottom tool icons / text sub-bar
         if let Some(cp) = self.cursor_pos {
-            if let Some((anchor, tip_text)) = self.hovered_tip_item(&l, cp) {
+            let sub_tip = sub_bar_opt
+                .as_ref()
+                .and_then(|sb| text_subbar_tooltip(sb, cp).map(|t| (sb.bar, t)));
+            let main_tip = self.hovered_tip_item(&l, cp);
+            if let Some((anchor, tip_text)) = sub_tip.or(main_tip) {
                 let tip_style = TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 11.5,
@@ -826,7 +826,7 @@ impl WindowDelegate for LongPreviewDelegate {
                 let measured = canvas.measure_text(tip_text, 260.0, &tip_style);
                 let tip_w = (measured.width + 20.0).max(68.0);
                 let tip_h = 26.0;
-                let tip_x = (anchor.x + (anchor.width - tip_w) * 0.5)
+                let tip_x = (cp.x - tip_w * 0.5)
                     .clamp(8.0, (size.width - tip_w - 8.0).max(8.0));
                 let tip_y = (anchor.y - tip_h - 6.0).max(8.0);
                 let tip_rect = Rect::new(tip_x, tip_y, tip_w, tip_h);
@@ -890,17 +890,19 @@ impl WindowDelegate for LongPreviewDelegate {
 
         // Inline text typing via WM_CHAR & IME composition (supports English + Chinese IME!)
         if let Event::Char(c) = event {
-            if let Some((_, ref mut buf)) = self.editing_text {
+            if let Some(ref mut edit) = self.editing_text {
                 if !c.ch.is_control() {
-                    buf.push(c.ch);
+                    edit.text.push(c.ch);
+                    edit.touch_caret();
                     return EventResponse::HANDLED;
                 }
             }
         }
         if let Event::Composition(comp) = event {
             if comp.committed && !comp.text.is_empty() {
-                if let Some((_, ref mut buf)) = self.editing_text {
-                    buf.push_str(&comp.text);
+                if let Some(ref mut edit) = self.editing_text {
+                    edit.text.push_str(&comp.text);
+                    edit.touch_caret();
                     return EventResponse::HANDLED;
                 }
             }
@@ -922,8 +924,9 @@ impl WindowDelegate for LongPreviewDelegate {
                                 (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
                             };
                             if shift {
-                                if let Some((_, ref mut buf)) = self.editing_text {
-                                    buf.push('\n');
+                                if let Some(ref mut edit) = self.editing_text {
+                                    edit.text.push('\n');
+                                    edit.touch_caret();
                                 }
                             } else {
                                 self.commit_active_text();
@@ -931,12 +934,13 @@ impl WindowDelegate for LongPreviewDelegate {
                             return EventResponse::HANDLED;
                         }
                         0x08 => {
-                            if let Some((_, ref mut buf)) = self.editing_text {
+                            if let Some(ref mut edit) = self.editing_text {
                                 if ctrl {
-                                    buf.clear();
+                                    edit.text.clear();
                                 } else {
-                                    buf.pop();
+                                    edit.text.pop();
                                 }
+                                edit.touch_caret();
                             }
                             return EventResponse::HANDLED;
                         }
@@ -944,8 +948,9 @@ impl WindowDelegate for LongPreviewDelegate {
                             if let Ok(Some(clip)) = get_clipboard_text() {
                                 let clean: String = clip.chars().filter(|c| *c != '\r').take(500).collect();
                                 if !clean.is_empty() {
-                                    if let Some((_, ref mut buf)) = self.editing_text {
-                                        buf.push_str(&clean);
+                                    if let Some(ref mut edit) = self.editing_text {
+                                        edit.text.push_str(&clean);
+                                        edit.touch_caret();
                                     }
                                 }
                             }
@@ -972,7 +977,10 @@ impl WindowDelegate for LongPreviewDelegate {
 
         // While actively drawing/erasing/panning, let MouseMove / MouseUp finish the stroke cleanly
         // even if the cursor crossed over the header or footer toolbar!
-        let active_drag = self.panning || self.drawing_ann || self.erasing;
+        let active_drag = self.panning
+            || self.drawing_ann
+            || self.erasing
+            || self.editing_text.as_ref().is_some_and(|e| e.dragging);
 
         // Header buttons (never blocked by annotation state)
         if !active_drag {
@@ -1012,6 +1020,38 @@ impl WindowDelegate for LongPreviewDelegate {
                 self.zoom = (self.zoom * 1.18).clamp(0.15, 2.5);
                 self.clamp_scroll(l.viewport);
                 return EventResponse::HANDLED;
+            }
+        }
+
+        // SnowAir Text Typography Sub-Bar interaction (floating above footer)
+        if !active_drag && self.tool == AnnotationTool::Text {
+            let sb = self.text_subbar_rects(&l, size);
+            if let Event::Mouse(m) = event {
+                if matches!(m.kind, MouseEventKind::Move) && sb.bar.contains(m.position) {
+                    ctx.push_command(WindowCommand::SetCursor(CursorIcon::Pointer));
+                    return EventResponse::HANDLED;
+                }
+                if matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+                    && handle_text_subbar_click(
+                        &sb,
+                        m.position,
+                        &mut self.text_style,
+                        &mut self.stroke_color,
+                    )
+                {
+                    if let Some(ref mut edit) = self.editing_text {
+                        edit.touch_caret();
+                    }
+                    return EventResponse::HANDLED;
+                }
+                if sb.bar.contains(m.position)
+                    && !matches!(m.kind, MouseEventKind::Up(MouseButton::Right))
+                {
+                    return EventResponse {
+                        handled: true,
+                        needs_repaint: repaint,
+                    };
+                }
             }
         }
 
@@ -1093,6 +1133,7 @@ impl WindowDelegate for LongPreviewDelegate {
                     for (dot_rect, col) in l.color_dots.iter().zip(palette.iter()) {
                         if dot_rect.contains(m.position) {
                             self.stroke_color = *col;
+                            apply_smart_stroke_contrast(self.stroke_color, &mut self.text_style);
                             return EventResponse::HANDLED;
                         }
                     }
@@ -1134,13 +1175,23 @@ impl WindowDelegate for LongPreviewDelegate {
             }
         }
 
-        // Mouse wheel scroll & Ctrl+Wheel zoom inside viewport
+        // Mouse wheel scroll, Ctrl+Wheel zoom, & Alt+Wheel text size inside viewport
         if let Event::Wheel(w) = event {
             if l.viewport.contains(w.position) {
                 let ctrl =
                     unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
                 let shift =
                     unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                let alt = unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+                if alt && self.tool == AnnotationTool::Text {
+                    let step = if self.text_style.font_size >= 28.0 { 4.0 } else { 2.0 };
+                    if w.delta_y > 0.0 {
+                        self.text_style.font_size = (self.text_style.font_size + step).clamp(12.0, 72.0);
+                    } else if w.delta_y < 0.0 {
+                        self.text_style.font_size = (self.text_style.font_size - step).clamp(12.0, 72.0);
+                    }
+                    return EventResponse::HANDLED;
+                }
                 if ctrl {
                     let factor = if w.delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
                     self.zoom = (self.zoom * factor).clamp(0.15, 2.5);
@@ -1208,8 +1259,40 @@ impl WindowDelegate for LongPreviewDelegate {
                         if img_bounds.contains(img_pt) {
                             match self.tool {
                                 AnnotationTool::Text => {
+                                    let (origin, scale) = self.img_transform(l.viewport);
+                                    let eff = self.effective_img_text_style();
+                                    if let Some(ref mut edit) = self.editing_text {
+                                        let (frame, drag_tab) = active_text_hit_rects_approx(
+                                            edit,
+                                            &eff,
+                                            origin,
+                                            scale,
+                                        );
+                                        if drag_tab.contains(m.position) {
+                                            edit.dragging = true;
+                                            edit.drag_offset = Point::new(
+                                                img_pt.x - edit.pos.x,
+                                                img_pt.y - edit.pos.y,
+                                            );
+                                            return EventResponse::HANDLED;
+                                        }
+                                        if frame.contains(m.position) {
+                                            edit.touch_caret();
+                                            return EventResponse::HANDLED;
+                                        }
+                                    }
                                     self.commit_active_text();
-                                    self.editing_text = Some((img_pt, String::new()));
+                                    if let Some((pos, text, col, mut st)) =
+                                        self.annotations.take_text_at(img_pt)
+                                    {
+                                        self.stroke_color = col;
+                                        st.font_size = (st.font_size * self.zoom).clamp(12.0, 72.0);
+                                        st.stroke_width = (st.stroke_width * self.zoom).clamp(1.2, 6.0);
+                                        self.text_style = st;
+                                        self.editing_text = Some(ActiveTextEdit::from_existing(pos, text));
+                                    } else {
+                                        self.editing_text = Some(ActiveTextEdit::new(img_pt));
+                                    }
                                     return EventResponse::HANDLED;
                                 }
                                 AnnotationTool::StepNumber => {
@@ -1260,6 +1343,16 @@ impl WindowDelegate for LongPreviewDelegate {
                     }
                 }
                 MouseEventKind::Move => {
+                    if self.editing_text.as_ref().is_some_and(|e| e.dragging) {
+                        let img_pt = self.screen_to_img(l.viewport, m.position);
+                        if let Some(ref mut edit) = self.editing_text {
+                            edit.pos = Point::new(
+                                img_pt.x - edit.drag_offset.x,
+                                img_pt.y - edit.drag_offset.y,
+                            );
+                        }
+                        return EventResponse::HANDLED;
+                    }
                     if self.panning {
                         let dx = (m.position.x - self.pan_last.x) / self.zoom;
                         let dy = (m.position.y - self.pan_last.y) / self.zoom;
@@ -1298,6 +1391,13 @@ impl WindowDelegate for LongPreviewDelegate {
                     }
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
+                    if let Some(ref mut edit) = self.editing_text {
+                        if edit.dragging {
+                            edit.dragging = false;
+                            edit.touch_caret();
+                            return EventResponse::HANDLED;
+                        }
+                    }
                     if self.finalize_active_drag() {
                         return EventResponse::HANDLED;
                     }
@@ -1310,6 +1410,10 @@ impl WindowDelegate for LongPreviewDelegate {
             handled: repaint,
             needs_repaint: repaint,
         }
+    }
+
+    fn on_timer(&mut self, _hwnd: HWND, timer_id: usize) -> bool {
+        timer_id == 92 && self.editing_text.is_some()
     }
 
     fn on_close_requested(&mut self) -> bool {

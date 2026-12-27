@@ -63,7 +63,7 @@ pub use sys_monitor::{
     format_gb_pair, format_net_speed, HardwareSnapshot, SystemMonitorSampler,
 };
 #[cfg(windows)]
-pub use text_raster::draw_text_onto_bgra;
+pub use text_raster::{draw_styled_text_onto_bgra, draw_text_onto_bgra};
 #[cfg(windows)]
 pub use tray::{
     show_monitor_context_menu, show_rack_context_menu, show_tray_context_menu, MonitorMenuCommand,

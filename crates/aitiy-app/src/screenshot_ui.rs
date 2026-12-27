@@ -3,11 +3,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aitiy_editor::{
-    sample_mosaic_cells, Annotation, AnnotationStack, AnnotationTool, MosaicCell,
+    sample_mosaic_cells, Annotation, AnnotationStack, AnnotationTool, MosaicCell, TextAnnotStyle,
 };
 use aitiy_platform_win32::{
-    copy_bgra_to_clipboard, draw_text_onto_bgra, hit_test_window_chain, AsyncUiaScanner,
-    DetectedWindow, WindowHitChain, WM_AITIY_UIA_UPDATED,
+    copy_bgra_to_clipboard, hit_test_window_chain, AsyncUiaScanner, DetectedWindow, WindowHitChain,
+    WM_AITIY_UIA_UPDATED,
+};
+use crate::text_tool_ui::{
+    active_text_hit_rects_approx, apply_smart_stroke_contrast, bake_styled_text_win32,
+    build_text_subbar, handle_text_subbar_click, paint_active_text_box, paint_text_subbar,
+    text_subbar_tooltip, ActiveTextEdit, TextSubBarRects, TEXT_SUBBAR_H,
 };
 use aitiy_screenshot::{ScreenshotImage, ScrollDirection};
 use windows::Win32::Foundation::HWND;
@@ -60,7 +65,8 @@ pub struct ScreenshotOverlayDelegate {
     erasing: bool,
     erase_before: Option<Vec<Annotation>>,
     erase_changed: bool,
-    editing_text: Option<(Point, String)>,
+    editing_text: Option<ActiveTextEdit>,
+    text_style: TextAnnotStyle,
     annotations: AnnotationStack,
     stroke_color: Color,
     last_dpi: f32,
@@ -128,6 +134,7 @@ impl ScreenshotOverlayDelegate {
             erase_before: None,
             erase_changed: false,
             editing_text: None,
+            text_style: TextAnnotStyle::default(),
             annotations: AnnotationStack::default(),
             stroke_color: Color::from_hex(0xEF4444),
             last_dpi: 1.0,
@@ -331,14 +338,23 @@ impl ScreenshotOverlayDelegate {
         items.into_iter().find(|(r, _)| r.contains(pt))
     }
 
+    fn text_subbar_rects(&self, tb: &ToolbarRects, viewport: Size) -> TextSubBarRects {
+        let sub_y = if tb.bar.bottom() + 6.0 + TEXT_SUBBAR_H <= viewport.height - 6.0 {
+            tb.bar.bottom() + 6.0
+        } else {
+            (tb.bar.y - TEXT_SUBBAR_H - 6.0).max(8.0)
+        };
+        build_text_subbar(tb.bar.x, sub_y, viewport)
+    }
+
     fn commit_active_text(&mut self) {
-        if let Some((pos, text)) = self.editing_text.take() {
-            if !text.trim().is_empty() {
+        if let Some(edit) = self.editing_text.take() {
+            if !edit.text.trim().is_empty() {
                 self.annotations.push(Annotation::Text {
-                    pos,
-                    text,
+                    pos: edit.pos,
+                    text: edit.text,
                     color: self.stroke_color,
-                    font_size: 17.0,
+                    style: self.text_style,
                 });
             }
         }
@@ -363,11 +379,11 @@ impl ScreenshotOverlayDelegate {
         }
         let local_phys = Rect::new(x0, y0, x1 - x0, y1 - y0);
         let mut cropped = self.frozen.crop(local_phys)?;
-        self.annotations.bake_into_bgra_with_text_raster(
+        self.annotations.bake_into_bgra_with_styled_text_raster(
             &mut cropped,
             Point::new(sel.x, sel.y),
             self.last_dpi,
-            draw_text_onto_bgra,
+            bake_styled_text_win32,
         );
         // Guarantee exact integer pixel match between `cropped.(width, height)` and `screen_phys_rect`!
         let screen_phys = Rect::new(
@@ -659,56 +675,15 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             if let Some(preview) = self.current_preview_annotation() {
                 preview.paint(canvas);
             }
-            if let Some((pos, ref text)) = self.editing_text {
-                let display = if text.is_empty() {
-                    "|".to_string()
-                } else {
-                    format!("{text}|")
-                };
-                let style = TextStyle {
-                    font_family: "Microsoft YaHei UI".into(),
-                    font_size: 17.0,
-                    weight: FontWeight::SemiBold,
-                    color: self.stroke_color,
-                    align: TextAlign::Leading,
-                    top_aligned: true,
-                    ..Default::default()
-                };
-                let measured = canvas.measure_text(&display, 460.0, &style);
-                let box_w = (measured.width + 18.0).clamp(110.0, 480.0);
-                let box_h = (measured.height + 12.0).max(30.0);
-                let box_rect = Rect::new(pos.x - 6.0, pos.y - 4.0, box_w, box_h);
-                canvas.fill_rounded_rect(
-                    box_rect,
-                    CornerRadius::uniform(5.0),
-                    Color::from_hex(0x0F172A).with_alpha(0.76),
+            if let Some(ref edit) = self.editing_text {
+                paint_active_text_box(
+                    canvas,
+                    edit,
+                    &self.text_style,
+                    self.stroke_color,
+                    Point::ZERO,
+                    1.0,
                 );
-                canvas.stroke_rounded_rect(
-                    box_rect,
-                    CornerRadius::uniform(5.0),
-                    Color::from_hex(0x38BDF8),
-                    1.4,
-                );
-                if text.is_empty() {
-                    canvas.draw_text(
-                        "输入文字 (Enter 确认)",
-                        Rect::new(pos.x, pos.y, box_w - 10.0, box_h - 6.0),
-                        &TextStyle {
-                            font_family: "Microsoft YaHei UI".into(),
-                            font_size: 13.0,
-                            color: Color::from_hex(0x94A3B8),
-                            align: TextAlign::Leading,
-                            top_aligned: true,
-                            ..Default::default()
-                        },
-                    );
-                } else {
-                    canvas.draw_text(
-                        &display,
-                        Rect::new(pos.x, pos.y, box_w - 8.0, box_h + 20.0),
-                        &style,
-                    );
-                }
             }
             // Live cursor brush ring for Mosaic / Eraser / StepNumber inside selection
             if !self.selecting {
@@ -866,9 +841,28 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                 self.btn_save.paint_at(canvas, tb.save);
                 self.btn_cancel.paint_at(canvas, tb.cancel);
 
+                // SnowAir-style floating Text Typography Sub-Bar when Text tool is active
+                let sub_bar_opt = if self.tool == AnnotationTool::Text {
+                    let sb = self.text_subbar_rects(&tb, size);
+                    paint_text_subbar(
+                        canvas,
+                        &sb,
+                        &self.text_style,
+                        self.stroke_color,
+                        self.cursor_pos,
+                    );
+                    Some(sb)
+                } else {
+                    None
+                };
+
                 // Floating hover tooltip pill describing the hovered icon button
                 if let Some(cp) = self.cursor_pos {
-                    if let Some((anchor, tip_text)) = self.hovered_toolbar_item(&tb, cp) {
+                    let sub_tip = sub_bar_opt
+                        .as_ref()
+                        .and_then(|sb| text_subbar_tooltip(sb, cp).map(|t| (sb.bar, t)));
+                    let main_tip = self.hovered_toolbar_item(&tb, cp);
+                    if let Some((anchor, tip_text)) = sub_tip.or(main_tip) {
                         let tip_style = TextStyle {
                             font_family: "Microsoft YaHei UI".into(),
                             font_size: 11.5,
@@ -880,12 +874,16 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                         let measured = canvas.measure_text(tip_text, 260.0, &tip_style);
                         let tip_w = (measured.width + 20.0).max(68.0);
                         let tip_h = 26.0;
-                        let tip_x = (anchor.x + (anchor.width - tip_w) * 0.5)
+                        let tip_x = (cp.x - tip_w * 0.5)
                             .clamp(6.0, (size.width - tip_w - 6.0).max(6.0));
-                        let tip_y = if tb.bar.bottom() + 8.0 + tip_h <= size.height {
-                            tb.bar.bottom() + 8.0
+                        let tip_y = if anchor.bottom() + 8.0 + tip_h <= size.height
+                            && sub_bar_opt
+                                .as_ref()
+                                .is_none_or(|sb| anchor.y == sb.bar.y || sb.bar.y < tb.bar.y)
+                        {
+                            anchor.bottom() + 8.0
                         } else {
-                            (tb.bar.y - 8.0 - tip_h).max(6.0)
+                            (anchor.y - 8.0 - tip_h).max(6.0)
                         };
                         let tip_rect = Rect::new(tip_x, tip_y, tip_w, tip_h);
                         canvas.fill_rounded_rect(
@@ -1066,24 +1064,35 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
 
         // Inline text typing via WM_CHAR & IME composition (supports English + Chinese IME!)
         if let Event::Char(c) = event {
-            if let Some((_, ref mut buf)) = self.editing_text {
+            if let Some(ref mut edit) = self.editing_text {
                 if !c.ch.is_control() {
-                    buf.push(c.ch);
+                    edit.text.push(c.ch);
+                    edit.touch_caret();
                     return EventResponse::HANDLED;
                 }
             }
         }
         if let Event::Composition(comp) = event {
             if comp.committed && !comp.text.is_empty() {
-                if let Some((_, ref mut buf)) = self.editing_text {
-                    buf.push_str(&comp.text);
+                if let Some(ref mut edit) = self.editing_text {
+                    edit.text.push_str(&comp.text);
+                    edit.touch_caret();
                     return EventResponse::HANDLED;
                 }
             }
         }
 
-        // Mouse wheel cycles nested sub-region -> parent panel -> full window while hovering!
+        // Mouse wheel: cycles window sub-region before selection, OR adjusts font size in Text tool!
         if let Event::Wheel(w) = event {
+            if self.selection.is_some() && self.tool == AnnotationTool::Text {
+                let step = if self.text_style.font_size >= 28.0 { 4.0 } else { 2.0 };
+                if w.delta_y > 0.0 {
+                    self.text_style.font_size = (self.text_style.font_size + step).clamp(12.0, 72.0);
+                } else if w.delta_y < 0.0 {
+                    self.text_style.font_size = (self.text_style.font_size - step).clamp(12.0, 72.0);
+                }
+                return EventResponse::HANDLED;
+            }
             if self.selection.is_none() && !self.selecting {
                 if let Some(cp) = self.cursor_pos {
                     if let Some((_, _, chain, cur_idx)) =
@@ -1118,8 +1127,9 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                                 (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
                             };
                             if shift {
-                                if let Some((_, ref mut buf)) = self.editing_text {
-                                    buf.push('\n');
+                                if let Some(ref mut edit) = self.editing_text {
+                                    edit.text.push('\n');
+                                    edit.touch_caret();
                                 }
                             } else {
                                 self.commit_active_text();
@@ -1127,12 +1137,13 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                             return EventResponse::HANDLED;
                         }
                         0x08 => {
-                            if let Some((_, ref mut buf)) = self.editing_text {
+                            if let Some(ref mut edit) = self.editing_text {
                                 if ctrl {
-                                    buf.clear();
+                                    edit.text.clear();
                                 } else {
-                                    buf.pop();
+                                    edit.text.pop();
                                 }
+                                edit.touch_caret();
                             }
                             return EventResponse::HANDLED;
                         }
@@ -1140,8 +1151,9 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                             if let Ok(Some(clip)) = aitiy_platform_win32::get_clipboard_text() {
                                 let clean: String = clip.chars().filter(|c| *c != '\r').take(500).collect();
                                 if !clean.is_empty() {
-                                    if let Some((_, ref mut buf)) = self.editing_text {
-                                        buf.push_str(&clean);
+                                    if let Some(ref mut edit) = self.editing_text {
+                                        edit.text.push_str(&clean);
+                                        edit.touch_caret();
                                     }
                                 }
                             }
@@ -1195,17 +1207,53 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                 && sel.height >= 10.0
             {
                 let tb = self.toolbar_rects(sel, size);
+                let sub_bar_opt = if self.tool == AnnotationTool::Text {
+                    Some(self.text_subbar_rects(&tb, size))
+                } else {
+                    None
+                };
                 if let Event::Mouse(m) = event {
                     if matches!(m.kind, MouseEventKind::Move) {
-                        let next_tip = self
-                            .hovered_toolbar_item(&tb, m.position)
-                            .map(|(_, txt)| txt);
+                        let sub_tip = sub_bar_opt
+                            .as_ref()
+                            .and_then(|sb| text_subbar_tooltip(sb, m.position));
+                        let next_tip = sub_tip.or_else(|| {
+                            self.hovered_toolbar_item(&tb, m.position)
+                                .map(|(_, txt)| txt)
+                        });
                         if next_tip != self.hovered_tip {
                             self.hovered_tip = next_tip;
                             repaint = true;
                         }
-                        if tb.color_dots.iter().any(|r| r.contains(m.position)) {
+                        if sub_bar_opt.as_ref().is_some_and(|sb| sb.bar.contains(m.position)) {
                             ctx.push_command(WindowCommand::SetCursor(CursorIcon::Pointer));
+                            repaint = true;
+                        } else if tb.color_dots.iter().any(|r| r.contains(m.position)) {
+                            ctx.push_command(WindowCommand::SetCursor(CursorIcon::Pointer));
+                        }
+                    } else if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        if let Some(ref sb) = sub_bar_opt {
+                            if handle_text_subbar_click(
+                                sb,
+                                m.position,
+                                &mut self.text_style,
+                                &mut self.stroke_color,
+                            ) {
+                                if let Some(ref mut edit) = self.editing_text {
+                                    edit.touch_caret();
+                                }
+                                return EventResponse::HANDLED;
+                            }
+                        }
+                    }
+                    if let Some(ref sb) = sub_bar_opt {
+                        if sb.bar.contains(m.position)
+                            && !matches!(m.kind, MouseEventKind::Up(MouseButton::Right))
+                        {
+                            return EventResponse {
+                                handled: true,
+                                needs_repaint: repaint,
+                            };
                         }
                     }
                 }
@@ -1283,6 +1331,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                         for (dot_rect, col) in tb.color_dots.iter().zip(palette.iter()) {
                             if dot_rect.contains(m.position) {
                                 self.stroke_color = *col;
+                                apply_smart_stroke_contrast(self.stroke_color, &mut self.text_style);
                                 return EventResponse::HANDLED;
                             }
                         }
@@ -1443,8 +1492,38 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                         if self.tool != AnnotationTool::None && sel.contains(m.position) {
                             match self.tool {
                                 AnnotationTool::Text => {
+                                    // 1. Dragging the active text box via its handle or clicking inside it
+                                    if let Some(ref mut edit) = self.editing_text {
+                                        let (frame, drag_tab) = active_text_hit_rects_approx(
+                                            edit,
+                                            &self.text_style,
+                                            Point::ZERO,
+                                            1.0,
+                                        );
+                                        if drag_tab.contains(m.position) {
+                                            edit.dragging = true;
+                                            edit.drag_offset = Point::new(
+                                                m.position.x - edit.pos.x,
+                                                m.position.y - edit.pos.y,
+                                            );
+                                            return EventResponse::HANDLED;
+                                        }
+                                        if frame.contains(m.position) {
+                                            edit.touch_caret();
+                                            return EventResponse::HANDLED;
+                                        }
+                                    }
+                                    // 2. Commit current text, then either re-open existing text under cursor or start a new box!
                                     self.commit_active_text();
-                                    self.editing_text = Some((m.position, String::new()));
+                                    if let Some((pos, text, col, st)) =
+                                        self.annotations.take_text_at(m.position)
+                                    {
+                                        self.stroke_color = col;
+                                        self.text_style = st;
+                                        self.editing_text = Some(ActiveTextEdit::from_existing(pos, text));
+                                    } else {
+                                        self.editing_text = Some(ActiveTextEdit::new(m.position));
+                                    }
                                     return EventResponse::HANDLED;
                                 }
                                 AnnotationTool::StepNumber => {
@@ -1509,6 +1588,15 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                     return EventResponse::HANDLED;
                 }
                 MouseEventKind::Move => {
+                    if let Some(ref mut edit) = self.editing_text {
+                        if edit.dragging {
+                            edit.pos = Point::new(
+                                m.position.x - edit.drag_offset.x,
+                                m.position.y - edit.drag_offset.y,
+                            );
+                            return EventResponse::HANDLED;
+                        }
+                    }
                     if self.selecting {
                         let moved = ((m.position.x - self.sel_start.x).powi(2)
                             + (m.position.y - self.sel_start.y).powi(2))
@@ -1545,6 +1633,13 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                     }
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
+                    if let Some(ref mut edit) = self.editing_text {
+                        if edit.dragging {
+                            edit.dragging = false;
+                            edit.touch_caret();
+                            return EventResponse::HANDLED;
+                        }
+                    }
                     if self.selecting {
                         self.selecting = false;
                         if let Some(win_rect) = self.click_candidate_window.take() {
@@ -1585,6 +1680,10 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             handled: repaint,
             needs_repaint: repaint,
         }
+    }
+
+    fn on_timer(&mut self, _hwnd: HWND, timer_id: usize) -> bool {
+        timer_id == 91 && self.editing_text.is_some()
     }
 
     fn on_custom_message(&mut self, hwnd: HWND, msg: u32, _wparam: usize, _lparam: isize) -> bool {

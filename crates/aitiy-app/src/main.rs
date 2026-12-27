@@ -10,6 +10,7 @@ mod rack_ui;
 mod remote_ui;
 mod screenshot_ui;
 mod selection_ui;
+mod text_tool_ui;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -823,6 +824,7 @@ fn launch_screenshot(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
     match Win32Window::create(cfg, Box::new(delegate), false) {
         Ok(win) => {
             uia_notify_hwnd.store(win.hwnd().0 as isize, Ordering::Release);
+            win.set_timer(91, 260);
             win.show();
             let mut s = shared.borrow_mut();
             s.virtual_rect = vr;

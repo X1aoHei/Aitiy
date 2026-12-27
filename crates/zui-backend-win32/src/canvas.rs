@@ -11,11 +11,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
@@ -71,6 +72,7 @@ impl<'a> D2DCanvas<'a> {
             family: style.font_family.clone(),
             size_bits: style.font_size.to_bits(),
             weight: weight_id,
+            italic: style.italic,
             align: align_id,
             top_aligned: style.top_aligned,
         };
@@ -85,13 +87,18 @@ impl<'a> D2DCanvas<'a> {
                 FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
             };
+            let font_style = if style.italic {
+                DWRITE_FONT_STYLE_ITALIC
+            } else {
+                DWRITE_FONT_STYLE_NORMAL
+            };
             unsafe {
                 let fmt = dwrite
                     .CreateTextFormat(
                         &family,
                         None,
                         weight,
-                        DWRITE_FONT_STYLE_NORMAL,
+                        font_style,
                         DWRITE_FONT_STRETCH_NORMAL,
                         style.font_size,
                         &locale,
@@ -389,28 +396,82 @@ impl CanvasBackend for D2DCanvas<'_> {
             return;
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return;
+        }
 
-        if let Some(outline) = style.outline {
-            if let Some(brush) = self.brush_with(outline.color) {
-                let d = outline.width.max(1.0);
-                for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
-                    let r = to_d2d_rect(Rect::new(
-                        bounds.x + dx,
-                        bounds.y + dy,
-                        bounds.width,
-                        bounds.height,
-                    ));
+        // Use IDWriteTextLayout when underline OR radial outline is active so glyph outlines
+        // and underlines render cleanly with zero notch artifacts (SnowAir-grade crisp stroke).
+        if style.underline || style.outline.is_some() {
+            let layout_opt = unsafe {
+                self.device.dwrite_factory.CreateTextLayout(
+                    &wide,
+                    &fmt,
+                    bounds.width.max(1.0),
+                    bounds.height.max(1.0),
+                )
+            }
+            .ok();
+
+            if let Some(layout) = layout_opt {
+                if style.underline {
                     unsafe {
-                        self.ctx.DrawText(
-                            &wide,
-                            &fmt,
-                            &r,
-                            brush,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                        let _ = layout.SetUnderline(
+                            true,
+                            DWRITE_TEXT_RANGE {
+                                startPosition: 0,
+                                length: wide.len() as u32,
+                            },
                         );
                     }
                 }
+                let opts = if style.top_aligned {
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP
+                } else {
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+                };
+
+                if let Some(outline) = style.outline {
+                    if let Some(brush) = self.brush_with(outline.color) {
+                        let d = outline.width.clamp(0.8, 12.0);
+                        // Smooth 16-angle outer ring (+ inner ring when stroke is thick)
+                        let rings: &[f32] = if d > 2.4 { &[d * 0.55, d] } else { &[d] };
+                        let steps: usize = if d > 2.0 { 16 } else { 12 };
+                        for &radius in rings {
+                            for i in 0..steps {
+                                let ang = (i as f32) * std::f32::consts::TAU / (steps as f32);
+                                let dx = ang.cos() * radius;
+                                let dy = ang.sin() * radius;
+                                unsafe {
+                                    self.ctx.DrawTextLayout(
+                                        Vector2 {
+                                            X: bounds.x + dx,
+                                            Y: bounds.y + dy,
+                                        },
+                                        &layout,
+                                        brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(brush) = self.brush_with(style.color) {
+                    unsafe {
+                        self.ctx.DrawTextLayout(
+                            Vector2 {
+                                X: bounds.x,
+                                Y: bounds.y,
+                            },
+                            &layout,
+                            brush,
+                            opts,
+                        );
+                    }
+                }
+                return;
             }
         }
 

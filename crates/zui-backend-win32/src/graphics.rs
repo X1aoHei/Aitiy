@@ -62,6 +62,7 @@ pub(crate) struct TextFormatKey {
     pub family: String,
     pub size_bits: u32,
     pub weight: u8,
+    pub italic: bool,
     pub align: u8,
     pub top_aligned: bool,
 }

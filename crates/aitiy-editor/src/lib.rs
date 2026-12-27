@@ -1,6 +1,6 @@
 use aitiy_screenshot::ScreenshotImage;
-use zui_core::{Color, Point, Rect};
-use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle};
+use zui_core::{Color, CornerRadius, Point, Rect};
+use zui_render::{CanvasBackend, FontWeight, TextAlign, TextOutline, TextStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AnnotationTool {
@@ -14,6 +14,95 @@ pub enum AnnotationTool {
     StepNumber,
     Mosaic,
     Eraser,
+}
+
+/// SnowAir-inspired rich typography & decoration settings for screenshot text annotations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextAnnotStyle {
+    pub font_size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    /// High-contrast outline stroke around text glyphs (SnowAir `tool.textStroke`).
+    pub stroke_enabled: bool,
+    pub stroke_color: Color,
+    pub stroke_width: f32,
+    /// Optional translucent rounded pill background behind the text.
+    pub fill_bg: bool,
+}
+
+impl Default for TextAnnotStyle {
+    fn default() -> Self {
+        Self {
+            font_size: 22.0,
+            bold: true,
+            italic: false,
+            underline: false,
+            stroke_enabled: true,
+            stroke_color: Color::WHITE,
+            stroke_width: 2.6,
+            fill_bg: false,
+        }
+    }
+}
+
+impl TextAnnotStyle {
+    /// Builds the matching `zui_render::TextStyle` at `scale` for Direct2D live rendering.
+    pub fn to_d2d_style(&self, color: Color, scale: f32) -> TextStyle {
+        let fs = (self.font_size * scale).clamp(8.0, 128.0);
+        let outline = if self.stroke_enabled && self.stroke_width > 0.2 {
+            Some(TextOutline {
+                color: self.stroke_color,
+                width: (self.stroke_width * scale).clamp(1.0, 12.0),
+            })
+        } else {
+            None
+        };
+        TextStyle {
+            font_family: "Microsoft YaHei".into(),
+            font_size: fs,
+            weight: if self.bold {
+                FontWeight::Bold
+            } else {
+                FontWeight::Regular
+            },
+            italic: self.italic,
+            underline: self.underline,
+            color,
+            align: TextAlign::Leading,
+            top_aligned: true,
+            outline,
+        }
+    }
+
+    /// Computes a crisp background pill color that contrasts cleanly with `text_color`.
+    pub fn pill_bg_color(text_color: Color) -> Color {
+        let luma = 0.299 * text_color.r + 0.587 * text_color.g + 0.114 * text_color.b;
+        if luma > 0.65 {
+            Color::from_hex(0x0F172A).with_alpha(0.84)
+        } else {
+            Color::from_hex(0xFFFFFF).with_alpha(0.90)
+        }
+    }
+}
+
+/// Parameters passed to the platform text rasterizer when baking annotations onto BGRA images.
+#[derive(Debug, Clone, Copy)]
+pub struct TextBakeParams<'a> {
+    pub text: &'a str,
+    pub x: i32,
+    pub y: i32,
+    pub max_w: i32,
+    pub max_h: i32,
+    pub font_px: i32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub centered: bool,
+    pub color: Color,
+    pub stroke: Option<(Color, f32)>,
+    pub bg_pill: Option<Color>,
+    pub shadow: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,7 +139,7 @@ pub enum Annotation {
         pos: Point,
         text: String,
         color: Color,
-        font_size: f32,
+        style: TextAnnotStyle,
     },
     StepNumber {
         center: Point,
@@ -221,42 +310,58 @@ impl Annotation {
                 pos,
                 text,
                 color,
-                font_size,
+                style,
             } => {
                 if text.is_empty() {
                     return;
                 }
                 let p = tx(*pos);
-                let fs = (*font_size * scale).clamp(8.0, 96.0);
-                let box_w = 520.0 * scale.max(0.5);
-                let box_h = 360.0 * scale.max(0.5);
-                // Crisp subtle dark shadow for readability on bright backgrounds
+                let box_w = 640.0 * scale.max(0.5);
+                let box_h = 480.0 * scale.max(0.5);
+                let d2d_style = style.to_d2d_style(*color, scale);
+
+                // Optional SnowAir-style translucent rounded pill backdrop
+                if style.fill_bg {
+                    let measured = canvas.measure_text(text, box_w, &d2d_style);
+                    let pad_x = (10.0 * scale).max(6.0);
+                    let pad_y = (5.0 * scale).max(4.0);
+                    let pill_r = Rect::new(
+                        p.x - pad_x,
+                        p.y - pad_y,
+                        (measured.width + pad_x * 2.0).max(24.0 * scale),
+                        (measured.height + pad_y * 2.0).max(20.0 * scale),
+                    );
+                    let rad = (7.0 * scale).clamp(4.0, 14.0);
+                    let bg = TextAnnotStyle::pill_bg_color(*color);
+                    canvas.fill_rounded_rect(
+                        Rect::new(pill_r.x, pill_r.y + 2.0 * scale, pill_r.width, pill_r.height),
+                        CornerRadius::uniform(rad),
+                        Color::rgba(0.0, 0.0, 0.0, 0.24),
+                    );
+                    canvas.fill_rounded_rect(pill_r, CornerRadius::uniform(rad), bg);
+                    canvas.stroke_rounded_rect(
+                        pill_r,
+                        CornerRadius::uniform(rad),
+                        color.with_alpha(0.32),
+                        (1.0 * scale).max(0.8),
+                    );
+                }
+
+                // Soft grounded shadow beneath the stroked glyph so it floats cleanly on any backdrop
+                let shadow_offset = (1.5 * scale).clamp(1.0, 3.5);
+                let shadow_style = TextStyle {
+                    color: Color::rgba(0.0, 0.0, 0.0, if style.stroke_enabled { 0.28 } else { 0.45 }),
+                    outline: None,
+                    ..d2d_style.clone()
+                };
                 canvas.draw_text(
                     text,
-                    Rect::new(p.x + 1.0, p.y + 1.0, box_w, box_h),
-                    &TextStyle {
-                        font_family: "Microsoft YaHei UI".into(),
-                        font_size: fs,
-                        weight: FontWeight::SemiBold,
-                        color: Color::rgba(0.0, 0.0, 0.0, 0.55),
-                        align: TextAlign::Leading,
-                        top_aligned: true,
-                        ..Default::default()
-                    },
+                    Rect::new(p.x, p.y + shadow_offset, box_w, box_h),
+                    &shadow_style,
                 );
-                canvas.draw_text(
-                    text,
-                    Rect::new(p.x, p.y, box_w, box_h),
-                    &TextStyle {
-                        font_family: "Microsoft YaHei UI".into(),
-                        font_size: fs,
-                        weight: FontWeight::SemiBold,
-                        color: *color,
-                        align: TextAlign::Leading,
-                        top_aligned: true,
-                        ..Default::default()
-                    },
-                );
+
+                // Crisp stroked + styled foreground text
+                canvas.draw_text(text, Rect::new(p.x, p.y, box_w, box_h), &d2d_style);
             }
             Self::StepNumber {
                 center,
@@ -360,29 +465,16 @@ impl Annotation {
                 }
             }
             Self::Text {
-                pos,
-                text,
-                font_size,
-                ..
+                pos, text, style, ..
             } => {
-                let lines = text.lines().count().max(1) as f32;
-                let max_chars = text
-                    .lines()
-                    .map(|l| {
-                        l.chars()
-                            .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
-                            .sum::<f32>()
-                    })
-                    .fold(1.0f32, f32::max);
-                let w = (max_chars * *font_size).max(*font_size * 1.4);
-                let h = lines * (*font_size * 1.35);
-                let bounds = Rect::new(
-                    pos.x - radius,
-                    pos.y - radius,
-                    w + radius * 2.0,
-                    h + radius * 2.0,
+                let bounds = estimate_text_bounds(*pos, text, style);
+                let expanded = Rect::new(
+                    bounds.x - radius,
+                    bounds.y - radius,
+                    bounds.width + radius * 2.0,
+                    bounds.height + radius * 2.0,
                 );
-                bounds.contains(center)
+                expanded.contains(center)
             }
             Self::StepNumber {
                 center: sc, radius: sr, ..
@@ -464,6 +556,37 @@ impl AnnotationStack {
         changed
     }
 
+    /// Finds the top-most committed `Annotation::Text` under `pt`, removes it from the stack
+    /// (recording an undo snapshot), and returns `(pos, text, color, style)` so the caller can
+    /// re-edit, re-style, or drag it seamlessly like SnowAir.
+    pub fn take_text_at(&mut self, pt: Point) -> Option<(Point, String, Color, TextAnnotStyle)> {
+        let hit_idx = self.items.iter().enumerate().rev().find_map(|(i, item)| {
+            if let Annotation::Text {
+                pos, text, style, ..
+            } = item
+            {
+                let b = estimate_text_bounds(*pos, text, style);
+                let pad = 8.0;
+                let expanded = Rect::new(b.x - pad, b.y - pad, b.width + pad * 2.0, b.height + pad * 2.0);
+                if expanded.contains(pt) {
+                    return Some(i);
+                }
+            }
+            None
+        })?;
+        let before = self.items.clone();
+        self.record_snapshot(before);
+        match self.items.remove(hit_idx) {
+            Annotation::Text {
+                pos,
+                text,
+                color,
+                style,
+            } => Some((pos, text, color, style)),
+            _ => None,
+        }
+    }
+
     pub fn next_step_number(&self) -> u32 {
         self.items
             .iter()
@@ -519,32 +642,46 @@ impl AnnotationStack {
     }
 
     /// Rasterizes all annotations into the target BGRA image using a built-in ASCII/digit fallback
-    /// for text. On Windows, prefer `bake_into_bgra_with_text_raster` with `draw_text_onto_bgra`
-    /// for antialiased Chinese/Unicode font rendering.
+    /// for text. On Windows, prefer `bake_into_bgra_with_styled_text_raster` with
+    /// `draw_styled_text_onto_bgra` for antialiased Chinese/Unicode font + outline rendering.
     pub fn bake_into_bgra(
         &self,
         img: &mut ScreenshotImage,
         selection_logical_origin: Point,
         dpi_scale: f32,
     ) {
-        self.bake_into_bgra_with_text_raster(
+        self.bake_into_bgra_with_styled_text_raster(
             img,
             selection_logical_origin,
             dpi_scale,
-            fallback_draw_ascii_text,
+            |dst, req| {
+                fallback_draw_ascii_text(
+                    dst,
+                    req.text,
+                    req.x,
+                    req.y,
+                    req.max_w,
+                    req.max_h,
+                    req.font_px,
+                    req.bold,
+                    req.centered,
+                    req.color,
+                );
+            },
         );
     }
 
-    /// Rasterizes all annotations (including Mosaic, StepNumber, and Unicode Text via `draw_text`)
-    /// into `img` so Copy / Save / Pin preserve every edit accurately.
-    pub fn bake_into_bgra_with_text_raster<F>(
+    /// Rasterizes all annotations (including Mosaic, StepNumber, and SnowAir-styled Unicode Text
+    /// with bold/italic/underline, radial outline stroke, shadow, and optional pill background)
+    /// into `img` so Copy / Save / Pin preserve every edit with 1:1 fidelity.
+    pub fn bake_into_bgra_with_styled_text_raster<F>(
         &self,
         img: &mut ScreenshotImage,
         selection_logical_origin: Point,
         dpi_scale: f32,
         mut draw_text: F,
     ) where
-        F: FnMut(&mut ScreenshotImage, &str, i32, i32, i32, i32, i32, bool, bool, Color),
+        F: FnMut(&mut ScreenshotImage, &TextBakeParams<'_>),
     {
         let to_px = |p: Point| {
             (
@@ -672,31 +809,46 @@ impl AnnotationStack {
                     pos,
                     text,
                     color,
-                    font_size,
+                    style,
                 } => {
                     if text.is_empty() {
                         continue;
                     }
                     let (px, py) = to_px(*pos);
-                    let fpx = (*font_size * dpi_scale * 1.15).round().clamp(10.0, 180.0) as i32;
-                    let max_w = (540.0 * dpi_scale).round().max(120.0) as i32;
-                    let max_h = (400.0 * dpi_scale).round().max(80.0) as i32;
+                    let fpx = (style.font_size * dpi_scale * 1.12).round().clamp(10.0, 200.0) as i32;
+                    let max_w = (640.0 * dpi_scale).round().max(160.0) as i32;
+                    let max_h = (480.0 * dpi_scale).round().max(100.0) as i32;
                     let sx = px.round() as i32;
                     let sy = py.round() as i32;
-                    // Subtle dark shadow + primary colored text
+                    let stroke = if style.stroke_enabled && style.stroke_width > 0.2 {
+                        Some((style.stroke_color, (style.stroke_width * dpi_scale).clamp(1.0, 14.0)))
+                    } else {
+                        None
+                    };
+                    let bg_pill = if style.fill_bg {
+                        Some(TextAnnotStyle::pill_bg_color(*color))
+                    } else {
+                        None
+                    };
                     draw_text(
                         img,
-                        text,
-                        sx + 1,
-                        sy + 1,
-                        max_w,
-                        max_h,
-                        fpx,
-                        true,
-                        false,
-                        Color::rgba(0.0, 0.0, 0.0, 0.55),
+                        &TextBakeParams {
+                            text,
+                            x: sx,
+                            y: sy,
+                            max_w,
+                            max_h,
+                            font_px: fpx,
+                            bold: style.bold,
+                            italic: style.italic,
+                            underline: style.underline,
+                            centered: false,
+                            color: *color,
+                            stroke,
+                            bg_pill,
+                            shadow: true,
+                        },
                     );
-                    draw_text(img, text, sx, sy, max_w, max_h, fpx, true, false, *color);
                 }
                 Annotation::StepNumber {
                     center,
@@ -722,20 +874,43 @@ impl AnnotationStack {
                     };
                     draw_text(
                         img,
-                        &label,
-                        icx - r,
-                        icy - r,
-                        r * 2,
-                        r * 2,
-                        fpx,
-                        true,
-                        true,
-                        Color::WHITE,
+                        &TextBakeParams {
+                            text: &label,
+                            x: icx - r,
+                            y: icy - r,
+                            max_w: r * 2,
+                            max_h: r * 2,
+                            font_px: fpx,
+                            bold: true,
+                            italic: false,
+                            underline: false,
+                            centered: true,
+                            color: Color::WHITE,
+                            stroke: None,
+                            bg_pill: None,
+                            shadow: false,
+                        },
                     );
                 }
             }
         }
     }
+}
+
+pub fn estimate_text_bounds(pos: Point, text: &str, style: &TextAnnotStyle) -> Rect {
+    let lines = text.split('\n').count().max(1) as f32;
+    let max_chars = text
+        .split('\n')
+        .map(|l| {
+            l.chars()
+                .map(|c| if c.is_ascii() { 0.60 } else { 1.04 })
+                .sum::<f32>()
+        })
+        .fold(1.0f32, f32::max);
+    let w = (max_chars * style.font_size).max(style.font_size * 1.4);
+    let h = lines * (style.font_size * 1.38);
+    let pad = if style.fill_bg { 10.0 } else { style.stroke_width };
+    Rect::new(pos.x - pad, pos.y - pad * 0.5, w + pad * 2.0, h + pad)
 }
 
 fn dist_points(a: Point, b: Point) -> f32 {
@@ -959,7 +1134,10 @@ mod tests {
             pos: Point::new(4.0, 28.0),
             text: "Hello".into(),
             color: Color::from_hex(0x22C55E),
-            font_size: 12.0,
+            style: TextAnnotStyle {
+                font_size: 12.0,
+                ..Default::default()
+            },
         });
         assert_eq!(stack.items().len(), 3);
 
