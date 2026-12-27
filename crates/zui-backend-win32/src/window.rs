@@ -5,15 +5,17 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, UpdateWindow, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, LoadIconW,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, KillTimer, LoadCursorW, LoadIconW,
     LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
@@ -295,6 +297,9 @@ impl Win32Window {
                         };
                     let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
                 }
+                if !config.no_activate {
+                    force_foreground(hwnd);
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
 
@@ -360,7 +365,7 @@ impl Win32Window {
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             }
             if !self.no_activate {
-                let _ = SetForegroundWindow(self.hwnd);
+                force_foreground(self.hwnd);
             }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -827,6 +832,34 @@ fn cursor_is_outside_hwnd(hwnd: HWND) -> bool {
         }
         let in_rect = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
         !in_rect || WindowFromPoint(pt) != hwnd
+    }
+}
+
+/// Reliably activates `hwnd` and grants keyboard focus even when triggered from a background
+/// hotkey, mouse gesture, or tray menu where Windows foreground-lock would ignore plain
+/// `SetForegroundWindow`.
+unsafe fn force_foreground(hwnd: HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            let _ = SetFocus(Some(hwnd));
+            return;
+        }
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
     }
 }
 

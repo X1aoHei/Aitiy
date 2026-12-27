@@ -1,22 +1,26 @@
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use aitiy_platform::{PlatformError, WindowManager};
 use windows::core::{BOOL, HSTRING, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SystemParametersInfoW, GWL_EXSTYLE, LWA_ALPHA, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    SystemParametersInfoW, WindowFromPoint, GWL_EXSTYLE, LWA_ALPHA, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use zui_core::{Point, Rect};
 
@@ -260,6 +264,75 @@ pub fn is_point_on_own_window(pt: Point) -> bool {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut OwnHit as isize));
     }
     state.hit
+}
+
+fn is_current_process_elevated() -> bool {
+    static SELF_ELEVATED: OnceLock<bool> = OnceLock::new();
+    *SELF_ELEVATED.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut std::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    })
+}
+
+/// Returns `true` when the current process is non-elevated and the window directly under `pt`
+/// belongs to an elevated (Administrator / SYSTEM) process where UIPI would block `SendInput`
+/// right-click replay. Letting the OS deliver the physical right-click untouched prevents
+/// right-click failure over elevated windows.
+pub fn is_point_on_elevated_window(pt: Point) -> bool {
+    if is_current_process_elevated() {
+        return false;
+    }
+    unsafe {
+        let hwnd = WindowFromPoint(POINT {
+            x: pt.x.round() as i32,
+            y: pt.y.round() as i32,
+        });
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return false;
+        }
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
+        let mut token = HANDLE::default();
+        let elevated = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token).is_ok() {
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elev as *mut TOKEN_ELEVATION as *mut std::ffi::c_void),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && elev.TokenIsElevated != 0
+        } else {
+            // Non-elevated process cannot query token of an elevated/protected process.
+            true
+        };
+        let _ = CloseHandle(hproc);
+        elevated
+    }
 }
 
 /// Snapshot of a visible top-level window (and its distinct visible child sub-regions)

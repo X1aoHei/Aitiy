@@ -2,20 +2,17 @@ use std::cell::RefCell;
 
 use aitiy_platform::PlatformError;
 use tracing::info;
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, MSLLHOOKSTRUCT,
-    WH_MOUSE_LL, WM_CONTEXTMENU, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
 };
-
-const MK_RBUTTON: usize = 0x0002;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, MSLLHOOKSTRUCT, WH_MOUSE_LL,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+};
 use zui_core::Point;
 
-use crate::actions::resolve_scroll_targets;
-
-/// Magic dwExtraInfo tag reserved for identifying synthetic events.
-const AITIY_INJECTED_TAG: usize = 0x4149_5449; // "AITI"
+use crate::hook_thread::AITIY_INJECTED_TAG;
 
 #[derive(Debug, Clone, Copy)]
 pub enum MouseHookEvent {
@@ -71,36 +68,45 @@ impl Drop for Win32MouseHook {
     }
 }
 
-/// 100% asynchronous, non-blocking right-click replay using `PostMessageW`.
-/// NEVER calls `NtUserSendInput` (`SendInput` / `mouse_event`), so it is mathematically
-/// immune to Windows `win32k` `NtUserSendInput` kernel deadlocks!
-pub fn replay_right_click_at(screen_pt: Point) {
-    let sx = screen_pt.x.round() as i32;
-    let sy = screen_pt.y.round() as i32;
-    let chain = resolve_scroll_targets(sx, sy);
-    let Some(&target) = chain.targets.first() else {
-        return;
-    };
-
-    let mut client_pt = POINT { x: sx, y: sy };
-    unsafe {
-        let _ = ScreenToClient(target, &mut client_pt);
-    }
-    let client_lp = LPARAM(
-        (((client_pt.y as u16 as usize) << 16) | (client_pt.x as u16 as usize)) as isize,
-    );
-    let screen_lp = LPARAM((((sy as u16 as usize) << 16) | (sx as u16 as usize)) as isize);
-
-    unsafe {
-        let _ = PostMessageW(Some(target), WM_RBUTTONDOWN, WPARAM(MK_RBUTTON), client_lp);
-        let _ = PostMessageW(Some(target), WM_RBUTTONUP, WPARAM(0), client_lp);
-        let _ = PostMessageW(
-            Some(target),
-            WM_CONTEXTMENU,
-            WPARAM(target.0 as usize),
-            screen_lp,
-        );
-    }
+/// Replays a genuine OS-level right-click via `SendInput(INPUT_MOUSE)` on a detached thread,
+/// tagged with `AITIY_INJECTED_TAG` so `DedicatedHookThread` passes it straight through
+/// without ever re-capturing or blocking. Works universally across Win11 Explorer/WinUI 3,
+/// Chrome/Edge/Electron, Desktop, titlebars/non-client areas, and popup menus, while preserving
+/// live Shift/Ctrl/Alt modifier keys.
+pub fn replay_right_click_at(_screen_pt: Point) {
+    std::thread::spawn(move || {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_RIGHTDOWN,
+                        time: 0,
+                        dwExtraInfo: AITIY_INJECTED_TAG,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_RIGHTUP,
+                        time: 0,
+                        dwExtraInfo: AITIY_INJECTED_TAG,
+                    },
+                },
+            },
+        ];
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    });
 }
 
 unsafe extern "system" fn low_level_mouse_proc(

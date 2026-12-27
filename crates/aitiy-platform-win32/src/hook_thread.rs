@@ -16,7 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use zui_core::Point;
 
-use crate::window_mgr::{is_point_on_own_window, is_point_on_taskbar};
+use crate::window_mgr::{
+    is_point_on_elevated_window, is_point_on_own_window, is_point_on_taskbar,
+};
 
 pub const AITIY_INJECTED_TAG: usize = 0x4149_5449;
 /// Posted directly to the active Long Screenshot panel HWND when the global scroll toggle key is pressed.
@@ -25,6 +27,9 @@ pub const WM_AITIY_LONG_TOGGLE: u32 = WM_APP + 211;
 pub const WM_AITIY_LONG_CANCEL: u32 = WM_APP + 212;
 /// Posted directly to the active Long Screenshot panel HWND when the toggle key is rebound live.
 pub const WM_AITIY_LONG_KEY_REBOUND: u32 = WM_APP + 213;
+/// Posted directly to the active Screenshot overlay HWND when Esc is pressed globally,
+/// guaranteeing Esc exits screenshot mode even when Windows foreground-lock denied focus.
+pub const WM_AITIY_SCREENSHOT_ESC: u32 = WM_APP + 214;
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -50,6 +55,8 @@ pub struct HookSharedFlags {
     pub long_scroll_active: AtomicBool,
     /// Active Long Screenshot panel HWND (raw `isize`, 0 when inactive) for instant direct signaling.
     pub long_scroll_hwnd: AtomicIsize,
+    /// Active Screenshot overlay HWND (raw `isize`, 0 when inactive) for reliable global Esc exit.
+    pub screenshot_hwnd: AtomicIsize,
     /// Configurable Virtual-Key code for toggling Long Screenshot auto-scroll (default: `VK_SPACE = 0x20`).
     pub long_scroll_toggle_vk: AtomicU32,
     /// Edge-trigger guard so holding the toggle key doesn't spam rapid toggles.
@@ -80,6 +87,7 @@ impl Default for HookSharedFlags {
             rclick_cooldown_until_ms: AtomicU64::new(0),
             long_scroll_active: AtomicBool::new(false),
             long_scroll_hwnd: AtomicIsize::new(0),
+            screenshot_hwnd: AtomicIsize::new(0),
             long_scroll_toggle_vk: AtomicU32::new(0x20),
             long_scroll_key_held: AtomicBool::new(false),
             rebinding_scroll_key: AtomicBool::new(false),
@@ -258,13 +266,14 @@ unsafe extern "system" fn hook_thread_mouse_proc(
                             || now_epoch_ms() < ctx.flags.rclick_cooldown_until_ms.load(Ordering::Acquire)
                             || is_point_on_taskbar(pt)
                             || is_point_on_own_window(pt)
+                            || is_point_on_elevated_window(pt)
                             || (ctx.exclude_check)()
                         {
                             return false;
                         }
                         ctx.flags.right_button_captured.store(true, Ordering::Relaxed);
                         let _ = ctx.tx.send(HookInputMessage::RightDown(pt));
-                        notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
+                        notify_ui(ctx.notify_hwnd, ctx.notify_msg);
                         true
                     }
                     WM_MOUSEMOVE => {
@@ -283,7 +292,7 @@ unsafe extern "system" fn hook_thread_mouse_proc(
                             .swap(false, Ordering::Relaxed)
                         {
                             let _ = ctx.tx.send(HookInputMessage::RightUp(pt));
-                            notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
+                            notify_ui(ctx.notify_hwnd, ctx.notify_msg);
                             true
                         } else {
                             false
@@ -395,6 +404,14 @@ unsafe extern "system" fn hook_thread_kb_proc(
                         return !is_pure_modifier_vk(raw_vk);
                     }
                     return false;
+                }
+
+                // 2b. Global Esc cancel while Screenshot overlay is active (works even if
+                // Windows foreground-lock prevented SetForegroundWindow from granting focus!)
+                let shot_raw = ctx.flags.screenshot_hwnd.load(Ordering::Acquire);
+                if shot_raw != 0 && is_down && norm_vk == 0x1B {
+                    notify_ui(shot_raw, WM_AITIY_SCREENSHOT_ESC);
+                    return true;
                 }
 
                 // 3. Normal KeyEcho HUD tracking

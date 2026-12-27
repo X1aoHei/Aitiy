@@ -46,7 +46,7 @@ pub use clipboard::{
 #[cfg(windows)]
 pub use hook_thread::{
     DedicatedHookThread, HookInputMessage, HookSharedFlags, WM_AITIY_LONG_CANCEL,
-    WM_AITIY_LONG_KEY_REBOUND, WM_AITIY_LONG_TOGGLE,
+    WM_AITIY_LONG_KEY_REBOUND, WM_AITIY_LONG_TOGGLE, WM_AITIY_SCREENSHOT_ESC,
 };
 #[cfg(windows)]
 pub use instance::{trim_process_working_set, SingleInstanceGuard};
@@ -73,6 +73,7 @@ pub use tray::{
 pub use uia_probe::{AsyncUiaScanner, WM_AITIY_UIA_UPDATED};
 #[cfg(windows)]
 pub use window_mgr::{
-    enumerate_visible_windows, hit_test_window_chain, is_point_on_own_window, is_point_on_taskbar,
-    DetectedWindow, Win32WindowManager, WindowHitChain,
+    enumerate_visible_windows, hit_test_window_chain, is_point_on_elevated_window,
+    is_point_on_own_window, is_point_on_taskbar, DetectedWindow, Win32WindowManager,
+    WindowHitChain,
 };

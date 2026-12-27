@@ -7,7 +7,7 @@ use aitiy_editor::{
 };
 use aitiy_platform_win32::{
     copy_bgra_to_clipboard, hit_test_window_chain, AsyncUiaScanner, DetectedWindow, WindowHitChain,
-    WM_AITIY_UIA_UPDATED,
+    WM_AITIY_SCREENSHOT_ESC, WM_AITIY_UIA_UPDATED,
 };
 use crate::text_tool_ui::{
     active_text_hit_rects_approx, apply_smart_stroke_contrast, bake_styled_text_win32,
@@ -15,11 +15,12 @@ use crate::text_tool_ui::{
     paint_text_subbar, text_subbar_tooltip, ActiveTextEdit, TextSubBarRects, TEXT_SUBBAR_H,
 };
 use aitiy_screenshot::{ScreenshotImage, ScrollDirection};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
 };
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 use zui_backend_win32::{D2DCanvas, WindowDelegate};
 use zui_core::{
     Color, CornerRadius, CursorIcon, Event, EventCtx, EventResponse, MouseButton, MouseEventKind,
@@ -1748,6 +1749,20 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
         if msg == WM_AITIY_UIA_UPDATED {
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return true;
+        }
+        if msg == WM_AITIY_SCREENSHOT_ESC {
+            if self.editing_text.is_some() {
+                self.editing_text = None;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else {
+                self.cleanup_and_cancel();
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
             }
             return true;
         }

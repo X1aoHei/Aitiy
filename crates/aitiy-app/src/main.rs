@@ -225,6 +225,9 @@ impl SharedAppState {
         );
         let busy = self.screenshot_active || self.active_long_screenshot.is_some();
         self.hook_flags.overlay_busy.store(busy, Ordering::Relaxed);
+        if !self.screenshot_active {
+            self.hook_flags.screenshot_hwnd.store(0, Ordering::Release);
+        }
     }
 
     fn save_config(&self) {
@@ -882,12 +885,14 @@ fn launch_screenshot(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
 
     match Win32Window::create(cfg, Box::new(delegate), false) {
         Ok(win) => {
-            uia_notify_hwnd.store(win.hwnd().0 as isize, Ordering::Release);
+            let shot_raw = win.hwnd().0 as isize;
+            uia_notify_hwnd.store(shot_raw, Ordering::Release);
             win.set_timer(91, 260);
             win.show();
             let mut s = shared.borrow_mut();
             s.virtual_rect = vr;
             s.screenshot_active = true;
+            s.hook_flags.screenshot_hwnd.store(shot_raw, Ordering::Release);
             s.active_screenshot = Some(Rc::new(win));
             s.sync_hook_flags();
         }
@@ -2503,7 +2508,7 @@ impl SettingsWindowDelegate {
             Hide,
         }
         let mut gesture_op = GestureOverlayOp::None;
-        let mut replay_rclick_pt: Option<Point> = None;
+        let mut replay_rclicks: Vec<Point> = Vec::new();
         let mut actions_to_run: Vec<(Option<Point>, ActionId)> = Vec::new();
         let mut need_find_show = false;
         let mut need_find_paint = false;
@@ -2543,8 +2548,12 @@ impl SettingsWindowDelegate {
                     if s.recognizer.is_active() {
                         let start_pt = s.gesture_start_pt.take().or(Some(pt));
                         let was_triggered = s.recognizer.finish();
-                        if !was_triggered {
-                            replay_rclick_pt = Some(pt);
+                        let seq_empty = s.recognizer.sequence_code().is_empty();
+                        if !was_triggered || seq_empty {
+                            if was_triggered {
+                                gesture_op = GestureOverlayOp::Hide;
+                            }
+                            replay_rclicks.push(pt);
                         } else {
                             gesture_op = GestureOverlayOp::Hide;
                             let matched = s
@@ -2601,7 +2610,7 @@ impl SettingsWindowDelegate {
             GestureOverlayOp::Paint => self.gesture_win.paint_now(),
             GestureOverlayOp::None => {}
         }
-        if let Some(pt) = replay_rclick_pt {
+        for pt in replay_rclicks {
             replay_right_click_at(pt);
         }
         for (start_pt, act) in actions_to_run {
