@@ -2502,10 +2502,16 @@ impl SettingsWindowDelegate {
         }
         for (start_pt, act) in actions_to_run {
             match act {
-                ActionId::OpenSettings => unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                },
+                ActionId::OpenSettings => {
+                    if self.right_tab == RightTab::History {
+                        self.right_tab = RightTab::Gestures;
+                    }
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
                 ActionId::TogglePaused => {
                     let mut s = self.shared.borrow_mut();
                     s.config.paused = !s.config.paused;
@@ -2514,6 +2520,8 @@ impl SettingsWindowDelegate {
                     s.save_config();
                 }
                 ActionId::Screenshot => {
+                    // Let DWM finish clearing the gesture overlay before freezing the screen
+                    thread::sleep(Duration::from_millis(40));
                     launch_screenshot(Rc::clone(&self.shared), hwnd);
                 }
                 ActionId::ToggleRack => {

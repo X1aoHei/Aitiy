@@ -7,7 +7,7 @@ use aitiy_config::{
 use aitiy_gesture::GestureRecognizer;
 use aitiy_platform_win32::get_clipboard_text;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
 };
 use zui_backend_win32::D2DCanvas;
 use zui_core::{
@@ -2099,6 +2099,15 @@ pub fn handle_gestures_tab_event(
                     }
                     MouseEventKind::Move => {
                         if draft.drawing {
+                            if !is_vk_pressed(VK_LBUTTON.0) && !is_vk_pressed(VK_RBUTTON.0) {
+                                draft.drawing = false;
+                                let _ = draft.pad_recognizer.finish();
+                                let code = draft.pad_recognizer.sequence_code();
+                                if !code.is_empty() {
+                                    draft.sequence = code.chars().take(MAX_GESTURE_STEPS).collect();
+                                }
+                                return GestureTabOutcome::Repaint;
+                            }
                             let p = Point::new(
                                 m.position.x.clamp(ed.draw_pad.x + 6.0, ed.draw_pad.right() - 6.0),
                                 m.position.y.clamp(ed.draw_pad.y + 6.0, ed.draw_pad.bottom() - 6.0),
@@ -2124,7 +2133,20 @@ pub fn handle_gestures_tab_event(
                             return GestureTabOutcome::Repaint;
                         }
                     }
-                    MouseEventKind::Leave => {}
+                    MouseEventKind::Leave => {
+                        if draft.drawing
+                            && !is_vk_pressed(VK_LBUTTON.0)
+                            && !is_vk_pressed(VK_RBUTTON.0)
+                        {
+                            draft.drawing = false;
+                            let _ = draft.pad_recognizer.finish();
+                            let code = draft.pad_recognizer.sequence_code();
+                            if !code.is_empty() {
+                                draft.sequence = code.chars().take(MAX_GESTURE_STEPS).collect();
+                            }
+                            return GestureTabOutcome::Repaint;
+                        }
+                    }
                     _ => {}
                 }
             }

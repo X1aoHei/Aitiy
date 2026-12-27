@@ -70,6 +70,7 @@ pub struct LongPreviewDelegate {
     erase_changed: bool,
     editing_text: Option<ActiveTextEdit>,
     text_style: TextAnnotStyle,
+    last_caret_phase: bool,
     annotations: AnnotationStack,
 
     cursor_pos: Option<Point>,
@@ -153,6 +154,7 @@ impl LongPreviewDelegate {
             erase_changed: false,
             editing_text: None,
             text_style: TextAnnotStyle::default(),
+            last_caret_phase: false,
             annotations: AnnotationStack::default(),
             cursor_pos: None,
             hovered_tip: None,
@@ -646,7 +648,15 @@ impl WindowDelegate for LongPreviewDelegate {
         // Live SnowAir-style transparent WYSIWYG inline text editor
         if let Some(ref edit) = self.editing_text {
             let eff = self.effective_img_text_style();
-            paint_active_text_box(canvas, edit, &eff, self.stroke_color, origin, scale);
+            paint_active_text_box(
+                canvas,
+                edit,
+                &eff,
+                self.stroke_color,
+                origin,
+                scale,
+                l.viewport.y,
+            );
         }
 
         // Live brush / ghost cursor inside viewport
@@ -1256,31 +1266,36 @@ impl WindowDelegate for LongPreviewDelegate {
                             self.pan_last = m.position;
                             return EventResponse::HANDLED;
                         }
+                        // Check active text drag handle / frame BEFORE `img_bounds.contains` so handles
+                        // near the top/edge of the image are always draggable!
+                        if self.tool == AnnotationTool::Text {
+                            let (origin, scale) = self.img_transform(l.viewport);
+                            let eff = self.effective_img_text_style();
+                            if let Some(ref mut edit) = self.editing_text {
+                                let (frame, drag_tab) = active_text_hit_rects_approx(
+                                    edit,
+                                    &eff,
+                                    origin,
+                                    scale,
+                                    l.viewport.y,
+                                );
+                                if drag_tab.contains(m.position) {
+                                    edit.dragging = true;
+                                    edit.drag_offset = Point::new(
+                                        img_pt.x - edit.pos.x,
+                                        img_pt.y - edit.pos.y,
+                                    );
+                                    return EventResponse::HANDLED;
+                                }
+                                if frame.contains(m.position) {
+                                    edit.touch_caret();
+                                    return EventResponse::HANDLED;
+                                }
+                            }
+                        }
                         if img_bounds.contains(img_pt) {
                             match self.tool {
                                 AnnotationTool::Text => {
-                                    let (origin, scale) = self.img_transform(l.viewport);
-                                    let eff = self.effective_img_text_style();
-                                    if let Some(ref mut edit) = self.editing_text {
-                                        let (frame, drag_tab) = active_text_hit_rects_approx(
-                                            edit,
-                                            &eff,
-                                            origin,
-                                            scale,
-                                        );
-                                        if drag_tab.contains(m.position) {
-                                            edit.dragging = true;
-                                            edit.drag_offset = Point::new(
-                                                img_pt.x - edit.pos.x,
-                                                img_pt.y - edit.pos.y,
-                                            );
-                                            return EventResponse::HANDLED;
-                                        }
-                                        if frame.contains(m.position) {
-                                            edit.touch_caret();
-                                            return EventResponse::HANDLED;
-                                        }
-                                    }
                                     self.commit_active_text();
                                     if let Some((pos, text, col, mut st)) =
                                         self.annotations.take_text_at(img_pt)
@@ -1413,7 +1428,17 @@ impl WindowDelegate for LongPreviewDelegate {
     }
 
     fn on_timer(&mut self, _hwnd: HWND, timer_id: usize) -> bool {
-        timer_id == 92 && self.editing_text.is_some()
+        if timer_id != 92 {
+            return false;
+        }
+        if let Some(ref edit) = self.editing_text {
+            let phase = (edit.caret_epoch.elapsed().as_millis() / 530) % 2 == 0;
+            if phase != self.last_caret_phase {
+                self.last_caret_phase = phase;
+                return true;
+            }
+        }
+        false
     }
 
     fn on_close_requested(&mut self) -> bool {

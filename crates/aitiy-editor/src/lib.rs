@@ -815,7 +815,7 @@ impl AnnotationStack {
                         continue;
                     }
                     let (px, py) = to_px(*pos);
-                    let fpx = (style.font_size * dpi_scale * 1.12).round().clamp(10.0, 200.0) as i32;
+                    let fpx = (style.font_size * dpi_scale).round().clamp(10.0, 200.0) as i32;
                     let max_w = (640.0 * dpi_scale).round().max(160.0) as i32;
                     let max_h = (480.0 * dpi_scale).round().max(100.0) as i32;
                     let sx = px.round() as i32;

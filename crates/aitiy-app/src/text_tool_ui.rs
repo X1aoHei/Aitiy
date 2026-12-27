@@ -7,7 +7,7 @@ use zui_backend_win32::D2DCanvas;
 use zui_core::{Color, CornerRadius, Point, Rect, Size};
 use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle};
 
-pub const TEXT_SUBBAR_W: f32 = 588.0;
+pub const TEXT_SUBBAR_W: f32 = 562.0;
 pub const TEXT_SUBBAR_H: f32 = 38.0;
 
 pub const TEXT_PALETTE: [(u32, &'static str); 8] = [
@@ -467,7 +467,8 @@ fn stroke_width_label(w: f32) -> &'static str {
     STROKE_WIDTHS[stroke_width_index(w)].1
 }
 
-/// Computes the interactive screen-space box & top drag handle for an `ActiveTextEdit`.
+/// Computes the interactive screen-space box & drag handle for an `ActiveTextEdit`.
+/// Automatically flips `drag_tab` below the box when near `clip_top` so it is never clipped.
 pub fn active_text_screen_rects(
     canvas: &mut D2DCanvas<'_>,
     edit: &ActiveTextEdit,
@@ -475,6 +476,7 @@ pub fn active_text_screen_rects(
     text_color: Color,
     origin: Point,
     scale: f32,
+    clip_top: f32,
 ) -> (Rect, Rect) {
     let sp = Point::new(origin.x + edit.pos.x * scale, origin.y + edit.pos.y * scale);
     let d2d = style.to_d2d_style(text_color, scale);
@@ -501,7 +503,12 @@ pub fn active_text_screen_rects(
         tw + pad_x * 2.0,
         th + pad_y * 2.0,
     );
-    let drag_tab = Rect::new(frame.x, (frame.y - 20.0).max(2.0), 66.0, 18.0);
+    let drag_y = if frame.y - 20.0 >= clip_top + 2.0 {
+        frame.y - 20.0
+    } else {
+        frame.bottom() + 2.0
+    };
+    let drag_tab = Rect::new(frame.x, drag_y, 66.0, 18.0);
     (frame, drag_tab)
 }
 
@@ -511,6 +518,7 @@ pub fn active_text_hit_rects_approx(
     style: &TextAnnotStyle,
     origin: Point,
     scale: f32,
+    clip_top: f32,
 ) -> (Rect, Rect) {
     let sp = Point::new(origin.x + edit.pos.x * scale, origin.y + edit.pos.y * scale);
     let fs = (style.font_size * scale).clamp(8.0, 128.0);
@@ -537,14 +545,20 @@ pub fn active_text_hit_rects_approx(
         tw + pad_x * 2.0,
         th + pad_y * 2.0,
     );
-    let drag_tab = Rect::new(frame.x, (frame.y - 20.0).max(2.0), 66.0, 18.0);
+    let drag_y = if frame.y - 20.0 >= clip_top + 2.0 {
+        frame.y - 20.0
+    } else {
+        frame.bottom() + 2.0
+    };
+    let drag_tab = Rect::new(frame.x, drag_y, 66.0, 18.0);
     (frame, drag_tab)
 }
 
 /// Renders the SnowAir-style transparent live WYSIWYG text editor directly over the screenshot:
 /// - Shows real styled text (stroke + shadow + optional pill background) with NO opaque dark box!
-/// - Draws a crisp dashed/glowing sky-blue selection frame, 4 corner handles, top drag handle,
+/// - Draws a crisp dashed/glowing sky-blue selection frame, 4 corner handles, drag handle,
 ///   and a real 530ms blinking vertical caret!
+#[allow(clippy::too_many_arguments)]
 pub fn paint_active_text_box(
     canvas: &mut D2DCanvas<'_>,
     edit: &ActiveTextEdit,
@@ -552,12 +566,14 @@ pub fn paint_active_text_box(
     text_color: Color,
     origin: Point,
     scale: f32,
+    clip_top: f32,
 ) {
     let sp = Point::new(origin.x + edit.pos.x * scale, origin.y + edit.pos.y * scale);
     let d2d = style.to_d2d_style(text_color, scale);
     let max_w = 640.0 * scale.max(0.5);
     let max_h = 480.0 * scale.max(0.5);
-    let (frame, drag_tab) = active_text_screen_rects(canvas, edit, style, text_color, origin, scale);
+    let (frame, drag_tab) =
+        active_text_screen_rects(canvas, edit, style, text_color, origin, scale, clip_top);
 
     // 1. Optional SnowAir rounded pill backdrop (identical to final committed appearance!)
     if style.fill_bg {
@@ -654,7 +670,10 @@ pub fn paint_active_text_box(
 
     // 5. Real 530ms blinking vertical caret positioned precisely at the end of the last line
     if (edit.caret_epoch.elapsed().as_millis() / 530) % 2 == 0 {
-        let line_h = (d2d.font_size * 1.32).max(16.0);
+        let single_line_h = canvas
+            .measure_text("汉", max_w, &d2d)
+            .height
+            .max(d2d.font_size * 1.32);
         let (cx, cy) = if edit.text.is_empty() {
             (sp.x, sp.y + 1.0)
         } else {
@@ -665,23 +684,18 @@ pub fn paint_active_text_box(
             } else {
                 canvas.measure_text(last_line, max_w, &d2d).width
             };
-            let full_h = if lines.len() <= 1 {
-                0.0
-            } else {
-                let prefix = lines[..lines.len() - 1].join("\n");
-                canvas.measure_text(&prefix, max_w, &d2d).height
-            };
+            let full_h = (lines.len().saturating_sub(1) as f32) * single_line_h;
             (sp.x + last_w + 1.5, sp.y + full_h + 1.0)
         };
         canvas.draw_line(
             Point::new(cx, cy),
-            Point::new(cx, cy + line_h),
+            Point::new(cx, cy + single_line_h),
             Color::rgba(0.0, 0.0, 0.0, 0.65),
             3.2,
         );
         canvas.draw_line(
             Point::new(cx, cy),
-            Point::new(cx, cy + line_h),
+            Point::new(cx, cy + single_line_h),
             Color::WHITE,
             1.6,
         );

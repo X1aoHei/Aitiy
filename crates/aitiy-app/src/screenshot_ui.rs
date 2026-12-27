@@ -17,7 +17,9 @@ use crate::text_tool_ui::{
 use aitiy_screenshot::{ScreenshotImage, ScrollDirection};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
+};
 use zui_backend_win32::{D2DCanvas, WindowDelegate};
 use zui_core::{
     Color, CornerRadius, CursorIcon, Event, EventCtx, EventResponse, MouseButton, MouseEventKind,
@@ -67,6 +69,7 @@ pub struct ScreenshotOverlayDelegate {
     erase_changed: bool,
     editing_text: Option<ActiveTextEdit>,
     text_style: TextAnnotStyle,
+    last_caret_phase: bool,
     annotations: AnnotationStack,
     stroke_color: Color,
     last_dpi: f32,
@@ -135,6 +138,7 @@ impl ScreenshotOverlayDelegate {
             erase_changed: false,
             editing_text: None,
             text_style: TextAnnotStyle::default(),
+            last_caret_phase: false,
             annotations: AnnotationStack::default(),
             stroke_color: Color::from_hex(0xEF4444),
             last_dpi: 1.0,
@@ -683,6 +687,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                     self.stroke_color,
                     Point::ZERO,
                     1.0,
+                    sel.y,
                 );
             }
             // Live cursor brush ring for Mosaic / Eraser / StepNumber inside selection
@@ -1046,6 +1051,18 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
         if let Event::Mouse(m) = event {
             if matches!(m.kind, MouseEventKind::Move) {
                 self.cursor_pos = Some(m.position);
+                if self.editing_text.as_ref().is_some_and(|e| e.dragging) {
+                    let ldown = unsafe {
+                        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                    };
+                    if !ldown {
+                        if let Some(ref mut edit) = self.editing_text {
+                            edit.dragging = false;
+                            edit.touch_caret();
+                        }
+                        repaint = true;
+                    }
+                }
                 if self.selection.is_none() && !self.selecting {
                     let s = self.last_dpi.max(0.5);
                     let phys = Point::new(
@@ -1056,6 +1073,16 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                 }
             } else if matches!(m.kind, MouseEventKind::Leave) {
                 self.cursor_pos = None;
+                let ldown =
+                    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                if !ldown {
+                    if let Some(ref mut edit) = self.editing_text {
+                        if edit.dragging {
+                            edit.dragging = false;
+                            repaint = true;
+                        }
+                    }
+                }
                 if self.hovered_tip.take().is_some() {
                     repaint = true;
                 }
@@ -1203,6 +1230,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             if !self.selecting
                 && !self.drawing_ann
                 && !self.erasing
+                && !self.editing_text.as_ref().is_some_and(|e| e.dragging)
                 && sel.width >= 10.0
                 && sel.height >= 10.0
             {
@@ -1488,32 +1516,36 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                             }
                         }
                     }
+                    // Check active text box drag handle / frame BEFORE `sel.contains` so clicking
+                    // a handle near the selection border NEVER resets the selection or clears annotations!
                     if let Some(sel) = self.selection {
+                        if self.tool == AnnotationTool::Text {
+                            if let Some(ref mut edit) = self.editing_text {
+                                let (frame, drag_tab) = active_text_hit_rects_approx(
+                                    edit,
+                                    &self.text_style,
+                                    Point::ZERO,
+                                    1.0,
+                                    sel.y,
+                                );
+                                if drag_tab.contains(m.position) {
+                                    edit.dragging = true;
+                                    edit.drag_offset = Point::new(
+                                        m.position.x - edit.pos.x,
+                                        m.position.y - edit.pos.y,
+                                    );
+                                    return EventResponse::HANDLED;
+                                }
+                                if frame.contains(m.position) {
+                                    edit.touch_caret();
+                                    return EventResponse::HANDLED;
+                                }
+                            }
+                        }
                         if self.tool != AnnotationTool::None && sel.contains(m.position) {
                             match self.tool {
                                 AnnotationTool::Text => {
-                                    // 1. Dragging the active text box via its handle or clicking inside it
-                                    if let Some(ref mut edit) = self.editing_text {
-                                        let (frame, drag_tab) = active_text_hit_rects_approx(
-                                            edit,
-                                            &self.text_style,
-                                            Point::ZERO,
-                                            1.0,
-                                        );
-                                        if drag_tab.contains(m.position) {
-                                            edit.dragging = true;
-                                            edit.drag_offset = Point::new(
-                                                m.position.x - edit.pos.x,
-                                                m.position.y - edit.pos.y,
-                                            );
-                                            return EventResponse::HANDLED;
-                                        }
-                                        if frame.contains(m.position) {
-                                            edit.touch_caret();
-                                            return EventResponse::HANDLED;
-                                        }
-                                    }
-                                    // 2. Commit current text, then either re-open existing text under cursor or start a new box!
+                                    // Commit current text, then either re-open existing text under cursor or start a new box!
                                     self.commit_active_text();
                                     if let Some((pos, text, col, st)) =
                                         self.annotations.take_text_at(m.position)
@@ -1683,7 +1715,17 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
     }
 
     fn on_timer(&mut self, _hwnd: HWND, timer_id: usize) -> bool {
-        timer_id == 91 && self.editing_text.is_some()
+        if timer_id != 91 {
+            return false;
+        }
+        if let Some(ref edit) = self.editing_text {
+            let phase = (edit.caret_epoch.elapsed().as_millis() / 530) % 2 == 0;
+            if phase != self.last_caret_phase {
+                self.last_caret_phase = phase;
+                return true;
+            }
+        }
+        false
     }
 
     fn on_custom_message(&mut self, hwnd: HWND, msg: u32, _wparam: usize, _lparam: isize) -> bool {
