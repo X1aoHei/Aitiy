@@ -20,7 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
     GWLP_USERDATA, HICON, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS,
-    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LR_SHARED, MSG,
     SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, HWND_TOPMOST,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
@@ -887,6 +888,8 @@ fn apply_cursor(cursor: CursorIcon) {
         CursorIcon::Text => IDC_IBEAM,
         CursorIcon::Move => IDC_SIZEALL,
         CursorIcon::Crosshair => IDC_CROSS,
+        CursorIcon::ResizeEw => IDC_SIZEWE,
+        CursorIcon::ResizeNs => IDC_SIZENS,
     };
     unsafe {
         if let Ok(hcursor) = LoadCursorW(None, res) {

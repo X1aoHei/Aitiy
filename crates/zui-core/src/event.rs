@@ -71,6 +71,8 @@ pub enum CursorIcon {
     Text,
     Move,
     Crosshair,
+    ResizeEw,
+    ResizeNs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

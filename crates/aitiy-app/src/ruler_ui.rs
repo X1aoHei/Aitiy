@@ -77,7 +77,30 @@ fn monitor_work_area_for(hwnd: HWND, fallback: Rect) -> RECT {
     }
 }
 
+/// Computes anchored `(new_start, new_len)` along the major axis when resizing from
+/// `(old_start, old_len)` to `target_len`, keeping the `0`-tick fixed at its screen coordinate
+/// so lengthening/shortening ONLY changes the maximum tick.
+pub fn anchored_resize_span(
+    old_start: i32,
+    old_len: i32,
+    target_len: i32,
+    zero_origin: RulerZeroOrigin,
+    min_bound: i32,
+    max_bound: i32,
+) -> (i32, i32) {
+    let max_span = (max_bound - min_bound).max(RULER_MIN_LEN_PX as i32);
+    let len = target_len.clamp(RULER_MIN_LEN_PX as i32, max_span.min(RULER_MAX_LEN_PX as i32));
+    let raw_start = match zero_origin {
+        RulerZeroOrigin::Start | RulerZeroOrigin::Custom(_) => old_start,
+        RulerZeroOrigin::End => old_start + old_len - len,
+        RulerZeroOrigin::Center => old_start + (old_len - len) / 2,
+    };
+    let max_start = (max_bound - len).max(min_bound);
+    (raw_start.clamp(min_bound, max_start), len)
+}
+
 /// Synchronizes an active floating ruler window's physical size, position, and repaint.
+/// When length changes without an explicit position reset, anchors the 0-tick so only the max tick changes.
 /// Returns `Some((x, y))` if the window moved while clamping inside the monitor work area.
 pub fn sync_active_ruler_window(
     win: &Win32Window,
@@ -96,14 +119,50 @@ pub fn sync_active_ruler_window(
 
         let mut cur = RECT::default();
         let has_rect = GetWindowRect(hwnd, &mut cur).is_ok();
-        let target_x = cfg
-            .pos_x
-            .unwrap_or_else(|| if has_rect { cur.left } else { wa.left + (wa.right - wa.left - pw) / 2 });
-        let target_y = cfg
-            .pos_y
-            .unwrap_or_else(|| if has_rect { cur.top } else { wa.top + (wa.bottom - wa.top - ph) / 2 });
-        let nx = target_x.clamp(wa.left, max_x);
-        let ny = target_y.clamp(wa.top, max_y);
+        let (nx, ny) = if has_rect && cfg.pos_x.is_some() && cfg.pos_y.is_some() {
+            let cur_w = cur.right - cur.left;
+            let cur_h = cur.bottom - cur.top;
+            let same_orient = (cur_w >= cur_h && pw >= ph) || (cur_h > cur_w && ph > pw);
+            if same_orient && (cur_w != pw || cur_h != ph) {
+                match cfg.orientation {
+                    RulerOrientation::Horizontal => {
+                        let (ax, _) = anchored_resize_span(
+                            cur.left,
+                            cur_w,
+                            pw,
+                            cfg.zero_origin,
+                            wa.left,
+                            wa.right,
+                        );
+                        (ax, cur.top.clamp(wa.top, max_y))
+                    }
+                    RulerOrientation::Vertical => {
+                        let (ay, _) = anchored_resize_span(
+                            cur.top,
+                            cur_h,
+                            ph,
+                            cfg.zero_origin,
+                            wa.top,
+                            wa.bottom,
+                        );
+                        (cur.left.clamp(wa.left, max_x), ay)
+                    }
+                }
+            } else {
+                (
+                    cfg.pos_x.unwrap_or(cur.left).clamp(wa.left, max_x),
+                    cfg.pos_y.unwrap_or(cur.top).clamp(wa.top, max_y),
+                )
+            }
+        } else {
+            let target_x = cfg
+                .pos_x
+                .unwrap_or_else(|| wa.left + (wa.right - wa.left - pw) / 2);
+            let target_y = cfg
+                .pos_y
+                .unwrap_or_else(|| wa.top + (wa.bottom - wa.top - ph) / 2);
+            (target_x.clamp(wa.left, max_x), target_y.clamp(wa.top, max_y))
+        };
 
         let _ = SetWindowPos(
             hwnd,
@@ -132,6 +191,18 @@ struct ActiveResize {
     edge: ResizeEdge,
     start_cursor_phys: (i32, i32),
     start_rect: RECT,
+    start_zero_screen: i32,
+}
+
+fn edge_resizable(zero_origin: RulerZeroOrigin, edge: ResizeEdge) -> bool {
+    match zero_origin {
+        // 0 at Start -> only the End (max-tick) edge resizes
+        RulerZeroOrigin::Start => edge == ResizeEdge::End,
+        // 0 at End -> only the Start (max-tick) edge resizes
+        RulerZeroOrigin::End => edge == ResizeEdge::Start,
+        // 0 at Center or Custom -> either outer edge resizes while anchoring 0 in place
+        RulerZeroOrigin::Center | RulerZeroOrigin::Custom(_) => true,
+    }
 }
 
 struct RulerControlRects {
@@ -283,9 +354,42 @@ impl RulerWindowDelegate {
         let max_y = (wa.bottom - ph).max(wa.top);
         unsafe {
             let mut cur = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut cur);
-            let nx = cur.left.clamp(wa.left, max_x);
-            let ny = cur.top.clamp(wa.top, max_y);
+            let has_rect = GetWindowRect(hwnd, &mut cur).is_ok();
+            let (nx, ny) = if has_rect {
+                let cur_w = cur.right - cur.left;
+                let cur_h = cur.bottom - cur.top;
+                let same_orient = (cur_w >= cur_h && pw >= ph) || (cur_h > cur_w && ph > pw);
+                if same_orient {
+                    match cfg.orientation {
+                        RulerOrientation::Horizontal => {
+                            let (ax, _) = anchored_resize_span(
+                                cur.left,
+                                cur_w,
+                                pw,
+                                cfg.zero_origin,
+                                wa.left,
+                                wa.right,
+                            );
+                            (ax, cur.top.clamp(wa.top, max_y))
+                        }
+                        RulerOrientation::Vertical => {
+                            let (ay, _) = anchored_resize_span(
+                                cur.top,
+                                cur_h,
+                                ph,
+                                cfg.zero_origin,
+                                wa.top,
+                                wa.bottom,
+                            );
+                            (cur.left.clamp(wa.left, max_x), ay)
+                        }
+                    }
+                } else {
+                    (cur.left.clamp(wa.left, max_x), cur.top.clamp(wa.top, max_y))
+                }
+            } else {
+                (wa.left, wa.top)
+            };
             let _ = SetWindowPos(hwnd, None, nx, ny, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
             let mut st = self.state.borrow_mut();
             st.config.pos_x = Some(nx);
@@ -380,15 +484,15 @@ impl WindowDelegate for RulerWindowDelegate {
         match cfg.orientation {
             RulerOrientation::Horizontal => {
                 let total_px = (size.width * scale).round().max(1.0) as i32;
-                let zero_px = cfg.zero_origin.resolved_px(total_px);
-                let tick_step = if scale >= 1.5 { 1 } else { 2 };
+                let zero_px = cfg.zero_origin.resolved_px(total_px).min(total_px - 1);
 
                 // Draw precision 1:1 physical pixel ticks along both top and bottom edges
-                let mut px = 0i32;
-                while px < total_px {
-                    let delta = px - zero_px;
-                    let is_zero = delta == 0 || (zero_px == total_px && px == total_px - 1);
-                    let abs_d = delta.abs();
+                for px in 0..total_px {
+                    let abs_d = (px - zero_px).abs();
+                    if scale < 1.5 && abs_d % 2 != 0 && abs_d % 5 != 0 {
+                        continue;
+                    }
+                    let is_zero = abs_d == 0;
 
                     let (len_dip, col, sw) = if is_zero {
                         (22.0, zero_col, (px_unit * 1.5).max(px_unit))
@@ -419,12 +523,12 @@ impl WindowDelegate for RulerWindowDelegate {
                         sw,
                     );
 
-                    // Numeric labels at 0 and every 50px (always clear in upper label band y=19..33)
+                    // Numeric labels at 0 and every 50px (always non-negative distance from 0, no minus sign!)
                     if is_zero || abs_d % 50 == 0 {
                         let label = if is_zero {
                             "0".to_string()
                         } else {
-                            format!("{delta}")
+                            format!("{abs_d}")
                         };
                         let lbl_w = 42.0;
                         let lx = (x_dip - lbl_w * 0.5).clamp(4.0, (size.width - lbl_w - 4.0).max(4.0));
@@ -448,13 +552,10 @@ impl WindowDelegate for RulerWindowDelegate {
                             },
                         );
                     }
-
-                    px += tick_step;
                 }
 
                 // Subtle zero-origin full guide hairline
-                let zero_draw_px = zero_px.min(total_px - 1);
-                let zx = (zero_draw_px as f32 + 0.5) * px_unit;
+                let zx = (zero_px as f32 + 0.5) * px_unit;
                 canvas.draw_line(
                     Point::new(zx, 0.0),
                     Point::new(zx, size.height),
@@ -462,18 +563,23 @@ impl WindowDelegate for RulerWindowDelegate {
                     px_unit,
                 );
 
-                // Subtle resize grip dots at left & right edges
-                for gx in [4.5, size.width - 4.5] {
-                    for dy in [-6.0, 0.0, 6.0] {
-                        canvas.fill_circle(
-                            Point::new(gx, size.height * 0.5 + dy),
-                            1.1,
-                            text_col.with_alpha(0.35),
-                        );
+                // Subtle resize grip dots only on active resizable max-tick edge(s)
+                for (edge, gx) in [
+                    (ResizeEdge::Start, 4.5),
+                    (ResizeEdge::End, size.width - 4.5),
+                ] {
+                    if edge_resizable(cfg.zero_origin, edge) {
+                        for dy in [-6.0, 0.0, 6.0] {
+                            canvas.fill_circle(
+                                Point::new(gx, size.height * 0.5 + dy),
+                                1.2,
+                                text_col.with_alpha(0.42),
+                            );
+                        }
                     }
                 }
 
-                // Live 1px precision cursor indicator + readout badge
+                // Live 1px precision cursor indicator + non-negative readout badge
                 if let Some(cp) = self.cursor_pos {
                     let over_ctrl = ctrls.btn_orient.contains(cp)
                         || ctrls.btn_zero.contains(cp)
@@ -487,8 +593,7 @@ impl WindowDelegate for RulerWindowDelegate {
                             accent,
                             px_unit,
                         );
-                        let delta = hover_px - zero_px;
-                        let badge_txt = format_px_delta(delta);
+                        let badge_txt = format_px_distance((hover_px - zero_px).abs());
                         let bw = 62.0;
                         let bh = 18.0;
                         let bx = if hx + 8.0 + bw < size.width - 10.0 {
@@ -520,14 +625,14 @@ impl WindowDelegate for RulerWindowDelegate {
             }
             RulerOrientation::Vertical => {
                 let total_px = (size.height * scale).round().max(1.0) as i32;
-                let zero_px = cfg.zero_origin.resolved_px(total_px);
-                let tick_step = if scale >= 1.5 { 1 } else { 2 };
+                let zero_px = cfg.zero_origin.resolved_px(total_px).min(total_px - 1);
 
-                let mut px = 0i32;
-                while px < total_px {
-                    let delta = px - zero_px;
-                    let is_zero = delta == 0 || (zero_px == total_px && px == total_px - 1);
-                    let abs_d = delta.abs();
+                for px in 0..total_px {
+                    let abs_d = (px - zero_px).abs();
+                    if scale < 1.5 && abs_d % 2 != 0 && abs_d % 5 != 0 {
+                        continue;
+                    }
+                    let is_zero = abs_d == 0;
 
                     let (len_dip, col, sw) = if is_zero {
                         (20.0, zero_col, (px_unit * 1.5).max(px_unit))
@@ -563,7 +668,7 @@ impl WindowDelegate for RulerWindowDelegate {
                         let label = if is_zero {
                             "0".to_string()
                         } else {
-                            format!("{delta}")
+                            format!("{abs_d}")
                         };
                         let lbl_h = 14.0;
                         let ly = (y_dip - lbl_h * 0.5)
@@ -596,12 +701,9 @@ impl WindowDelegate for RulerWindowDelegate {
                             );
                         }
                     }
-
-                    px += tick_step;
                 }
 
-                let zero_draw_px = zero_px.min(total_px - 1);
-                let zy = (zero_draw_px as f32 + 0.5) * px_unit;
+                let zy = (zero_px as f32 + 0.5) * px_unit;
                 canvas.draw_line(
                     Point::new(0.0, zy),
                     Point::new(size.width, zy),
@@ -609,18 +711,23 @@ impl WindowDelegate for RulerWindowDelegate {
                     px_unit,
                 );
 
-                // Subtle resize grip dots at top & bottom edges
-                for gy in [4.5, size.height - 4.5] {
-                    for dx in [-6.0, 0.0, 6.0] {
-                        canvas.fill_circle(
-                            Point::new(size.width * 0.5 + dx, gy),
-                            1.1,
-                            text_col.with_alpha(0.35),
-                        );
+                // Subtle resize grip dots only on active resizable max-tick edge(s)
+                for (edge, gy) in [
+                    (ResizeEdge::Start, 4.5),
+                    (ResizeEdge::End, size.height - 4.5),
+                ] {
+                    if edge_resizable(cfg.zero_origin, edge) {
+                        for dx in [-6.0, 0.0, 6.0] {
+                            canvas.fill_circle(
+                                Point::new(size.width * 0.5 + dx, gy),
+                                1.2,
+                                text_col.with_alpha(0.42),
+                            );
+                        }
                     }
                 }
 
-                // Live 1px precision cursor indicator + readout badge
+                // Live 1px precision cursor indicator + non-negative readout badge
                 if let Some(cp) = self.cursor_pos {
                     let over_ctrl = ctrls.btn_orient.contains(cp)
                         || ctrls.btn_zero.contains(cp)
@@ -634,8 +741,7 @@ impl WindowDelegate for RulerWindowDelegate {
                             accent,
                             px_unit,
                         );
-                        let delta = hover_px - zero_px;
-                        let badge_txt = format_px_delta(delta);
+                        let badge_txt = format_px_distance((hover_px - zero_px).abs());
                         let bw = (size.width - 28.0).max(52.0);
                         let bh = 18.0;
                         let by = if hy + 6.0 + bh < size.height - 10.0 {
@@ -843,6 +949,7 @@ impl WindowDelegate for RulerWindowDelegate {
             Event::Mouse(m) => match m.kind {
                 MouseEventKind::Move => {
                     self.cursor_pos = Some(m.position);
+                    let zero_origin = self.state.borrow().config.zero_origin;
                     if let Some(ref ar) = self.resizing {
                         let hwnd = self.current_hwnd();
                         let mut pt = POINT::default();
@@ -861,8 +968,28 @@ impl WindowDelegate for RulerWindowDelegate {
                                 (wa.bottom - wa.top).clamp(min_l, RULER_MAX_LEN_PX as i32)
                             }
                         };
-                        let (nx, ny, nw, nh, new_len) = match (orient, ar.edge) {
-                            (RulerOrientation::Horizontal, ResizeEdge::End) => {
+                        let (nx, ny, nw, nh, new_len, next_custom_zero) = match (orient, zero_origin, ar.edge) {
+                            (RulerOrientation::Horizontal, RulerZeroOrigin::Center, edge) => {
+                                let center = ar.start_zero_screen;
+                                let old_half = (ar.start_rect.right - ar.start_rect.left) / 2;
+                                let delta_half = if edge == ResizeEdge::End { dx } else { -dx };
+                                let max_half = (center - wa.left).min(wa.right - center).min(max_l / 2);
+                                let half = (old_half + delta_half).clamp(min_l / 2, max_half.max(min_l / 2));
+                                let w = (half * 2).clamp(min_l, max_l);
+                                let left = (center - w / 2).clamp(wa.left, (wa.right - w).max(wa.left));
+                                (left, ar.start_rect.top, w, ar.start_rect.bottom - ar.start_rect.top, w as u32, None)
+                            }
+                            (RulerOrientation::Vertical, RulerZeroOrigin::Center, edge) => {
+                                let center = ar.start_zero_screen;
+                                let old_half = (ar.start_rect.bottom - ar.start_rect.top) / 2;
+                                let delta_half = if edge == ResizeEdge::End { dy } else { -dy };
+                                let max_half = (center - wa.top).min(wa.bottom - center).min(max_l / 2);
+                                let half = (old_half + delta_half).clamp(min_l / 2, max_half.max(min_l / 2));
+                                let h = (half * 2).clamp(min_l, max_l);
+                                let top = (center - h / 2).clamp(wa.top, (wa.bottom - h).max(wa.top));
+                                (ar.start_rect.left, top, ar.start_rect.right - ar.start_rect.left, h, h as u32, None)
+                            }
+                            (RulerOrientation::Horizontal, _, ResizeEdge::End) => {
                                 let w = (ar.start_rect.right - ar.start_rect.left + dx)
                                     .clamp(min_l, max_l);
                                 (
@@ -871,21 +998,28 @@ impl WindowDelegate for RulerWindowDelegate {
                                     w,
                                     ar.start_rect.bottom - ar.start_rect.top,
                                     w as u32,
+                                    None,
                                 )
                             }
-                            (RulerOrientation::Horizontal, ResizeEdge::Start) => {
+                            (RulerOrientation::Horizontal, _, ResizeEdge::Start) => {
                                 let w = (ar.start_rect.right - ar.start_rect.left - dx)
                                     .clamp(min_l, max_l);
                                 let left = ar.start_rect.right - w;
+                                let cz = if matches!(zero_origin, RulerZeroOrigin::Custom(_)) {
+                                    Some((ar.start_zero_screen - left).clamp(0, w))
+                                } else {
+                                    None
+                                };
                                 (
                                     left,
                                     ar.start_rect.top,
                                     w,
                                     ar.start_rect.bottom - ar.start_rect.top,
                                     w as u32,
+                                    cz,
                                 )
                             }
-                            (RulerOrientation::Vertical, ResizeEdge::End) => {
+                            (RulerOrientation::Vertical, _, ResizeEdge::End) => {
                                 let h = (ar.start_rect.bottom - ar.start_rect.top + dy)
                                     .clamp(min_l, max_l);
                                 (
@@ -894,18 +1028,25 @@ impl WindowDelegate for RulerWindowDelegate {
                                     ar.start_rect.right - ar.start_rect.left,
                                     h,
                                     h as u32,
+                                    None,
                                 )
                             }
-                            (RulerOrientation::Vertical, ResizeEdge::Start) => {
+                            (RulerOrientation::Vertical, _, ResizeEdge::Start) => {
                                 let h = (ar.start_rect.bottom - ar.start_rect.top - dy)
                                     .clamp(min_l, max_l);
                                 let top = ar.start_rect.bottom - h;
+                                let cz = if matches!(zero_origin, RulerZeroOrigin::Custom(_)) {
+                                    Some((ar.start_zero_screen - top).clamp(0, h))
+                                } else {
+                                    None
+                                };
                                 (
                                     ar.start_rect.left,
                                     top,
                                     ar.start_rect.right - ar.start_rect.left,
                                     h,
                                     h as u32,
+                                    cz,
                                 )
                             }
                         };
@@ -925,21 +1066,30 @@ impl WindowDelegate for RulerWindowDelegate {
                             st.config.length_px = new_len;
                             st.config.pos_x = Some(nx);
                             st.config.pos_y = Some(ny);
+                            if let Some(cz) = next_custom_zero {
+                                st.config.zero_origin = RulerZeroOrigin::Custom(cz);
+                            }
                         }
                         return EventResponse::HANDLED;
                     }
 
+                    let on_start_resize = edge_resizable(zero_origin, ResizeEdge::Start)
+                        && ctrls.start_edge.contains(m.position);
+                    let on_end_resize = edge_resizable(zero_origin, ResizeEdge::End)
+                        && ctrls.end_edge.contains(m.position);
                     let cur = if ctrls.btn_orient.contains(m.position)
                         || ctrls.btn_zero.contains(m.position)
                         || ctrls.btn_close.contains(m.position)
                     {
                         CursorIcon::Pointer
-                    } else if ctrls.start_edge.contains(m.position)
-                        || ctrls.end_edge.contains(m.position)
-                    {
-                        CursorIcon::Crosshair
+                    } else if on_start_resize || on_end_resize {
+                        match orient {
+                            RulerOrientation::Horizontal => CursorIcon::ResizeEw,
+                            RulerOrientation::Vertical => CursorIcon::ResizeNs,
+                        }
                     } else {
-                        CursorIcon::Move
+                        // Dragging/moving cursor uses the sleek little hand (IDC_HAND)
+                        CursorIcon::Pointer
                     };
                     ctx.push_command(WindowCommand::SetCursor(cur));
                     return EventResponse::HANDLED;
@@ -972,9 +1122,13 @@ impl WindowDelegate for RulerWindowDelegate {
                         self.emit_config_changed();
                         return EventResponse::HANDLED;
                     }
-                    if ctrls.start_edge.contains(m.position) || ctrls.end_edge.contains(m.position)
-                    {
-                        let edge = if ctrls.start_edge.contains(m.position) {
+                    let zero_origin = self.state.borrow().config.zero_origin;
+                    let hit_start = edge_resizable(zero_origin, ResizeEdge::Start)
+                        && ctrls.start_edge.contains(m.position);
+                    let hit_end = edge_resizable(zero_origin, ResizeEdge::End)
+                        && ctrls.end_edge.contains(m.position);
+                    if hit_start || hit_end {
+                        let edge = if hit_start {
                             ResizeEdge::Start
                         } else {
                             ResizeEdge::End
@@ -986,10 +1140,20 @@ impl WindowDelegate for RulerWindowDelegate {
                             let _ = GetCursorPos(&mut pt);
                             let _ = GetWindowRect(hwnd, &mut rect);
                         }
+                        let total_l = match orient {
+                            RulerOrientation::Horizontal => rect.right - rect.left,
+                            RulerOrientation::Vertical => rect.bottom - rect.top,
+                        };
+                        let origin_start = match orient {
+                            RulerOrientation::Horizontal => rect.left,
+                            RulerOrientation::Vertical => rect.top,
+                        };
+                        let start_zero_screen = origin_start + zero_origin.resolved_px(total_l);
                         self.resizing = Some(ActiveResize {
                             edge,
                             start_cursor_phys: (pt.x, pt.y),
                             start_rect: rect,
+                            start_zero_screen,
                         });
                         return EventResponse::HANDLED;
                     }
@@ -1136,12 +1300,8 @@ impl WindowDelegate for RulerWindowDelegate {
     }
 }
 
-fn format_px_delta(delta: i32) -> String {
-    if delta > 0 {
-        format!("+{delta} px")
-    } else {
-        format!("{delta} px")
-    }
+fn format_px_distance(dist: i32) -> String {
+    format!("{} px", dist.abs())
 }
 
 fn rects_overlap(a: Rect, b: Rect) -> bool {
@@ -1440,7 +1600,7 @@ pub fn paint_ruler_settings(
         (
             matches!(cfg.zero_origin, RulerZeroOrigin::Center),
             "居中双向",
-            "−N · 0 · +N",
+            "N · 0 · N",
         ),
         (
             matches!(cfg.zero_origin, RulerZeroOrigin::End),
@@ -1681,9 +1841,26 @@ mod tests {
     }
 
     #[test]
-    fn format_delta_handles_positive_zero_negative() {
-        assert_eq!(format_px_delta(0), "0 px");
-        assert_eq!(format_px_delta(128), "+128 px");
-        assert_eq!(format_px_delta(-42), "-42 px");
+    fn format_distance_never_outputs_negative_sign() {
+        assert_eq!(format_px_distance(0), "0 px");
+        assert_eq!(format_px_distance(128), "128 px");
+        assert_eq!(format_px_distance(-42), "42 px");
+    }
+
+    #[test]
+    fn anchored_resize_keeps_zero_tick_fixed_on_screen() {
+        // Start=0 at x=200: growing 720 -> 900 keeps left=200 fixed (only max tick grows)
+        let (s1, l1) = anchored_resize_span(200, 720, 900, RulerZeroOrigin::Start, 0, 1920);
+        assert_eq!((s1, l1), (200, 900));
+
+        // End=0 at x=920 (200+720): growing 720 -> 900 shifts start to 20 so right=920 stays fixed!
+        let (s2, l2) = anchored_resize_span(200, 720, 900, RulerZeroOrigin::End, 0, 1920);
+        assert_eq!((s2, l2), (20, 900));
+        assert_eq!(s2 + l2, 920);
+
+        // Center=0 at x=560 (200+360): growing 720 -> 900 shifts start to 110 so center=560 stays fixed!
+        let (s3, l3) = anchored_resize_span(200, 720, 900, RulerZeroOrigin::Center, 0, 1920);
+        assert_eq!((s3, l3), (110, 900));
+        assert_eq!(s3 + l3 / 2, 560);
     }
 }
