@@ -374,11 +374,7 @@ pub fn paint_unified_history(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.2,
-                weight: if active {
-                    FontWeight::Regular
-                } else {
-                    FontWeight::Medium
-                },
+                weight: FontWeight::Regular,
                 color: if active {
                     pal.pill_active_fg
                 } else {

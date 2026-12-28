@@ -2325,6 +2325,7 @@ struct SettingsWindowDelegate {
     find_mouse_win: Rc<Win32Window>,
     self_hwnd: Rc<RefCell<HWND>>,
     right_tab: RightTab,
+    drawer_open: bool,
     gesture_tab: GestureTabState,
     last_caret_phase: bool,
     last_idle_trim: Instant,
@@ -2381,6 +2382,7 @@ impl SettingsWindowDelegate {
             find_mouse_win,
             self_hwnd,
             right_tab: RightTab::Gestures,
+            drawer_open: false,
             gesture_tab: GestureTabState::new(),
             last_caret_phase: false,
             last_idle_trim: Instant::now(),
@@ -2471,12 +2473,14 @@ impl SettingsWindowDelegate {
     fn layout_rects(&self, size: Size) -> SettingsRects {
         let pad = 20.0;
         let titlebar = Rect::new(0.0, 0.0, size.width, 54.0);
+        // Every titlebar control shares the exact vertical centerline y = 27.0
         let btn_close = Rect::new(size.width - 48.0, 13.0, 32.0, 28.0);
         let btn_min = Rect::new(size.width - 86.0, 13.0, 32.0, 28.0);
         let title_repo_pill = Rect::new(202.0, 16.0, 92.0, 22.0);
-        let title_mon_pill = Rect::new(btn_min.x - 320.0, 14.0, 304.0, 26.0);
+        let title_mon_pill = Rect::new(btn_min.x - 320.0, 15.0, 304.0, 24.0);
 
-        let left_card = Rect::new(pad, 62.0, 336.0, (size.height - 82.0).max(520.0));
+        // Slimmed-down left sidebar (276px) + spacious right workspace (786px)
+        let left_card = Rect::new(pad, 62.0, 276.0, (size.height - 82.0).max(520.0));
         let right_card = Rect::new(
             left_card.right() + 18.0,
             62.0,
@@ -2484,61 +2488,75 @@ impl SettingsWindowDelegate {
             (size.height - 82.0).max(520.0),
         );
 
-        let inner_pad = 18.0;
+        let inner_pad = 20.0;
         let btn_x = left_card.x + inner_pad;
         let btn_w = left_card.width - inner_pad * 2.0;
 
+        // 4 core service toggle rows (52px tall, 4px gap) — airy & uncrowded
         let sw_x = left_card.right() - inner_pad - 42.0;
-        let sw_gesture = Rect::new(sw_x, left_card.y + 48.0, 42.0, 22.0);
-        let sw_keyecho = Rect::new(sw_x, left_card.y + 90.0, 42.0, 22.0);
-        let pill_y = left_card.y + 124.0;
-        let keyecho_pos_pills = [
-            Rect::new(left_card.x + 84.0, pill_y, 74.0, 24.0),
-            Rect::new(left_card.x + 164.0, pill_y, 74.0, 24.0),
-            Rect::new(left_card.x + 244.0, pill_y, 74.0, 24.0),
-        ];
-        let sw_findmouse = Rect::new(sw_x, left_card.y + 166.0, 42.0, 22.0);
-        let sw_paused = Rect::new(sw_x, left_card.y + 208.0, 42.0, 22.0);
-        let sw_autostart = Rect::new(sw_x, left_card.y + 250.0, 42.0, 22.0);
+        let row_h = 52.0;
+        let row_step = 56.0;
+        let row_y0 = left_card.y + 48.0;
         let sw_rows = [
-            Rect::new(left_card.x + 10.0, left_card.y + 40.0, left_card.width - 20.0, 38.0),
-            Rect::new(left_card.x + 10.0, left_card.y + 82.0, left_card.width - 20.0, 38.0),
-            Rect::new(left_card.x + 10.0, left_card.y + 158.0, left_card.width - 20.0, 38.0),
-            Rect::new(left_card.x + 10.0, left_card.y + 200.0, left_card.width - 20.0, 38.0),
-            Rect::new(left_card.x + 10.0, left_card.y + 242.0, left_card.width - 20.0, 38.0),
+            Rect::new(left_card.x + 10.0, row_y0, left_card.width - 20.0, row_h),
+            Rect::new(left_card.x + 10.0, row_y0 + row_step, left_card.width - 20.0, row_h),
+            Rect::new(left_card.x + 10.0, row_y0 + row_step * 2.0, left_card.width - 20.0, row_h),
+            Rect::new(left_card.x + 10.0, row_y0 + row_step * 3.0, left_card.width - 20.0, row_h),
         ];
+        let sw_gesture = Rect::new(sw_x, sw_rows[0].y + 15.0, 42.0, 22.0);
+        let sw_keyecho = Rect::new(sw_x, sw_rows[1].y + 15.0, 42.0, 22.0);
+        let sw_findmouse = Rect::new(sw_x, sw_rows[2].y + 15.0, 42.0, 22.0);
+        let sw_paused = Rect::new(sw_x, sw_rows[3].y + 15.0, 42.0, 22.0);
 
-        let ocr_card = Rect::new(btn_x, left_card.y + 304.0, btn_w, 60.0);
-        let ocr_pill_y = ocr_card.y + 6.0;
-        let ocr_mode_pills = [
-            Rect::new(ocr_card.x + 66.0, ocr_pill_y, 72.0, 22.0),
-            Rect::new(ocr_card.x + 144.0, ocr_pill_y, 72.0, 22.0),
-            Rect::new(ocr_card.x + 222.0, ocr_pill_y, 72.0, 22.0),
-        ];
-        let btn_ocr_model = Rect::new(ocr_card.right() - 94.0, ocr_card.y + 34.0, 88.0, 20.0);
+        // Single primary Hero CTA in left sidebar
+        let btn_screenshot = Rect::new(btn_x, left_card.y + 306.0, btn_w, 50.0);
 
-        // 2x2 minimalist quick-action grid + spacious footer
-        let bottom_row_h = 34.0;
-        let bottom_y = left_card.bottom() - bottom_row_h - 16.0;
+        // Bottom pinned controls: Drawer trigger + Theme/Quit footer
+        let bottom_row_h = 36.0;
+        let bottom_y = left_card.bottom() - bottom_row_h - 18.0;
         let half_w = (btn_w - 12.0) * 0.5;
         let btn_theme = Rect::new(btn_x, bottom_y, half_w, bottom_row_h);
         let btn_quit = Rect::new(btn_x + half_w + 12.0, bottom_y, half_w, bottom_row_h);
+        let btn_drawer_toggle = Rect::new(btn_x, bottom_y - 14.0 - 48.0, btn_w, 48.0);
 
-        let tile_h = 52.0;
-        let tile_gap = 12.0;
-        let row1_y = bottom_y - 20.0 - tile_h;
-        let row0_y = row1_y - tile_gap - tile_h;
-        let btn_screenshot = Rect::new(btn_x, row0_y, half_w, tile_h);
-        let btn_test_find = Rect::new(btn_x + half_w + tile_gap, row0_y, half_w, tile_h);
-        let btn_remote_host = Rect::new(btn_x, row1_y, half_w, tile_h);
-        let btn_lua_demo = Rect::new(btn_x + half_w + tile_gap, row1_y, half_w, tile_h);
-
-        let btn_scroll_key = Rect::new(
-            left_card.right() - inner_pad - 128.0,
-            row0_y - 32.0,
-            128.0,
-            24.0,
+        // Right-side Slide-Over Drawer for secondary preferences & extended tools
+        let drawer_w = 388.0;
+        let drawer_panel = Rect::new(
+            size.width - drawer_w - 1.0,
+            1.0,
+            drawer_w,
+            (size.height - 2.0).max(560.0),
         );
+        let dx = drawer_panel.x + 24.0;
+        let dw = drawer_panel.width - 48.0;
+        let btn_drawer_close = Rect::new(drawer_panel.right() - 24.0 - 28.0, 15.0, 28.0, 28.0);
+
+        let drawer_pref_card = Rect::new(dx, 100.0, dw, 168.0);
+        let autostart_row = Rect::new(dx + 6.0, 106.0, dw - 12.0, 48.0);
+        let sw_autostart = Rect::new(dx + dw - 14.0 - 42.0, 119.0, 42.0, 22.0);
+
+        let pill_gap = 8.0;
+        let pill_w = (dw - 28.0 - pill_gap * 2.0) / 3.0;
+        let keyecho_pos_pills = [
+            Rect::new(dx + 14.0, 192.0, pill_w, 28.0),
+            Rect::new(dx + 14.0 + pill_w + pill_gap, 192.0, pill_w, 28.0),
+            Rect::new(dx + 14.0 + (pill_w + pill_gap) * 2.0, 192.0, pill_w, 28.0),
+        ];
+        let btn_scroll_key = Rect::new(dx + dw - 14.0 - 116.0, 235.0, 116.0, 26.0);
+
+        let ocr_card = Rect::new(dx, 314.0, dw, 96.0);
+        let ocr_mode_pills = [
+            Rect::new(dx + 14.0, 326.0, pill_w, 28.0),
+            Rect::new(dx + 14.0 + pill_w + pill_gap, 326.0, pill_w, 28.0),
+            Rect::new(dx + 14.0 + (pill_w + pill_gap) * 2.0, 326.0, pill_w, 28.0),
+        ];
+        let btn_ocr_model = Rect::new(dx + dw - 14.0 - 96.0, 374.0, 96.0, 26.0);
+
+        let tool_h = 54.0;
+        let tool_gap = 12.0;
+        let btn_test_find = Rect::new(dx, 458.0, dw, tool_h);
+        let btn_remote_host = Rect::new(dx, 458.0 + tool_h + tool_gap, dw, tool_h);
+        let btn_lua_demo = Rect::new(dx, 458.0 + (tool_h + tool_gap) * 2.0, dw, tool_h);
 
         let tab_gestures = Rect::new(right_card.x + 20.0, right_card.y + 14.0, 74.0, 30.0);
         let tab_rack = Rect::new(tab_gestures.right() + 6.0, right_card.y + 14.0, 88.0, 30.0);
@@ -2555,21 +2573,26 @@ impl SettingsWindowDelegate {
             right_card,
             sw_gesture,
             sw_keyecho,
-            keyecho_pos_pills,
             sw_findmouse,
             sw_paused,
-            sw_autostart,
             sw_rows,
+            btn_screenshot,
+            btn_drawer_toggle,
+            btn_theme,
+            btn_quit,
+            drawer_panel,
+            btn_drawer_close,
+            drawer_pref_card,
+            autostart_row,
+            sw_autostart,
+            keyecho_pos_pills,
+            btn_scroll_key,
             ocr_card,
             ocr_mode_pills,
             btn_ocr_model,
-            btn_screenshot,
-            btn_lua_demo,
-            btn_remote_host,
             btn_test_find,
-            btn_theme,
-            btn_quit,
-            btn_scroll_key,
+            btn_remote_host,
+            btn_lua_demo,
             tab_gestures,
             tab_history,
             tab_rack,
@@ -2815,21 +2838,26 @@ struct SettingsRects {
     right_card: Rect,
     sw_gesture: Rect,
     sw_keyecho: Rect,
-    keyecho_pos_pills: [Rect; 3],
     sw_findmouse: Rect,
     sw_paused: Rect,
+    sw_rows: [Rect; 4],
+    btn_screenshot: Rect,
+    btn_drawer_toggle: Rect,
+    btn_theme: Rect,
+    btn_quit: Rect,
+    drawer_panel: Rect,
+    btn_drawer_close: Rect,
+    drawer_pref_card: Rect,
+    autostart_row: Rect,
     sw_autostart: Rect,
-    sw_rows: [Rect; 5],
+    keyecho_pos_pills: [Rect; 3],
+    btn_scroll_key: Rect,
     ocr_card: Rect,
     ocr_mode_pills: [Rect; 3],
     btn_ocr_model: Rect,
-    btn_screenshot: Rect,
-    btn_lua_demo: Rect,
-    btn_remote_host: Rect,
     btn_test_find: Rect,
-    btn_theme: Rect,
-    btn_quit: Rect,
-    btn_scroll_key: Rect,
+    btn_remote_host: Rect,
+    btn_lua_demo: Rect,
     tab_gestures: Rect,
     tab_history: Rect,
     tab_rack: Rect,
@@ -2924,10 +2952,10 @@ impl WindowDelegate for SettingsWindowDelegate {
                 ..Default::default()
             },
         );
-        // Clean live service state pill beside brand name
-        let st_pill = Rect::new(138.0, 17.0, 54.0, 20.0);
-        canvas.fill_rounded_rect(st_pill, CornerRadius::uniform(10.0), status_dot.with_alpha(0.16));
-        canvas.stroke_rounded_rect(st_pill, CornerRadius::uniform(10.0), status_dot.with_alpha(0.45), 0.9);
+        // Clean live service state pill beside brand name (aligned on y = 27.0)
+        let st_pill = Rect::new(138.0, 16.0, 54.0, 22.0);
+        canvas.fill_rounded_rect(st_pill, CornerRadius::uniform(11.0), status_dot.with_alpha(0.16));
+        canvas.stroke_rounded_rect(st_pill, CornerRadius::uniform(11.0), status_dot.with_alpha(0.45), 0.9);
         canvas.draw_text(
             if state.config.paused { "已暂停" } else { "运行中" },
             st_pill,
@@ -3019,7 +3047,10 @@ impl WindowDelegate for SettingsWindowDelegate {
             1.0,
         );
         canvas.fill_circle(
-            Point::new(r.title_mon_pill.x + 12.0, r.title_mon_pill.y + 13.0),
+            Point::new(
+                r.title_mon_pill.x + 12.0,
+                r.title_mon_pill.y + r.title_mon_pill.height * 0.5,
+            ),
             3.2,
             mon_cpu_col,
         );
@@ -3092,13 +3123,14 @@ impl WindowDelegate for SettingsWindowDelegate {
         canvas.fill_rounded_rect(r.left_card, CornerRadius::uniform(14.0), card_bg);
         canvas.stroke_rounded_rect(r.left_card, CornerRadius::uniform(14.0), border, 1.0);
 
-        let lx = r.left_card.x + 18.0;
+        let lx = r.left_card.x + 20.0;
+        let lw = r.left_card.width - 40.0;
         canvas.draw_text(
             "核心服务",
-            Rect::new(lx, r.left_card.y + 15.0, 200.0, 20.0),
+            Rect::new(lx, r.left_card.y + 18.0, lw, 20.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 12.0,
+                font_size: 11.8,
                 weight: FontWeight::Regular,
                 color: text_muted,
                 ..Default::default()
@@ -3119,220 +3151,42 @@ impl WindowDelegate for SettingsWindowDelegate {
             color: text_muted,
             ..Default::default()
         };
-        let sw_rows = [
-            (r.left_card.y + 42.0, "全局右键手势", "按住右键滑动触发常用操作"),
-            (r.left_card.y + 84.0, "按键回显", "屏幕底部悬浮展示快捷键"),
-            (r.left_card.y + 160.0, "晃动查找鼠标", "快速晃动高亮指针位置"),
-            (r.left_card.y + 202.0, "暂停全部服务", "游戏或演示时一键静默放行"),
-            (r.left_card.y + 244.0, "开机自动启动", "随系统静默启动至托盘"),
+        let sw_rows_meta = [
+            ("全局右键手势", "按住右键滑动触发操作"),
+            ("按键回显", "桌面悬浮展示快捷键"),
+            ("晃动查找鼠标", "快速晃动高亮指针位置"),
+            ("暂停全部服务", "游戏或演示时一键静默"),
         ];
-        for (i, (ry, title, desc)) in sw_rows.iter().enumerate() {
+        for (i, (title, desc)) in sw_rows_meta.iter().enumerate() {
             let row_r = r.sw_rows[i];
-            if self.cursor_pos.is_some_and(|p| row_r.contains(p)) {
-                canvas.fill_rounded_rect(row_r, CornerRadius::uniform(8.0), row_bg);
+            if !self.drawer_open && self.cursor_pos.is_some_and(|p| row_r.contains(p)) {
+                canvas.fill_rounded_rect(row_r, CornerRadius::uniform(9.0), row_bg);
             }
-            canvas.draw_text(title, Rect::new(lx, *ry, 224.0, 17.0), &label_style);
-            canvas.draw_text(desc, Rect::new(lx, *ry + 18.0, 224.0, 15.0), &sub_style);
+            canvas.draw_text(title, Rect::new(lx, row_r.y + 7.0, lw - 52.0, 19.0), &label_style);
+            canvas.draw_text(desc, Rect::new(lx, row_r.y + 28.0, lw - 52.0, 16.0), &sub_style);
         }
         self.sw_gesture.paint_at(canvas, r.sw_gesture);
         self.sw_keyecho.paint_at(canvas, r.sw_keyecho);
         self.sw_findmouse.paint_at(canvas, r.sw_findmouse);
         self.sw_paused.paint_at(canvas, r.sw_paused);
-        self.sw_autostart.paint_at(canvas, r.sw_autostart);
-
-        // KeyEcho display position selector ("显示位置": 左下角 / 底部居中 / 右下角)
-        let pos_alpha = if state.config.key_echo_enabled { 1.0 } else { 0.48 };
-        canvas.draw_text(
-            "显示位置",
-            Rect::new(lx, r.left_card.y + 124.0, 58.0, 24.0),
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 11.0,
-                weight: FontWeight::Regular,
-                color: text_muted.with_alpha(pos_alpha),
-                ..Default::default()
-            },
-        );
-        for (idx, pos) in KeyEchoPosition::ALL.iter().enumerate() {
-            let pr = r.keyecho_pos_pills[idx];
-            let active = state.config.key_echo_position == *pos;
-            let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
-            let pill_bg = if active {
-                Color::from_hex(0x10B981).with_alpha(0.88 * pos_alpha)
-            } else if hov {
-                Color::from_hex(0x10B981).with_alpha(0.16 * pos_alpha)
-            } else {
-                row_bg
-            };
-            let pill_border = if active {
-                Color::from_hex(0x10B981).with_alpha(0.9 * pos_alpha)
-            } else if hov {
-                Color::from_hex(0x10B981).with_alpha(0.45 * pos_alpha)
-            } else {
-                border
-            };
-            canvas.fill_rounded_rect(pr, CornerRadius::uniform(7.0), pill_bg);
-            canvas.stroke_rounded_rect(pr, CornerRadius::uniform(7.0), pill_border, 1.0);
-            canvas.draw_text(
-                pos.label(),
-                pr,
-                &TextStyle {
-                    font_family: "Microsoft YaHei UI".into(),
-                    font_size: 10.8,
-                    weight: FontWeight::Regular,
-                    color: if active {
-                        Color::WHITE.with_alpha(pos_alpha)
-                    } else {
-                        text_primary.with_alpha(0.85 * pos_alpha)
-                    },
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
-        }
 
         // Subtle section hairline divider
         canvas.draw_line(
-            Point::new(lx, r.left_card.y + 292.0),
-            Point::new(r.left_card.right() - 18.0, r.left_card.y + 292.0),
+            Point::new(lx, r.left_card.y + 286.0),
+            Point::new(r.left_card.right() - 20.0, r.left_card.y + 286.0),
             border,
             1.0,
         );
 
-        // OCR Engine selector & local PP-OCRv4 model status card
-        canvas.fill_rounded_rect(r.ocr_card, CornerRadius::uniform(10.0), row_bg);
-        canvas.stroke_rounded_rect(r.ocr_card, CornerRadius::uniform(10.0), border, 1.0);
-        canvas.draw_text(
-            "OCR 引擎",
-            Rect::new(r.ocr_card.x + 10.0, r.ocr_card.y + 6.0, 54.0, 22.0),
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 11.0,
-                weight: FontWeight::Regular,
-                color: text_muted,
-                ..Default::default()
-            },
-        );
-        for (idx, mode) in OcrEngineMode::ALL.iter().enumerate() {
-            let pr = r.ocr_mode_pills[idx];
-            let active = state.config.ocr_engine == *mode;
-            let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
-            let bg = if active {
-                Color::from_hex(0x7C3AED).with_alpha(0.88)
-            } else if hov {
-                Color::from_hex(0x8B5CF6).with_alpha(0.18)
-            } else {
-                card_bg
-            };
-            let bd = if active {
-                Color::from_hex(0x8B5CF6).with_alpha(0.9)
-            } else if hov {
-                Color::from_hex(0x8B5CF6).with_alpha(0.5)
-            } else {
-                border
-            };
-            canvas.fill_rounded_rect(pr, CornerRadius::uniform(6.0), bg);
-            canvas.stroke_rounded_rect(pr, CornerRadius::uniform(6.0), bd, 1.0);
-            canvas.draw_text(
-                mode.label(),
-                pr,
-                &TextStyle {
-                    font_family: "Microsoft YaHei UI".into(),
-                    font_size: 10.4,
-                    weight: FontWeight::Regular,
-                    color: if active { Color::WHITE } else { text_primary.with_alpha(0.88) },
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
-        }
-        let (ocr_dot, ocr_status_txt, ocr_btn_txt, ocr_btn_col) = if state.ocr_downloading {
-            (
-                Color::from_hex(0xF59E0B),
-                "正在下载 PP-OCRv4 模型...",
-                "下载中...",
-                Color::from_hex(0xD97706),
-            )
-        } else if state.ocr_model_ready {
-            (
-                Color::from_hex(0x10B981),
-                "PP-OCRv4 本地模型已就绪",
-                "打开目录",
-                Color::from_hex(0x059669),
-            )
-        } else {
-            (
-                Color::from_hex(0x94A3B8),
-                "未下载模型 · 原生增强",
-                "下载模型 15M",
-                Color::from_hex(0x7C3AED),
-            )
-        };
-        canvas.fill_circle(
-            Point::new(r.ocr_card.x + 14.0, r.ocr_card.y + 44.0),
-            3.0,
-            ocr_dot,
-        );
-        canvas.draw_text(
-            ocr_status_txt,
-            Rect::new(
-                r.ocr_card.x + 22.0,
-                r.ocr_card.y + 34.0,
-                r.btn_ocr_model.x - r.ocr_card.x - 26.0,
-                20.0,
-            ),
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.4,
-                weight: FontWeight::Regular,
-                color: text_muted,
-                ..Default::default()
-            },
-        );
-        let ocr_btn_hov = self.cursor_pos.is_some_and(|p| r.btn_ocr_model.contains(p));
-        canvas.fill_rounded_rect(
-            r.btn_ocr_model,
-            CornerRadius::uniform(6.0),
-            if ocr_btn_hov && !state.ocr_downloading {
-                ocr_btn_col.with_alpha(0.92)
-            } else {
-                ocr_btn_col.with_alpha(0.14)
-            },
-        );
-        canvas.stroke_rounded_rect(
-            r.btn_ocr_model,
-            CornerRadius::uniform(6.0),
-            ocr_btn_col.with_alpha(0.55),
-            1.0,
-        );
-        canvas.draw_text(
-            ocr_btn_txt,
-            r.btn_ocr_model,
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.2,
-                weight: FontWeight::Regular,
-                color: if ocr_btn_hov && !state.ocr_downloading {
-                    Color::WHITE
-                } else {
-                    text_primary
-                },
-                align: TextAlign::Center,
-                ..Default::default()
-            },
-        );
+        // Primary Hero Action (Screenshot)
+        self.btn_screenshot.paint_at(canvas, r.btn_screenshot);
 
-        // Clean single-line live status whisper strip
-        let status_box = Rect::new(lx, r.left_card.y + 374.0, r.left_card.width - 36.0, 30.0);
-        canvas.fill_rounded_rect(status_box, CornerRadius::uniform(8.0), row_bg);
-        canvas.fill_circle(
-            Point::new(status_box.x + 12.0, status_box.y + 15.0),
-            3.0,
-            status_dot,
-        );
+        // Quiet single-line status whisper (no heavy box, generous breathing space below)
+        let status_y = r.btn_screenshot.bottom() + 18.0;
+        canvas.fill_circle(Point::new(lx + 4.0, status_y + 10.0), 3.0, status_dot);
         canvas.draw_text(
             &state.last_status,
-            Rect::new(status_box.x + 22.0, status_box.y, status_box.width - 28.0, status_box.height),
+            Rect::new(lx + 14.0, status_y, lw - 14.0, 20.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 10.8,
@@ -3342,49 +3196,74 @@ impl WindowDelegate for SettingsWindowDelegate {
             },
         );
 
+        // Drawer trigger card for secondary preferences & extended tools
+        let drawer_hov = !self.drawer_open
+            && self.cursor_pos.is_some_and(|p| r.btn_drawer_toggle.contains(p));
+        canvas.fill_rounded_rect(
+            r.btn_drawer_toggle,
+            CornerRadius::uniform(10.0),
+            if self.drawer_open || drawer_hov {
+                Color::from_hex(0x0284C7).with_alpha(if dark { 0.16 } else { 0.08 })
+            } else {
+                row_bg
+            },
+        );
+        canvas.stroke_rounded_rect(
+            r.btn_drawer_toggle,
+            CornerRadius::uniform(10.0),
+            if self.drawer_open || drawer_hov {
+                Color::from_hex(0x38BDF8).with_alpha(0.70)
+            } else {
+                border
+            },
+            1.0,
+        );
         canvas.draw_text(
-            "快捷工具",
-            Rect::new(lx, r.btn_screenshot.y - 30.0, 100.0, 22.0),
+            "更多设置与工具",
+            Rect::new(
+                r.btn_drawer_toggle.x + 14.0,
+                r.btn_drawer_toggle.y + 7.0,
+                r.btn_drawer_toggle.width - 38.0,
+                18.0,
+            ),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 12.0,
+                font_size: 12.6,
+                weight: FontWeight::Regular,
+                color: text_primary,
+                ..Default::default()
+            },
+        );
+        canvas.draw_text(
+            "OCR · 自启 · 位置 · 扩展工具",
+            Rect::new(
+                r.btn_drawer_toggle.x + 14.0,
+                r.btn_drawer_toggle.y + 26.0,
+                r.btn_drawer_toggle.width - 38.0,
+                15.0,
+            ),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.2,
                 weight: FontWeight::Regular,
                 color: text_muted,
                 ..Default::default()
             },
         );
-
-        // Clickable pill to rebind the Long Screenshot start/pause key (default: Space -> Shift/Ctrl/etc.)
-        let rebinding = state.hook_flags.rebinding_scroll_key.load(Ordering::Acquire);
-        let sk_name = format_vk_short_name(state.config.long_scroll_toggle_vk);
-        let sk_hov = self.cursor_pos.is_some_and(|p| r.btn_scroll_key.contains(p));
-        let sk_bg = if rebinding {
-            Color::from_hex(0xD97706)
-        } else if sk_hov {
-            Color::from_hex(0x0284C7).with_alpha(0.18)
-        } else {
-            row_bg
-        };
-        let sk_border = if rebinding {
-            Color::from_hex(0xF59E0B)
-        } else {
-            border
-        };
-        canvas.fill_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(7.0), sk_bg);
-        canvas.stroke_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(7.0), sk_border, 1.0);
         canvas.draw_text(
-            &if rebinding {
-                "请按任意键...".into()
-            } else {
-                format!("长图启停: {sk_name}")
-            },
-            r.btn_scroll_key,
+            "›",
+            Rect::new(
+                r.btn_drawer_toggle.right() - 26.0,
+                r.btn_drawer_toggle.y,
+                18.0,
+                r.btn_drawer_toggle.height,
+            ),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.6,
+                font_size: 16.0,
                 weight: FontWeight::Regular,
-                color: if rebinding {
-                    Color::WHITE
+                color: if self.drawer_open || drawer_hov {
+                    Color::from_hex(0x38BDF8)
                 } else {
                     text_muted
                 },
@@ -3393,10 +3272,6 @@ impl WindowDelegate for SettingsWindowDelegate {
             },
         );
 
-        self.btn_screenshot.paint_at(canvas, r.btn_screenshot);
-        self.btn_lua_demo.paint_at(canvas, r.btn_lua_demo);
-        self.btn_remote_host.paint_at(canvas, r.btn_remote_host);
-        self.btn_test_find.paint_at(canvas, r.btn_test_find);
         self.btn_theme.paint_at(canvas, r.btn_theme);
         self.btn_quit.paint_at(canvas, r.btn_quit);
 
@@ -3466,8 +3341,8 @@ impl WindowDelegate for SettingsWindowDelegate {
             );
         }
 
-        // Right-aligned subtle shortcut hint
-        let chip = Rect::new(r.right_card.right() - 254.0, r.right_card.y + 17.0, 234.0, 24.0);
+        // Right-aligned subtle shortcut hint (exact vertical centerline with tabs)
+        let chip = Rect::new(r.right_card.right() - 256.0, r.right_card.y + 14.0, 236.0, 30.0);
         canvas.draw_text(
             "Ctrl+Alt+A 截图 · R 晾衣架 · M 监控",
             chip,
@@ -3481,13 +3356,14 @@ impl WindowDelegate for SettingsWindowDelegate {
             },
         );
 
+        let bg_cursor = if self.drawer_open { None } else { self.cursor_pos };
         if self.right_tab == RightTab::Gestures {
             paint_gestures_tab(
                 canvas,
                 r.right_card,
                 &state.config.gesture,
                 &self.gesture_tab,
-                self.cursor_pos,
+                bg_cursor,
                 dark,
                 row_bg,
                 border,
@@ -3500,7 +3376,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                 canvas,
                 r.right_card,
                 &ms,
-                self.cursor_pos,
+                bg_cursor,
                 dark,
                 row_bg,
                 border,
@@ -3518,7 +3394,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                 &rack_cfg,
                 rack_exp,
                 rack_cnt,
-                self.cursor_pos,
+                bg_cursor,
                 dark,
                 row_bg,
                 border,
@@ -3540,17 +3416,691 @@ impl WindowDelegate for SettingsWindowDelegate {
                 &hlayout,
                 self.history_category,
                 self.history_only_pinned,
-                self.cursor_pos,
+                bg_cursor,
                 &mut st.history,
                 &mut st.clipboard_history,
                 dark,
             );
+        }
+
+        // Slide-Over Drawer for secondary preferences (Autostart, KeyEcho Pos, Scroll Key, OCR) & Extended Tools
+        if self.drawer_open {
+            let scrim = if dark {
+                Color::rgba(0.01, 0.02, 0.05, 0.50)
+            } else {
+                Color::rgba(0.06, 0.10, 0.18, 0.22)
+            };
+            canvas.fill_rounded_rect(window_rect, CornerRadius::uniform(14.0), scrim);
+
+            // Soft left drop shadow edge + Drawer card panel
+            canvas.fill_rect(
+                Rect::new(r.drawer_panel.x - 10.0, r.drawer_panel.y, 10.0, r.drawer_panel.height),
+                Color::rgba(0.0, 0.0, 0.0, if dark { 0.28 } else { 0.08 }),
+            );
+            let drawer_bg = card_bg.with_alpha(1.0);
+            canvas.fill_rounded_rect(r.drawer_panel, CornerRadius::uniform(14.0), drawer_bg);
+            canvas.stroke_rounded_rect(r.drawer_panel, CornerRadius::uniform(14.0), border, 1.0);
+
+            let dx = r.drawer_panel.x + 24.0;
+            let dw = r.drawer_panel.width - 48.0;
+
+            // Drawer Header
+            canvas.draw_text(
+                "更多设置与工具",
+                Rect::new(dx, 14.0, 220.0, 30.0),
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 14.5,
+                    weight: FontWeight::Regular,
+                    color: text_primary,
+                    ..Default::default()
+                },
+            );
+            let dclose_hov = self.cursor_pos.is_some_and(|p| r.btn_drawer_close.contains(p));
+            if dclose_hov {
+                canvas.fill_rounded_rect(
+                    r.btn_drawer_close,
+                    CornerRadius::uniform(7.0),
+                    row_bg,
+                );
+            }
+            zui_widgets::paint_icon(
+                canvas,
+                IconKind::Close,
+                Rect::new(
+                    r.btn_drawer_close.x + 7.0,
+                    r.btn_drawer_close.y + 7.0,
+                    14.0,
+                    14.0,
+                ),
+                if dclose_hov { text_primary } else { text_muted },
+            );
+            canvas.draw_line(
+                Point::new(r.drawer_panel.x, 58.0),
+                Point::new(r.drawer_panel.right(), 58.0),
+                border,
+                1.0,
+            );
+
+            // Section 1: Preferences card
+            canvas.draw_text(
+                "偏好配置",
+                Rect::new(dx, 74.0, dw, 18.0),
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 11.6,
+                    weight: FontWeight::Regular,
+                    color: text_muted,
+                    ..Default::default()
+                },
+            );
+            canvas.fill_rounded_rect(r.drawer_pref_card, CornerRadius::uniform(12.0), row_bg);
+            canvas.stroke_rounded_rect(r.drawer_pref_card, CornerRadius::uniform(12.0), border, 1.0);
+
+            // Row 1.1: Autostart
+            if self.cursor_pos.is_some_and(|p| r.autostart_row.contains(p)) {
+                canvas.fill_rounded_rect(
+                    r.autostart_row,
+                    CornerRadius::uniform(8.0),
+                    card_bg.with_alpha(0.55),
+                );
+            }
+            canvas.draw_text(
+                "开机自动启动",
+                Rect::new(dx + 14.0, 113.0, dw - 76.0, 18.0),
+                &label_style,
+            );
+            canvas.draw_text(
+                "随系统静默启动至托盘",
+                Rect::new(dx + 14.0, 132.0, dw - 76.0, 16.0),
+                &sub_style,
+            );
+            self.sw_autostart.paint_at(canvas, r.sw_autostart);
+
+            canvas.draw_line(
+                Point::new(dx + 14.0, 160.0),
+                Point::new(dx + dw - 14.0, 160.0),
+                border.with_alpha(0.6),
+                1.0,
+            );
+
+            // Row 1.2: KeyEcho Position
+            let pos_alpha = if state.config.key_echo_enabled { 1.0 } else { 0.48 };
+            canvas.draw_text(
+                "按键回显显示位置",
+                Rect::new(dx + 14.0, 168.0, dw - 28.0, 18.0),
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 11.2,
+                    weight: FontWeight::Regular,
+                    color: text_muted.with_alpha(pos_alpha),
+                    ..Default::default()
+                },
+            );
+            for (idx, pos) in KeyEchoPosition::ALL.iter().enumerate() {
+                let pr = r.keyecho_pos_pills[idx];
+                let active = state.config.key_echo_position == *pos;
+                let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
+                let pill_bg = if active {
+                    Color::from_hex(0x10B981).with_alpha(0.88 * pos_alpha)
+                } else if hov {
+                    Color::from_hex(0x10B981).with_alpha(0.16 * pos_alpha)
+                } else {
+                    card_bg
+                };
+                let pill_border = if active {
+                    Color::from_hex(0x10B981).with_alpha(0.9 * pos_alpha)
+                } else if hov {
+                    Color::from_hex(0x10B981).with_alpha(0.45 * pos_alpha)
+                } else {
+                    border
+                };
+                canvas.fill_rounded_rect(pr, CornerRadius::uniform(7.0), pill_bg);
+                canvas.stroke_rounded_rect(pr, CornerRadius::uniform(7.0), pill_border, 1.0);
+                canvas.draw_text(
+                    pos.label(),
+                    pr,
+                    &TextStyle {
+                        font_family: "Microsoft YaHei UI".into(),
+                        font_size: 11.2,
+                        weight: FontWeight::Regular,
+                        color: if active {
+                            Color::WHITE.with_alpha(pos_alpha)
+                        } else {
+                            text_primary.with_alpha(0.88 * pos_alpha)
+                        },
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+            }
+
+            canvas.draw_line(
+                Point::new(dx + 14.0, 228.0),
+                Point::new(dx + dw - 14.0, 228.0),
+                border.with_alpha(0.6),
+                1.0,
+            );
+
+            // Row 1.3: Long Screenshot Start/Pause Key
+            canvas.draw_text(
+                "长图滚动启停热键",
+                Rect::new(dx + 14.0, 234.0, 150.0, 28.0),
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 11.8,
+                    weight: FontWeight::Regular,
+                    color: text_primary,
+                    ..Default::default()
+                },
+            );
+            let rebinding = state.hook_flags.rebinding_scroll_key.load(Ordering::Acquire);
+            let sk_name = format_vk_short_name(state.config.long_scroll_toggle_vk);
+            let sk_hov = self.cursor_pos.is_some_and(|p| r.btn_scroll_key.contains(p));
+            let sk_bg = if rebinding {
+                Color::from_hex(0xD97706)
+            } else if sk_hov {
+                Color::from_hex(0x0284C7).with_alpha(0.18)
+            } else {
+                card_bg
+            };
+            let sk_border = if rebinding {
+                Color::from_hex(0xF59E0B)
+            } else if sk_hov {
+                Color::from_hex(0x38BDF8)
+            } else {
+                border
+            };
+            canvas.fill_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(7.0), sk_bg);
+            canvas.stroke_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(7.0), sk_border, 1.0);
+            canvas.draw_text(
+                &if rebinding {
+                    "请按任意键...".into()
+                } else {
+                    format!("按键: {sk_name}")
+                },
+                r.btn_scroll_key,
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 11.0,
+                    weight: FontWeight::Regular,
+                    color: if rebinding { Color::WHITE } else { text_primary },
+                    align: TextAlign::Center,
+                    ..Default::default()
+                },
+            );
+
+            // Section 2: OCR Engine card
+            canvas.draw_text(
+                "OCR 识别引擎",
+                Rect::new(dx, 288.0, dw, 18.0),
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 11.6,
+                    weight: FontWeight::Regular,
+                    color: text_muted,
+                    ..Default::default()
+                },
+            );
+            canvas.fill_rounded_rect(r.ocr_card, CornerRadius::uniform(12.0), row_bg);
+            canvas.stroke_rounded_rect(r.ocr_card, CornerRadius::uniform(12.0), border, 1.0);
+            for (idx, mode) in OcrEngineMode::ALL.iter().enumerate() {
+                let pr = r.ocr_mode_pills[idx];
+                let active = state.config.ocr_engine == *mode;
+                let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
+                let bg = if active {
+                    Color::from_hex(0x7C3AED).with_alpha(0.88)
+                } else if hov {
+                    Color::from_hex(0x8B5CF6).with_alpha(0.18)
+                } else {
+                    card_bg
+                };
+                let bd = if active {
+                    Color::from_hex(0x8B5CF6).with_alpha(0.9)
+                } else if hov {
+                    Color::from_hex(0x8B5CF6).with_alpha(0.5)
+                } else {
+                    border
+                };
+                canvas.fill_rounded_rect(pr, CornerRadius::uniform(7.0), bg);
+                canvas.stroke_rounded_rect(pr, CornerRadius::uniform(7.0), bd, 1.0);
+                canvas.draw_text(
+                    mode.label(),
+                    pr,
+                    &TextStyle {
+                        font_family: "Microsoft YaHei UI".into(),
+                        font_size: 11.2,
+                        weight: FontWeight::Regular,
+                        color: if active { Color::WHITE } else { text_primary.with_alpha(0.88) },
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+            }
+            canvas.draw_line(
+                Point::new(dx + 14.0, 364.0),
+                Point::new(dx + dw - 14.0, 364.0),
+                border.with_alpha(0.6),
+                1.0,
+            );
+            let (ocr_dot, ocr_status_txt, ocr_btn_txt, ocr_btn_col) = if state.ocr_downloading {
+                (
+                    Color::from_hex(0xF59E0B),
+                    "正在下载 PP-OCRv4 模型...",
+                    "下载中...",
+                    Color::from_hex(0xD97706),
+                )
+            } else if state.ocr_model_ready {
+                (
+                    Color::from_hex(0x10B981),
+                    "PP-OCRv4 本地模型已就绪",
+                    "打开目录",
+                    Color::from_hex(0x059669),
+                )
+            } else {
+                (
+                    Color::from_hex(0x94A3B8),
+                    "未下载模型 · 原生增强",
+                    "下载模型 15M",
+                    Color::from_hex(0x7C3AED),
+                )
+            };
+            canvas.fill_circle(Point::new(dx + 18.0, 387.0), 3.2, ocr_dot);
+            canvas.draw_text(
+                ocr_status_txt,
+                Rect::new(dx + 28.0, 374.0, dw - 142.0, 26.0),
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 11.0,
+                    weight: FontWeight::Regular,
+                    color: text_muted,
+                    ..Default::default()
+                },
+            );
+            let ocr_btn_hov = self.cursor_pos.is_some_and(|p| r.btn_ocr_model.contains(p));
+            canvas.fill_rounded_rect(
+                r.btn_ocr_model,
+                CornerRadius::uniform(7.0),
+                if ocr_btn_hov && !state.ocr_downloading {
+                    ocr_btn_col.with_alpha(0.92)
+                } else {
+                    ocr_btn_col.with_alpha(0.14)
+                },
+            );
+            canvas.stroke_rounded_rect(
+                r.btn_ocr_model,
+                CornerRadius::uniform(7.0),
+                ocr_btn_col.with_alpha(0.55),
+                1.0,
+            );
+            canvas.draw_text(
+                ocr_btn_txt,
+                r.btn_ocr_model,
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 10.8,
+                    weight: FontWeight::Regular,
+                    color: if ocr_btn_hov && !state.ocr_downloading {
+                        Color::WHITE
+                    } else {
+                        text_primary
+                    },
+                    align: TextAlign::Center,
+                    ..Default::default()
+                },
+            );
+
+            // Section 3: Extended Tools
+            canvas.draw_text(
+                "扩展工具",
+                Rect::new(dx, 432.0, dw, 18.0),
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 11.6,
+                    weight: FontWeight::Regular,
+                    color: text_muted,
+                    ..Default::default()
+                },
+            );
+            self.btn_test_find.paint_at(canvas, r.btn_test_find);
+            self.btn_remote_host.paint_at(canvas, r.btn_remote_host);
+            self.btn_lua_demo.paint_at(canvas, r.btn_lua_demo);
         }
     }
 
     fn on_event(&mut self, event: &Event, size: Size, ctx: &mut EventCtx) -> EventResponse {
         let r = self.layout_rects(size);
         let mut repaint = false;
+
+        // When the Slide-Over Drawer is open, isolate all mouse/key events to the drawer & scrim
+        if self.drawer_open {
+            if let Event::Key(k) = event {
+                if k.is_down && k.vk_code == 0x1B {
+                    let rebinding = self
+                        .shared
+                        .borrow()
+                        .hook_flags
+                        .rebinding_scroll_key
+                        .load(Ordering::Acquire);
+                    if !rebinding {
+                        self.drawer_open = false;
+                        return EventResponse::HANDLED;
+                    }
+                }
+            }
+
+            let (autostart_toggled, rp) = self.sw_autostart.handle_event(event, r.sw_autostart, ctx);
+            repaint |= rp;
+            if autostart_toggled {
+                let want = self.sw_autostart.checked;
+                let hwnd = *self.self_hwnd.borrow();
+                match set_autostart_enabled(want) {
+                    Ok(()) => show_toast(
+                        &self.shared,
+                        hwnd,
+                        if want {
+                            "已开启开机自启动（将静默启动至托盘）"
+                        } else {
+                            "已关闭开机自启动"
+                        },
+                    ),
+                    Err(e) => {
+                        self.sw_autostart.checked = is_autostart_enabled();
+                        show_toast(&self.shared, hwnd, e);
+                    }
+                }
+                return EventResponse::HANDLED;
+            }
+
+            let (test_find, rp) = self.btn_test_find.handle_event(event, r.btn_test_find, ctx);
+            repaint |= rp;
+            if test_find {
+                let pt = Win32WindowManager
+                    .cursor_position()
+                    .unwrap_or(Point::new(960.0, 540.0));
+                {
+                    let mut s = self.shared.borrow_mut();
+                    s.find_mouse.trigger(pt, Instant::now());
+                    s.last_status = "已触发查找鼠标聚光灯".into();
+                }
+                self.find_mouse_win.show();
+                self.find_mouse_win.set_timer(TIMER_FIND_MOUSE, 16);
+                self.find_mouse_win.invalidate();
+                self.drawer_open = false;
+                return EventResponse::HANDLED;
+            }
+
+            let (remote_clicked, rp) = self
+                .btn_remote_host
+                .handle_event(event, r.btn_remote_host, ctx);
+            repaint |= rp;
+            if remote_clicked {
+                let (is_running, vr) = {
+                    let s = self.shared.borrow();
+                    (s.remote_server.is_some(), s.virtual_rect)
+                };
+                if is_running {
+                    let (prev_viewer, prev_server) = {
+                        let mut s = self.shared.borrow_mut();
+                        s.gc_remote_viewer = false;
+                        s.last_status = "已停止局域网远程屏幕共享".into();
+                        (s.remote_viewer.take(), s.remote_server.take())
+                    };
+                    drop(prev_viewer);
+                    drop(prev_server);
+                } else {
+                    gc_shared_windows(&self.shared);
+                    let bind = format!("0.0.0.0:{DEFAULT_PORT}");
+                    match RemoteScreenServer::start(&bind, move || {
+                        Win32ScreenCapture
+                            .capture_rect_bgra(vr)
+                            .ok()
+                            .map(|(w, h, bgra)| ScreenshotImage::new(w, h, bgra))
+                    }) {
+                        Ok(srv) => {
+                            let local = format!("127.0.0.1:{DEFAULT_PORT}");
+                            let viewer_shared = Rc::clone(&self.shared);
+                            let hwnd = *self.self_hwnd.borrow();
+                            let viewer = RemoteViewerDelegate::spawn(
+                                &local,
+                                Box::new(move || {
+                                    if let Ok(mut st) = viewer_shared.try_borrow_mut() {
+                                        st.gc_remote_viewer = true;
+                                    }
+                                    schedule_gc(hwnd);
+                                }),
+                            )
+                            .ok();
+                            let mut s = self.shared.borrow_mut();
+                            s.gc_remote_viewer = false;
+                            s.remote_server = Some(srv);
+                            s.remote_viewer = viewer;
+                            s.last_status = format!("远程屏幕已开启 (:{DEFAULT_PORT})");
+                        }
+                        Err(e) => {
+                            self.shared.borrow_mut().last_status = format!("远程屏幕启动失败: {e}");
+                        }
+                    }
+                }
+                self.drawer_open = false;
+                return EventResponse::HANDLED;
+            }
+
+            let (lua_clicked, rp) = self.btn_lua_demo.handle_event(event, r.btn_lua_demo, ctx);
+            repaint |= rp;
+            if lua_clicked {
+                let hwnd = *self.self_hwnd.borrow();
+                let first_script = self.shared.borrow().scripts.list_scripts().into_iter().next();
+                if let Some(path) = first_script {
+                    match std::fs::read_to_string(&path) {
+                        Ok(src) => {
+                            let host = Rc::new(RefCell::new(AppLuaHost {
+                                shared: Rc::clone(&self.shared),
+                                settings_hwnd: hwnd,
+                            }));
+                            if let Err(e) = run_lua_script(&src, host) {
+                                show_toast(&self.shared, hwnd, format!("Lua 错误: {e}"));
+                            }
+                        }
+                        Err(e) => {
+                            show_toast(&self.shared, hwnd, format!("读取脚本失败: {e}"));
+                        }
+                    }
+                }
+                self.drawer_open = false;
+                return EventResponse::HANDLED;
+            }
+
+            if let Event::Mouse(m) = event {
+                let drawer_hot = |p: Point| {
+                    r.btn_drawer_close.contains(p)
+                        || r.autostart_row.contains(p)
+                        || r.keyecho_pos_pills.iter().any(|x| x.contains(p))
+                        || r.btn_scroll_key.contains(p)
+                        || r.ocr_mode_pills.iter().any(|x| x.contains(p))
+                        || r.btn_ocr_model.contains(p)
+                        || r.btn_test_find.contains(p)
+                        || r.btn_remote_host.contains(p)
+                        || r.btn_lua_demo.contains(p)
+                };
+                if matches!(m.kind, MouseEventKind::Move) {
+                    let prev = self.cursor_pos;
+                    self.cursor_pos = Some(m.position);
+                    let was_hot = prev.is_some_and(drawer_hot);
+                    let now_hot = drawer_hot(m.position);
+                    if was_hot || now_hot {
+                        repaint = true;
+                    }
+                    ctx.push_command(WindowCommand::SetCursor(if now_hot {
+                        zui_core::CursorIcon::Pointer
+                    } else {
+                        zui_core::CursorIcon::Default
+                    }));
+                } else if matches!(m.kind, MouseEventKind::Leave) {
+                    if self.cursor_pos.take().is_some() {
+                        repaint = true;
+                    }
+                } else if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                    if !r.drawer_panel.contains(m.position) || r.btn_drawer_close.contains(m.position)
+                    {
+                        self.drawer_open = false;
+                        return EventResponse::HANDLED;
+                    }
+                    if r.autostart_row.contains(m.position) && !r.sw_autostart.contains(m.position) {
+                        let want = !self.sw_autostart.checked;
+                        let hwnd = *self.self_hwnd.borrow();
+                        match set_autostart_enabled(want) {
+                            Ok(()) => {
+                                self.sw_autostart.checked = want;
+                                show_toast(
+                                    &self.shared,
+                                    hwnd,
+                                    if want {
+                                        "已开启开机自启动（将静默启动至托盘）"
+                                    } else {
+                                        "已关闭开机自启动"
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                self.sw_autostart.checked = is_autostart_enabled();
+                                show_toast(&self.shared, hwnd, e);
+                            }
+                        }
+                        return EventResponse::HANDLED;
+                    }
+                    for (idx, pos) in KeyEchoPosition::ALL.iter().enumerate() {
+                        if r.keyecho_pos_pills[idx].contains(m.position) {
+                            let show_preview = {
+                                let mut s = self.shared.borrow_mut();
+                                s.config.key_echo_position = *pos;
+                                s.save_config();
+                                s.last_status = format!("按键回显位置已切换为: {}", pos.label());
+                                if s.config.key_echo_enabled {
+                                    s.key_echo.clear();
+                                    s.key_echo.push_key(
+                                        format!("回显位置: {}", pos.label()),
+                                        Instant::now(),
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            reposition_keyecho_window(&self.keyecho_win, *pos);
+                            if show_preview {
+                                self.keyecho_win.show();
+                                self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
+                                self.keyecho_win.paint_now();
+                            }
+                            return EventResponse::HANDLED;
+                        }
+                    }
+                    if r.btn_scroll_key.contains(m.position) {
+                        let mut s = self.shared.borrow_mut();
+                        let next = !s.hook_flags.rebinding_scroll_key.load(Ordering::Acquire);
+                        s.hook_flags
+                            .rebinding_scroll_key
+                            .store(next, Ordering::Release);
+                        s.last_status = if next {
+                            "请按下新的长图启停按键（如 Space / Shift / Ctrl，Esc 取消）".into()
+                        } else {
+                            "已取消修改长图启停热键".into()
+                        };
+                        return EventResponse::HANDLED;
+                    }
+                    for (idx, mode) in OcrEngineMode::ALL.iter().enumerate() {
+                        if r.ocr_mode_pills[idx].contains(m.position) {
+                            let hwnd = *self.self_hwnd.borrow();
+                            let msg = {
+                                let mut s = self.shared.borrow_mut();
+                                s.ocr_model_ready = s.ocr_store.is_ppocr_ready();
+                                s.config.ocr_engine = *mode;
+                                s.save_config();
+                                if *mode == OcrEngineMode::PaddleOnnx && !s.ocr_model_ready {
+                                    "已选 PP-OCRv4（点「下载模型」启用，当前回退原生增强）".into()
+                                } else {
+                                    format!("OCR 引擎已切换为: {}", mode.label())
+                                }
+                            };
+                            show_toast(&self.shared, hwnd, msg);
+                            return EventResponse::HANDLED;
+                        }
+                    }
+                    if r.btn_ocr_model.contains(m.position) {
+                        let hwnd = *self.self_hwnd.borrow();
+                        let (ready, downloading, store, tx) = {
+                            let mut s = self.shared.borrow_mut();
+                            if !s.ocr_downloading {
+                                s.ocr_model_ready = s.ocr_store.is_ppocr_ready();
+                            }
+                            (
+                                s.ocr_model_ready,
+                                s.ocr_downloading,
+                                s.ocr_store.clone(),
+                                s.bg_tx.clone(),
+                            )
+                        };
+                        if downloading {
+                            return EventResponse::HANDLED;
+                        }
+                        if ready {
+                            let _ = std::fs::create_dir_all(&store.local_dir);
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(&store.local_dir)
+                                .spawn();
+                            show_toast(
+                                &self.shared,
+                                hwnd,
+                                format!("已打开模型目录: {}", store.local_dir.display()),
+                            );
+                        } else {
+                            {
+                                let mut s = self.shared.borrow_mut();
+                                s.ocr_downloading = true;
+                                s.last_status = format!(
+                                    "正在下载 PP-OCRv4 模型至 {} ...",
+                                    store.local_dir.display()
+                                );
+                            }
+                            show_toast(
+                                &self.shared,
+                                hwnd,
+                                "开始下载 PP-OCRv4 高精度模型 (~15MB)...",
+                            );
+                            let hwnd_raw = hwnd.0 as isize;
+                            thread::spawn(move || {
+                                let (ok, msg) = match download_ppocr_models(&store) {
+                                    Ok(()) => (
+                                        true,
+                                        format!(
+                                            "PP-OCRv4 模型已就绪 ({})",
+                                            store.local_dir.display()
+                                        ),
+                                    ),
+                                    Err(e) => (false, format!("模型下载失败: {e}")),
+                                };
+                                send_bg_completion(
+                                    &tx,
+                                    hwnd_raw,
+                                    BgCompletion::OcrDownloadFinished {
+                                        ready: ok,
+                                        toast: msg,
+                                    },
+                                );
+                            });
+                        }
+                        return EventResponse::HANDLED;
+                    }
+                    return EventResponse::HANDLED;
+                }
+            }
+            return if repaint {
+                EventResponse::HANDLED
+            } else {
+                EventResponse::IGNORED
+            };
+        }
 
         let (close_clicked, rp) = self.btn_close.handle_event(event, r.btn_close, ctx);
         repaint |= rp;
@@ -3572,102 +4122,6 @@ impl WindowDelegate for SettingsWindowDelegate {
             let hwnd = *self.self_hwnd.borrow();
             launch_screenshot(Rc::clone(&self.shared), hwnd);
             return EventResponse::HANDLED;
-        }
-
-        let (lua_clicked, rp) = self.btn_lua_demo.handle_event(event, r.btn_lua_demo, ctx);
-        repaint |= rp;
-        if lua_clicked {
-            let hwnd = *self.self_hwnd.borrow();
-            let first_script = self.shared.borrow().scripts.list_scripts().into_iter().next();
-            if let Some(path) = first_script {
-                match std::fs::read_to_string(&path) {
-                    Ok(src) => {
-                        let host = Rc::new(RefCell::new(AppLuaHost {
-                            shared: Rc::clone(&self.shared),
-                            settings_hwnd: hwnd,
-                        }));
-                        if let Err(e) = run_lua_script(&src, host) {
-                            show_toast(&self.shared, hwnd, format!("Lua 错误: {e}"));
-                        }
-                    }
-                    Err(e) => {
-                        show_toast(&self.shared, hwnd, format!("读取脚本失败: {e}"));
-                    }
-                }
-            }
-            return EventResponse::HANDLED;
-        }
-
-        let (remote_clicked, rp) = self
-            .btn_remote_host
-            .handle_event(event, r.btn_remote_host, ctx);
-        repaint |= rp;
-        if remote_clicked {
-            let (is_running, vr) = {
-                let s = self.shared.borrow();
-                (s.remote_server.is_some(), s.virtual_rect)
-            };
-            if is_running {
-                let (prev_viewer, prev_server) = {
-                    let mut s = self.shared.borrow_mut();
-                    s.gc_remote_viewer = false;
-                    s.last_status = "已停止局域网远程屏幕共享".into();
-                    (s.remote_viewer.take(), s.remote_server.take())
-                };
-                drop(prev_viewer);
-                drop(prev_server);
-            } else {
-                gc_shared_windows(&self.shared);
-                let bind = format!("0.0.0.0:{DEFAULT_PORT}");
-                match RemoteScreenServer::start(&bind, move || {
-                    Win32ScreenCapture
-                        .capture_rect_bgra(vr)
-                        .ok()
-                        .map(|(w, h, bgra)| ScreenshotImage::new(w, h, bgra))
-                }) {
-                    Ok(srv) => {
-                        let local = format!("127.0.0.1:{DEFAULT_PORT}");
-                        let viewer_shared = Rc::clone(&self.shared);
-                        let hwnd = *self.self_hwnd.borrow();
-                        let viewer = RemoteViewerDelegate::spawn(
-                            &local,
-                            Box::new(move || {
-                                if let Ok(mut st) = viewer_shared.try_borrow_mut() {
-                                    st.gc_remote_viewer = true;
-                                }
-                                schedule_gc(hwnd);
-                            }),
-                        )
-                        .ok();
-                        let mut s = self.shared.borrow_mut();
-                        s.gc_remote_viewer = false;
-                        s.remote_server = Some(srv);
-                        s.remote_viewer = viewer;
-                        s.last_status = format!("远程屏幕已开启 (:{DEFAULT_PORT})");
-                    }
-                    Err(e) => {
-                        self.shared.borrow_mut().last_status = format!("远程屏幕启动失败: {e}");
-                    }
-                }
-            }
-            return EventResponse::HANDLED;
-        }
-
-        let (test_find, rp) = self.btn_test_find.handle_event(event, r.btn_test_find, ctx);
-        repaint |= rp;
-        if test_find {
-            let pt = Win32WindowManager
-                .cursor_position()
-                .unwrap_or(Point::new(960.0, 540.0));
-            {
-                let mut s = self.shared.borrow_mut();
-                s.find_mouse.trigger(pt, Instant::now());
-                s.last_status = "已触发查找鼠标聚光灯".into();
-            }
-            self.find_mouse_win.show();
-            self.find_mouse_win.set_timer(TIMER_FIND_MOUSE, 16);
-            self.find_mouse_win.invalidate();
-            repaint = true;
         }
 
         let (theme_clicked, rp) = self.btn_theme.handle_event(event, r.btn_theme, ctx);
@@ -3730,28 +4184,6 @@ impl WindowDelegate for SettingsWindowDelegate {
             s.sync_hook_flags();
             s.update_tray_tooltip();
             s.save_config();
-        }
-
-        let (autostart_toggled, rp) = self.sw_autostart.handle_event(event, r.sw_autostart, ctx);
-        repaint |= rp;
-        if autostart_toggled {
-            let want = self.sw_autostart.checked;
-            let hwnd = *self.self_hwnd.borrow();
-            match set_autostart_enabled(want) {
-                Ok(()) => show_toast(
-                    &self.shared,
-                    hwnd,
-                    if want {
-                        "已开启开机自启动（将静默启动至托盘）"
-                    } else {
-                        "已关闭开机自启动"
-                    },
-                ),
-                Err(e) => {
-                    self.sw_autostart.checked = is_autostart_enabled();
-                    show_toast(&self.shared, hwnd, e);
-                }
-            }
         }
 
         // Mouse wheel turns pages smoothly inside unified History grid or tunes Monitor opacity
@@ -3828,10 +4260,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                     || r.tab_monitor.contains(p)
                     || r.title_repo_pill.contains(p)
                     || r.title_mon_pill.contains(p)
-                    || r.btn_scroll_key.contains(p)
-                    || r.keyecho_pos_pills.iter().any(|x| x.contains(p))
-                    || r.ocr_mode_pills.iter().any(|x| x.contains(p))
-                    || r.btn_ocr_model.contains(p)
+                    || r.btn_drawer_toggle.contains(p)
                     || r.sw_rows.iter().any(|x| x.contains(p))
             };
             if matches!(m.kind, MouseEventKind::Move) {
@@ -3940,6 +4369,10 @@ impl WindowDelegate for SettingsWindowDelegate {
             }
 
             if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                if r.btn_drawer_toggle.contains(m.position) {
+                    self.drawer_open = true;
+                    return EventResponse::HANDLED;
+                }
                 if r.title_repo_pill.contains(m.position) {
                     shell_open(REPO_URL);
                     let hwnd = *self.self_hwnd.borrow();
@@ -3970,31 +4403,6 @@ impl WindowDelegate for SettingsWindowDelegate {
                     s.save_config();
                     return EventResponse::HANDLED;
                 }
-                for (idx, pos) in KeyEchoPosition::ALL.iter().enumerate() {
-                    if r.keyecho_pos_pills[idx].contains(m.position) {
-                        let show_preview = {
-                            let mut s = self.shared.borrow_mut();
-                            s.config.key_echo_position = *pos;
-                            s.save_config();
-                            s.last_status = format!("按键回显位置已切换为: {}", pos.label());
-                            if s.config.key_echo_enabled {
-                                s.key_echo.clear();
-                                s.key_echo
-                                    .push_key(format!("回显位置: {}", pos.label()), Instant::now());
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        reposition_keyecho_window(&self.keyecho_win, *pos);
-                        if show_preview {
-                            self.keyecho_win.show();
-                            self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
-                            self.keyecho_win.paint_now();
-                        }
-                        return EventResponse::HANDLED;
-                    }
-                }
                 if r.sw_rows[2].contains(m.position) && !r.sw_findmouse.contains(m.position) {
                     let mut s = self.shared.borrow_mut();
                     s.config.find_mouse_enabled = !s.config.find_mouse_enabled;
@@ -4012,121 +4420,6 @@ impl WindowDelegate for SettingsWindowDelegate {
                     s.sync_hook_flags();
                     s.update_tray_tooltip();
                     s.save_config();
-                    return EventResponse::HANDLED;
-                }
-                if r.sw_rows[4].contains(m.position) && !r.sw_autostart.contains(m.position) {
-                    let want = !self.sw_autostart.checked;
-                    let hwnd = *self.self_hwnd.borrow();
-                    match set_autostart_enabled(want) {
-                        Ok(()) => {
-                            self.sw_autostart.checked = want;
-                            show_toast(
-                                &self.shared,
-                                hwnd,
-                                if want {
-                                    "已开启开机自启动（将静默启动至托盘）"
-                                } else {
-                                    "已关闭开机自启动"
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            self.sw_autostart.checked = is_autostart_enabled();
-                            show_toast(&self.shared, hwnd, e);
-                        }
-                    }
-                    return EventResponse::HANDLED;
-                }
-                for (idx, mode) in OcrEngineMode::ALL.iter().enumerate() {
-                    if r.ocr_mode_pills[idx].contains(m.position) {
-                        let hwnd = *self.self_hwnd.borrow();
-                        let msg = {
-                            let mut s = self.shared.borrow_mut();
-                            s.ocr_model_ready = s.ocr_store.is_ppocr_ready();
-                            s.config.ocr_engine = *mode;
-                            s.save_config();
-                            if *mode == OcrEngineMode::PaddleOnnx && !s.ocr_model_ready {
-                                "已选 PP-OCRv4（点「下载模型」启用，当前回退原生增强）".into()
-                            } else {
-                                format!("OCR 引擎已切换为: {}", mode.label())
-                            }
-                        };
-                        show_toast(&self.shared, hwnd, msg);
-                        return EventResponse::HANDLED;
-                    }
-                }
-                if r.btn_ocr_model.contains(m.position) {
-                    let hwnd = *self.self_hwnd.borrow();
-                    let (ready, downloading, store, tx) = {
-                        let mut s = self.shared.borrow_mut();
-                        if !s.ocr_downloading {
-                            s.ocr_model_ready = s.ocr_store.is_ppocr_ready();
-                        }
-                        (
-                            s.ocr_model_ready,
-                            s.ocr_downloading,
-                            s.ocr_store.clone(),
-                            s.bg_tx.clone(),
-                        )
-                    };
-                    if downloading {
-                        return EventResponse::HANDLED;
-                    }
-                    if ready {
-                        let _ = std::fs::create_dir_all(&store.local_dir);
-                        let _ = std::process::Command::new("explorer.exe")
-                            .arg(&store.local_dir)
-                            .spawn();
-                        show_toast(
-                            &self.shared,
-                            hwnd,
-                            format!("已打开模型目录: {}", store.local_dir.display()),
-                        );
-                    } else {
-                        {
-                            let mut s = self.shared.borrow_mut();
-                            s.ocr_downloading = true;
-                            s.last_status = format!(
-                                "正在下载 PP-OCRv4 模型至 {} ...",
-                                store.local_dir.display()
-                            );
-                        }
-                        show_toast(&self.shared, hwnd, "开始下载 PP-OCRv4 高精度模型 (~15MB)...");
-                        let hwnd_raw = hwnd.0 as isize;
-                        thread::spawn(move || {
-                            let (ok, msg) = match download_ppocr_models(&store) {
-                                Ok(()) => (
-                                    true,
-                                    format!(
-                                        "PP-OCRv4 模型已就绪 ({})",
-                                        store.local_dir.display()
-                                    ),
-                                ),
-                                Err(e) => (false, format!("模型下载失败: {e}")),
-                            };
-                            send_bg_completion(
-                                &tx,
-                                hwnd_raw,
-                                BgCompletion::OcrDownloadFinished {
-                                    ready: ok,
-                                    toast: msg,
-                                },
-                            );
-                        });
-                    }
-                    return EventResponse::HANDLED;
-                }
-                if r.btn_scroll_key.contains(m.position) {
-                    let mut s = self.shared.borrow_mut();
-                    let next = !s.hook_flags.rebinding_scroll_key.load(Ordering::Acquire);
-                    s.hook_flags
-                        .rebinding_scroll_key
-                        .store(next, Ordering::Release);
-                    s.last_status = if next {
-                        "请按下新的长图启停按键（如 Space / Shift / Ctrl，Esc 取消）".into()
-                    } else {
-                        "已取消修改长图启停热键".into()
-                    };
                     return EventResponse::HANDLED;
                 }
                 if r.tab_gestures.contains(m.position) {

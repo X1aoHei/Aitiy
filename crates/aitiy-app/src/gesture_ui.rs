@@ -258,7 +258,7 @@ fn build_list_layout(area: Rect, total_bindings: usize, page: usize) -> ListLayo
     let btn_add = Rect::new(x + w - 102.0, y0, 102.0, 30.0);
     let btn_reset = Rect::new(btn_add.x - 86.0, y0, 76.0, 30.0);
 
-    let sw_start_x = x + 236.0;
+    let sw_start_x = x + 252.0;
     let swatches = [
         Rect::new(sw_start_x, y0 + 6.0, 18.0, 18.0),
         Rect::new(sw_start_x + 24.0, y0 + 6.0, 18.0, 18.0),
@@ -544,18 +544,18 @@ fn paint_gesture_list(
     text_muted: Color,
 ) {
     let layout = build_list_layout(area, cfg.bindings.len(), page);
-    let x = area.x + 16.0;
-    let y0 = area.y + 50.0;
+    let x = area.x + 20.0;
+    let y0 = area.y + 58.0;
     let accent = Color::from_hex(cfg.trail_color_hex);
 
-    // Top summary + trail color swatches + Reset / Add buttons
+    // Top summary + trail color swatches + Reset / Add buttons (all centered on y0 + 15.0)
     canvas.draw_text(
         &format!("共 {} 条手势 · 点击卡片编辑", cfg.bindings.len()),
-        Rect::new(x, y0 + 4.0, 184.0, 20.0),
+        Rect::new(x, y0, 196.0, 30.0),
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 11.8,
-            weight: FontWeight::Medium,
+            weight: FontWeight::Regular,
             color: text_muted,
             ..Default::default()
         },
@@ -563,10 +563,11 @@ fn paint_gesture_list(
 
     canvas.draw_text(
         "轨迹色",
-        Rect::new(x + 186.0, y0 + 5.0, 42.0, 18.0),
+        Rect::new(x + 204.0, y0, 44.0, 30.0),
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
-            font_size: 10.8,
+            font_size: 11.2,
+            weight: FontWeight::Regular,
             color: text_muted,
             ..Default::default()
         },
@@ -611,7 +612,7 @@ fn paint_gesture_list(
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 11.4,
-            weight: FontWeight::Medium,
+            weight: FontWeight::Regular,
             color: text_primary,
             align: TextAlign::Center,
             ..Default::default()
@@ -692,7 +693,7 @@ fn paint_gesture_list(
             4 => 12.2,
             _ => 10.6,
         };
-        let pill = Rect::new(cell.x + 10.0, cell.y + 18.0, 68.0, 48.0);
+        let pill = Rect::new(cell.x + 12.0, cell.y + 20.0, 68.0, 48.0);
         canvas.fill_rounded_rect(
             pill,
             CornerRadius::uniform(8.0),
@@ -738,7 +739,7 @@ fn paint_gesture_list(
 
         canvas.draw_text(
             &b.label,
-            Rect::new(text_x, cell.y + 17.0, title_w, 22.0),
+            Rect::new(text_x, cell.y + 21.0, title_w, 22.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 13.2,
@@ -751,7 +752,7 @@ fn paint_gesture_list(
         // Subtle custom-type badge at rest (cleanly replaced by hover action icons on hover)
         if !card_hov {
             if let Some((tag_txt, tag_col)) = custom_tag {
-                let tag_r = Rect::new(cell.right() - 46.0, cell.y + 18.0, 34.0, 18.0);
+                let tag_r = Rect::new(cell.right() - 48.0, cell.y + 23.0, 34.0, 18.0);
                 canvas.fill_rounded_rect(
                     tag_r,
                     CornerRadius::uniform(5.0),
@@ -781,7 +782,7 @@ fn paint_gesture_list(
         let desc = action_description(&b.action);
         canvas.draw_text(
             &desc,
-            Rect::new(text_x, cell.y + 43.0, text_w, 20.0),
+            Rect::new(text_x, cell.y + 46.0, text_w, 20.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 10.6,
@@ -933,10 +934,10 @@ fn paint_gesture_list(
 
         canvas.draw_text(
             "滚轮翻页",
-            Rect::new(area.right() - 86.0, prev_r.y + 4.0, 68.0, 18.0),
+            Rect::new(area.right() - 88.0, prev_r.y, 68.0, prev_r.height),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.2,
+                font_size: 10.4,
                 color: text_muted.with_alpha(0.75),
                 align: TextAlign::Trailing,
                 ..Default::default()
