@@ -251,19 +251,19 @@ struct ListLayout {
 }
 
 fn build_list_layout(area: Rect, total_bindings: usize, page: usize) -> ListLayout {
-    let x = area.x + 16.0;
-    let w = area.width - 32.0;
-    let y0 = area.y + 50.0;
+    let x = area.x + 20.0;
+    let w = area.width - 40.0;
+    let y0 = area.y + 58.0;
 
-    let btn_add = Rect::new(x + w - 98.0, y0, 98.0, 28.0);
-    let btn_reset = Rect::new(btn_add.x - 84.0, y0, 76.0, 28.0);
+    let btn_add = Rect::new(x + w - 102.0, y0, 102.0, 30.0);
+    let btn_reset = Rect::new(btn_add.x - 86.0, y0, 76.0, 30.0);
 
-    let sw_start_x = x + 232.0;
+    let sw_start_x = x + 236.0;
     let swatches = [
-        Rect::new(sw_start_x, y0 + 5.0, 18.0, 18.0),
-        Rect::new(sw_start_x + 24.0, y0 + 5.0, 18.0, 18.0),
-        Rect::new(sw_start_x + 48.0, y0 + 5.0, 18.0, 18.0),
-        Rect::new(sw_start_x + 72.0, y0 + 5.0, 18.0, 18.0),
+        Rect::new(sw_start_x, y0 + 6.0, 18.0, 18.0),
+        Rect::new(sw_start_x + 24.0, y0 + 6.0, 18.0, 18.0),
+        Rect::new(sw_start_x + 48.0, y0 + 6.0, 18.0, 18.0),
+        Rect::new(sw_start_x + 72.0, y0 + 6.0, 18.0, 18.0),
     ];
 
     let total_pages = total_bindings.div_ceil(GESTURES_PER_PAGE).max(1);
@@ -272,11 +272,11 @@ fn build_list_layout(area: Rect, total_bindings: usize, page: usize) -> ListLayo
     let end_idx = (start_idx + GESTURES_PER_PAGE).min(total_bindings);
 
     let cols = 2;
-    let gap_x = 10.0;
-    let gap_y = 8.0;
+    let gap_x = 14.0;
+    let gap_y = 12.0;
     let cell_w = (w - gap_x) / cols as f32;
-    let cell_h = 84.0;
-    let grid_y = y0 + 38.0;
+    let cell_h = 88.0;
+    let grid_y = y0 + 42.0;
 
     let mut cards = Vec::with_capacity(end_idx.saturating_sub(start_idx));
     for (slot, idx) in (start_idx..end_idx).enumerate() {
@@ -285,14 +285,14 @@ fn build_list_layout(area: Rect, total_bindings: usize, page: usize) -> ListLayo
         let cx = x + col as f32 * (cell_w + gap_x);
         let cy = grid_y + row as f32 * (cell_h + gap_y);
         let card = Rect::new(cx, cy, cell_w, cell_h);
-        let btn_delete = Rect::new(card.right() - 36.0, card.y + 28.0, 28.0, 28.0);
-        let btn_edit = Rect::new(btn_delete.x - 34.0, card.y + 28.0, 28.0, 28.0);
+        let btn_delete = Rect::new(card.right() - 38.0, card.y + 30.0, 28.0, 28.0);
+        let btn_edit = Rect::new(btn_delete.x - 34.0, card.y + 30.0, 28.0, 28.0);
         cards.push((idx, card, btn_edit, btn_delete));
     }
 
     let mut page_dots = Vec::new();
     let (btn_prev, btn_next) = if total_pages > 1 {
-        let py = area.bottom() - 38.0;
+        let py = area.bottom() - 42.0;
         let dots_w = (total_pages as f32 * 16.0).max(52.0);
         let center_w = dots_w + 54.0;
         let prev_r = Rect::new(x + (w - center_w) * 0.5 - 82.0, py, 74.0, 26.0);
@@ -340,9 +340,9 @@ struct EditorLayout {
 }
 
 fn build_editor_layout(area: Rect) -> EditorLayout {
-    let x = area.x + 16.0;
-    let w = area.width - 32.0;
-    let y0 = area.y + 50.0;
+    let x = area.x + 20.0;
+    let w = area.width - 40.0;
+    let y0 = area.y + 58.0;
 
     let btn_back = Rect::new(x, y0, 88.0, 28.0);
 
@@ -634,7 +634,7 @@ fn paint_gesture_list(
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 11.8,
-            weight: FontWeight::Bold,
+            weight: FontWeight::Regular,
             color: Color::WHITE,
             align: TextAlign::Center,
             ..Default::default()
@@ -710,7 +710,7 @@ fn paint_gesture_list(
             &TextStyle {
                 font_family: "Segoe UI".into(),
                 font_size: arrow_font,
-                weight: FontWeight::Bold,
+                weight: FontWeight::Regular,
                 color: accent,
                 align: TextAlign::Center,
                 ..Default::default()
@@ -742,7 +742,7 @@ fn paint_gesture_list(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 13.2,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: text_primary,
                 ..Default::default()
             },
@@ -769,7 +769,7 @@ fn paint_gesture_list(
                     &TextStyle {
                         font_family: "Microsoft YaHei UI".into(),
                         font_size: 9.6,
-                        weight: FontWeight::SemiBold,
+                        weight: FontWeight::Regular,
                         color: tag_col,
                         align: TextAlign::Center,
                         ..Default::default()
@@ -901,7 +901,7 @@ fn paint_gesture_list(
             &TextStyle {
                 font_family: "Consolas".into(),
                 font_size: 11.2,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: text_muted,
                 align: TextAlign::Center,
                 ..Default::default()
@@ -1053,7 +1053,7 @@ fn paint_gesture_editor(
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 13.8,
-            weight: FontWeight::Bold,
+            weight: FontWeight::Regular,
             color: text_primary,
             ..Default::default()
         },
@@ -1125,7 +1125,7 @@ fn paint_gesture_editor(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 13.0,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: text_primary.with_alpha(0.75),
                 align: TextAlign::Center,
                 ..Default::default()
@@ -1205,7 +1205,7 @@ fn paint_gesture_editor(
             &TextStyle {
                 font_family: "Segoe UI".into(),
                 font_size: 20.0,
-                weight: FontWeight::Bold,
+                weight: FontWeight::Regular,
                 color: accent,
                 align: TextAlign::Center,
                 ..Default::default()
@@ -1218,7 +1218,7 @@ fn paint_gesture_editor(
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 10.2,
-                    weight: FontWeight::SemiBold,
+                    weight: FontWeight::Regular,
                     color: Color::from_hex(0xF59E0B),
                     align: TextAlign::Center,
                     ..Default::default()
@@ -1249,7 +1249,7 @@ fn paint_gesture_editor(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 11.8,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: if hov { accent } else { text_primary },
                 align: TextAlign::Center,
                 ..Default::default()
@@ -1330,7 +1330,7 @@ fn paint_gesture_editor(
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 11.8,
                 weight: if active {
-                    FontWeight::Bold
+                    FontWeight::Regular
                 } else {
                     FontWeight::Medium
                 },
@@ -1382,7 +1382,7 @@ fn paint_gesture_editor(
                         font_family: "Microsoft YaHei UI".into(),
                         font_size: 11.2,
                         weight: if active {
-                            FontWeight::Bold
+                            FontWeight::Regular
                         } else {
                             FontWeight::Medium
                         },
@@ -1429,7 +1429,7 @@ fn paint_gesture_editor(
                     &TextStyle {
                         font_family: "Microsoft YaHei UI".into(),
                         font_size: 12.2,
-                        weight: FontWeight::SemiBold,
+                        weight: FontWeight::Regular,
                         color: Color::from_hex(0xF59E0B),
                         align: TextAlign::Center,
                         ..Default::default()
@@ -1453,7 +1453,7 @@ fn paint_gesture_editor(
                 let key_style = TextStyle {
                     font_family: "Consolas".into(),
                     font_size: 13.0,
-                    weight: FontWeight::Bold,
+                    weight: FontWeight::Regular,
                     color: if dark { Color::WHITE } else { Color::from_hex(0x0F172A) },
                     align: TextAlign::Center,
                     ..Default::default()
@@ -1475,7 +1475,7 @@ fn paint_gesture_editor(
                             &TextStyle {
                                 font_family: "Segoe UI".into(),
                                 font_size: 13.0,
-                                weight: FontWeight::Bold,
+                                weight: FontWeight::Regular,
                                 color: text_muted,
                                 align: TextAlign::Center,
                                 ..Default::default()
@@ -1536,7 +1536,7 @@ fn paint_gesture_editor(
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 11.0,
-                    weight: FontWeight::SemiBold,
+                    weight: FontWeight::Regular,
                     color: text_muted,
                     ..Default::default()
                 },
@@ -1569,7 +1569,7 @@ fn paint_gesture_editor(
                     &TextStyle {
                         font_family: "Microsoft YaHei UI".into(),
                         font_size: 11.0,
-                        weight: FontWeight::SemiBold,
+                        weight: FontWeight::Regular,
                         color: text_primary,
                         ..Default::default()
                     },
@@ -1593,7 +1593,7 @@ fn paint_gesture_editor(
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 11.0,
-                    weight: FontWeight::SemiBold,
+                    weight: FontWeight::Regular,
                     color: text_muted,
                     ..Default::default()
                 },
@@ -1648,7 +1648,7 @@ fn paint_gesture_editor(
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 11.0,
-                    weight: FontWeight::SemiBold,
+                    weight: FontWeight::Regular,
                     color: text_muted,
                     ..Default::default()
                 },
@@ -1681,7 +1681,7 @@ fn paint_gesture_editor(
                     &TextStyle {
                         font_family: "Microsoft YaHei UI".into(),
                         font_size: 11.0,
-                        weight: FontWeight::SemiBold,
+                        weight: FontWeight::Regular,
                         color: text_primary,
                         ..Default::default()
                     },
@@ -1775,7 +1775,7 @@ fn paint_gesture_editor(
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 12.6,
-            weight: FontWeight::Bold,
+            weight: FontWeight::Regular,
             color: if can_save {
                 Color::WHITE
             } else {

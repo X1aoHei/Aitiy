@@ -214,14 +214,14 @@ pub fn build_unified_layout(
     let page = requested_page.min(total_pages - 1);
 
     // Top segmented pill bar + right funnel filter button
-    let bar_y = area.y + 48.0;
+    let bar_y = area.y + 58.0;
     let bar_h = 34.0;
     let filter_s = 34.0;
-    let btn_filter_pinned = Rect::new(area.right() - 14.0 - filter_s, bar_y, filter_s, bar_h);
+    let btn_filter_pinned = Rect::new(area.right() - 20.0 - filter_s, bar_y, filter_s, bar_h);
     let pill_bar = Rect::new(
-        area.x + 14.0,
+        area.x + 20.0,
         bar_y,
-        (btn_filter_pinned.x - (area.x + 14.0) - 10.0).max(200.0),
+        (btn_filter_pinned.x - (area.x + 20.0) - 10.0).max(200.0),
         bar_h,
     );
     let seg_w = (pill_bar.width - 6.0) / 5.0;
@@ -257,11 +257,11 @@ pub fn build_unified_layout(
 
     // 3x3 card grid
     let cols = 3usize;
-    let gap = 10.0;
-    let grid_x = area.x + 14.0;
-    let grid_y = bar_y + bar_h + 12.0;
-    let cell_w = ((area.width - 28.0 - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-    let cell_h = 144.0;
+    let gap = 14.0;
+    let grid_x = area.x + 20.0;
+    let grid_y = bar_y + bar_h + 16.0;
+    let cell_w = ((area.width - 40.0 - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+    let cell_h = 148.0;
 
     let start = page * PER_PAGE;
     let end = (start + PER_PAGE).min(total_items);
@@ -304,13 +304,13 @@ pub fn build_unified_layout(
     }
 
     // Bottom footer bar (matching reference bottom bar: outline pills + red Clear + right count)
-    let foot_y = area.bottom() - 42.0;
+    let foot_y = area.bottom() - 44.0;
     let foot_h = 30.0;
-    let btn_prev = Rect::new(area.x + 14.0, foot_y, 62.0, foot_h);
+    let btn_prev = Rect::new(area.x + 20.0, foot_y, 62.0, foot_h);
     let page_label = Rect::new(btn_prev.right() + 4.0, foot_y, 44.0, foot_h);
     let btn_next = Rect::new(page_label.right() + 4.0, foot_y, 62.0, foot_h);
     let btn_clear = Rect::new(btn_next.right() + 10.0, foot_y, 102.0, foot_h);
-    let count_label = Rect::new(area.right() - 150.0, foot_y, 136.0, foot_h);
+    let count_label = Rect::new(area.right() - 156.0, foot_y, 136.0, foot_h);
 
     UnifiedHistoryLayout {
         pill_bar,
@@ -375,7 +375,7 @@ pub fn paint_unified_history(
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.2,
                 weight: if active {
-                    FontWeight::SemiBold
+                    FontWeight::Regular
                 } else {
                     FontWeight::Medium
                 },
@@ -635,7 +635,7 @@ pub fn paint_unified_history(
                     &TextStyle {
                         font_family: "Microsoft YaHei UI".into(),
                         font_size: 9.6,
-                        weight: FontWeight::SemiBold,
+                        weight: FontWeight::Regular,
                         color: Color::from_hex(0xD97706),
                         align: TextAlign::Center,
                         ..Default::default()
@@ -660,7 +660,7 @@ pub fn paint_unified_history(
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 9.6,
-                    weight: FontWeight::SemiBold,
+                    weight: FontWeight::Regular,
                     color: if rack_hov {
                         Color::WHITE
                     } else {
@@ -745,7 +745,7 @@ pub fn paint_unified_history(
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 12.0,
-            weight: FontWeight::SemiBold,
+            weight: FontWeight::Regular,
             color: Color::WHITE,
             align: TextAlign::Center,
             ..Default::default()

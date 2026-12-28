@@ -1393,16 +1393,16 @@ struct MonitorTabRects {
 }
 
 fn build_monitor_tab_rects(area: Rect) -> MonitorTabRects {
-    let x = area.x + 16.0;
-    let w = area.width - 32.0;
-    let hero_y = area.y + 52.0;
-    let btn_toggle = Rect::new(x, hero_y, (w - 154.0).max(200.0), 40.0);
-    let btn_layout = Rect::new(btn_toggle.right() + 10.0, hero_y, 144.0, 40.0);
+    let x = area.x + 20.0;
+    let w = area.width - 40.0;
+    let hero_y = area.y + 60.0;
+    let btn_toggle = Rect::new(x, hero_y, (w - 156.0).max(200.0), 40.0);
+    let btn_layout = Rect::new(btn_toggle.right() + 12.0, hero_y, 144.0, 40.0);
 
-    let grid_y = hero_y + 52.0;
-    let gap = 12.0;
+    let grid_y = hero_y + 56.0;
+    let gap = 14.0;
     let cw = (w - gap) * 0.5;
-    let ch = 164.0;
+    let ch = 208.0;
     let cards = [
         Rect::new(x, grid_y, cw, ch),
         Rect::new(x + cw + gap, grid_y, cw, ch),
@@ -1410,10 +1410,10 @@ fn build_monitor_tab_rects(area: Rect) -> MonitorTabRects {
         Rect::new(x + cw + gap, grid_y + ch + gap, cw, ch),
     ];
 
-    let opt_y = grid_y + ch * 2.0 + gap + 14.0;
-    let opt_gap = 8.0;
+    let opt_y = grid_y + ch * 2.0 + gap + 18.0;
+    let opt_gap = 12.0;
     let ow = (w - opt_gap * 3.0) / 4.0;
-    let oh = 44.0;
+    let oh = 54.0;
     let opts = [
         Rect::new(x, opt_y, ow, oh),
         Rect::new(x + ow + opt_gap, opt_y, ow, oh),
@@ -1515,7 +1515,7 @@ fn paint_monitor_settings(
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 12.8,
-            weight: FontWeight::Bold,
+            weight: FontWeight::Regular,
             color: Color::WHITE,
             align: TextAlign::Center,
             ..Default::default()
@@ -1548,7 +1548,7 @@ fn paint_monitor_settings(
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 12.0,
-            weight: FontWeight::SemiBold,
+            weight: FontWeight::Regular,
             color: accent_hi,
             align: TextAlign::Center,
             ..Default::default()
@@ -1573,7 +1573,7 @@ fn paint_monitor_settings(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.0,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: text_muted,
                 ..Default::default()
             },
@@ -1587,8 +1587,8 @@ fn paint_monitor_settings(
             Rect::new(rc.right() - 146.0, rc.y + 9.0, 132.0, 24.0),
             &TextStyle {
                 font_family: "Consolas".into(),
-                font_size: 16.0,
-                weight: FontWeight::Bold,
+                font_size: 15.5,
+                weight: FontWeight::Regular,
                 color: col,
                 align: TextAlign::Trailing,
                 ..Default::default()
@@ -1635,7 +1635,7 @@ fn paint_monitor_settings(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.0,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: text_muted,
                 ..Default::default()
             },
@@ -1649,8 +1649,8 @@ fn paint_monitor_settings(
             Rect::new(rc.right() - 146.0, rc.y + 9.0, 132.0, 24.0),
             &TextStyle {
                 font_family: "Consolas".into(),
-                font_size: 16.0,
-                weight: FontWeight::Bold,
+                font_size: 15.5,
+                weight: FontWeight::Regular,
                 color: col,
                 align: TextAlign::Trailing,
                 ..Default::default()
@@ -1703,7 +1703,7 @@ fn paint_monitor_settings(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.0,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: text_muted,
                 ..Default::default()
             },
@@ -1714,7 +1714,7 @@ fn paint_monitor_settings(
             &TextStyle {
                 font_family: "Consolas".into(),
                 font_size: 12.2,
-                weight: FontWeight::Bold,
+                weight: FontWeight::Regular,
                 color: Color::from_hex(0x10B981),
                 ..Default::default()
             },
@@ -1725,7 +1725,7 @@ fn paint_monitor_settings(
             &TextStyle {
                 font_family: "Consolas".into(),
                 font_size: 12.2,
-                weight: FontWeight::Bold,
+                weight: FontWeight::Regular,
                 color: Color::from_hex(0x38BDF8),
                 align: TextAlign::Trailing,
                 ..Default::default()
@@ -1776,7 +1776,7 @@ fn paint_monitor_settings(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.0,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: text_muted,
                 ..Default::default()
             },
@@ -1800,7 +1800,7 @@ fn paint_monitor_settings(
             &TextStyle {
                 font_family: "Consolas".into(),
                 font_size: 12.5,
-                weight: FontWeight::Bold,
+                weight: FontWeight::Regular,
                 color: cpu_col,
                 ..Default::default()
             },
@@ -1811,7 +1811,7 @@ fn paint_monitor_settings(
             &TextStyle {
                 font_family: "Consolas".into(),
                 font_size: 12.5,
-                weight: FontWeight::Bold,
+                weight: FontWeight::Regular,
                 color: gpu_col,
                 align: TextAlign::Trailing,
                 ..Default::default()
@@ -1885,21 +1885,21 @@ fn paint_monitor_settings(
         );
         canvas.draw_text(
             title,
-            Rect::new(rc.x + 12.0, rc.y + 6.0, rc.width - 24.0, 17.0),
+            Rect::new(rc.x + 12.0, rc.y + 9.0, rc.width - 24.0, 18.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 11.8,
-                weight: FontWeight::SemiBold,
+                font_size: 12.0,
+                weight: FontWeight::Regular,
                 color: text_primary,
                 ..Default::default()
             },
         );
         canvas.draw_text(
             sub,
-            Rect::new(rc.x + 12.0, rc.y + 23.0, rc.width - 24.0, 15.0),
+            Rect::new(rc.x + 12.0, rc.y + 29.0, rc.width - 24.0, 16.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.0,
+                font_size: 10.2,
                 color: if *active && i < 2 {
                     Color::from_hex(0x10B981)
                 } else {
@@ -1921,28 +1921,28 @@ struct RackTabRects {
 }
 
 fn build_rack_tab_rects(area: Rect) -> RackTabRects {
-    let x = area.x + 16.0;
-    let w = area.width - 32.0;
+    let x = area.x + 20.0;
+    let w = area.width - 40.0;
 
-    let hero_y = area.y + 52.0;
-    let btn_toggle = Rect::new(x, hero_y, (w - 128.0).max(200.0), 40.0);
-    let btn_clear = Rect::new(btn_toggle.right() + 10.0, hero_y, 118.0, 40.0);
+    let hero_y = area.y + 60.0;
+    let btn_toggle = Rect::new(x, hero_y, (w - 130.0).max(200.0), 40.0);
+    let btn_clear = Rect::new(btn_toggle.right() + 12.0, hero_y, 118.0, 40.0);
 
-    let tg_y = hero_y + 52.0;
-    let tg_gap = 10.0;
+    let tg_y = hero_y + 56.0;
+    let tg_gap = 12.0;
     let tg_w = (w - tg_gap) * 0.5;
-    let tg_h = 46.0;
+    let tg_h = 50.0;
     let toggles = [
         Rect::new(x, tg_y, tg_w, tg_h),
         Rect::new(x + tg_w + tg_gap, tg_y, tg_w, tg_h),
-        Rect::new(x, tg_y + tg_h + 8.0, tg_w, tg_h),
-        Rect::new(x + tg_w + tg_gap, tg_y + tg_h + 8.0, tg_w, tg_h),
+        Rect::new(x, tg_y + tg_h + 12.0, tg_w, tg_h),
+        Rect::new(x + tg_w + tg_gap, tg_y + tg_h + 12.0, tg_w, tg_h),
     ];
 
-    let th_y = tg_y + tg_h * 2.0 + 36.0;
-    let th_gap = 10.0;
+    let th_y = tg_y + tg_h * 2.0 + 12.0 + 42.0;
+    let th_gap = 12.0;
     let th_w = (w - th_gap * 3.0) / 4.0;
-    let th_h = 84.0;
+    let th_h = 92.0;
     let themes = [
         Rect::new(x, th_y, th_w, th_h),
         Rect::new(x + (th_w + th_gap), th_y, th_w, th_h),
@@ -1950,17 +1950,17 @@ fn build_rack_tab_rects(area: Rect) -> RackTabRects {
         Rect::new(x + (th_w + th_gap) * 3.0, th_y, th_w, th_h),
     ];
 
-    let sz_y = th_y + th_h + 34.0;
-    let sz_gap = 10.0;
+    let sz_y = th_y + th_h + 40.0;
+    let sz_gap = 12.0;
     let sz_w = (w - sz_gap * 2.0) / 3.0;
-    let sz_h = 34.0;
+    let sz_h = 38.0;
     let sizes = [
         Rect::new(x, sz_y, sz_w, sz_h),
         Rect::new(x + sz_w + sz_gap, sz_y, sz_w, sz_h),
         Rect::new(x + (sz_w + sz_gap) * 2.0, sz_y, sz_w, sz_h),
     ];
 
-    let md_y = sz_y + sz_h + 34.0;
+    let md_y = sz_y + sz_h + 40.0;
     let modes = [
         Rect::new(x, md_y, sz_w, sz_h),
         Rect::new(x + sz_w + sz_gap, md_y, sz_w, sz_h),
@@ -2016,7 +2016,7 @@ fn paint_rack_settings(
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 13.0,
-            weight: FontWeight::Bold,
+            weight: FontWeight::Regular,
             color: Color::WHITE,
             align: TextAlign::Center,
             ..Default::default()
@@ -2045,7 +2045,7 @@ fn paint_rack_settings(
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 12.0,
-            weight: FontWeight::SemiBold,
+            weight: FontWeight::Regular,
             color: if clr_hov {
                 Color::WHITE
             } else {
@@ -2075,18 +2075,18 @@ fn paint_rack_settings(
         );
         canvas.draw_text(
             title,
-            Rect::new(rc.x + 12.0, rc.y + 7.0, rc.width - 66.0, 18.0),
+            Rect::new(rc.x + 14.0, rc.y + 8.0, rc.width - 68.0, 18.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.2,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: text_primary,
                 ..Default::default()
             },
         );
         canvas.draw_text(
             sub,
-            Rect::new(rc.x + 12.0, rc.y + 25.0, rc.width - 66.0, 16.0),
+            Rect::new(rc.x + 14.0, rc.y + 27.0, rc.width - 68.0, 16.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 10.2,
@@ -2094,7 +2094,7 @@ fn paint_rack_settings(
                 ..Default::default()
             },
         );
-        let pill = Rect::new(rc.right() - 48.0, rc.y + 13.0, 36.0, 20.0);
+        let pill = Rect::new(rc.right() - 48.0, rc.y + 15.0, 36.0, 20.0);
         canvas.fill_rounded_rect(
             pill,
             CornerRadius::uniform(10.0),
@@ -2111,11 +2111,11 @@ fn paint_rack_settings(
     // 3. 4 Curated Material Themes with live miniature clothesline swatches
     canvas.draw_text(
         "外观主题 (4 套精选材质配色)",
-        Rect::new(area.x + 16.0, rr.themes[0].y - 22.0, 320.0, 18.0),
+        Rect::new(area.x + 20.0, rr.themes[0].y - 24.0, 320.0, 18.0),
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 11.8,
-            weight: FontWeight::Bold,
+            weight: FontWeight::Regular,
             color: text_muted,
             ..Default::default()
         },
@@ -2141,10 +2141,10 @@ fn paint_rack_settings(
             } else {
                 border.with_alpha(0.6)
             },
-            if active { 2.0 } else { 1.0 },
+            if active { 1.6 } else { 1.0 },
         );
         // Miniature clothesline preview banner
-        let prev = Rect::new(rc.x + 8.0, rc.y + 8.0, rc.width - 16.0, 36.0);
+        let prev = Rect::new(rc.x + 8.0, rc.y + 8.0, rc.width - 16.0, 38.0);
         canvas.fill_rounded_rect(prev, CornerRadius::uniform(6.0), Color::from_hex(*bg_hex));
         canvas.draw_line(
             Point::new(prev.x + 4.0, prev.y + 10.0),
@@ -2170,11 +2170,11 @@ fn paint_rack_settings(
         );
         canvas.draw_text(
             name,
-            Rect::new(rc.x + 8.0, rc.y + 48.0, rc.width - 16.0, 17.0),
+            Rect::new(rc.x + 8.0, rc.y + 51.0, rc.width - 16.0, 17.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.2,
-                weight: FontWeight::Bold,
+                weight: FontWeight::Regular,
                 color: if active { accent_hi } else { text_primary },
                 align: TextAlign::Center,
                 ..Default::default()
@@ -2182,7 +2182,7 @@ fn paint_rack_settings(
         );
         canvas.draw_text(
             desc,
-            Rect::new(rc.x + 8.0, rc.y + 64.0, rc.width - 16.0, 15.0),
+            Rect::new(rc.x + 8.0, rc.y + 68.0, rc.width - 16.0, 15.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 10.0,
@@ -2196,11 +2196,11 @@ fn paint_rack_settings(
     // 4. Size selector
     canvas.draw_text(
         "晾衣架尺寸",
-        Rect::new(area.x + 16.0, rr.sizes[0].y - 21.0, 200.0, 18.0),
+        Rect::new(area.x + 20.0, rr.sizes[0].y - 23.0, 200.0, 18.0),
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 11.8,
-            weight: FontWeight::Bold,
+            weight: FontWeight::Regular,
             color: text_muted,
             ..Default::default()
         },
@@ -2232,11 +2232,7 @@ fn paint_rack_settings(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.0,
-                weight: if active {
-                    FontWeight::Bold
-                } else {
-                    FontWeight::Medium
-                },
+                weight: FontWeight::Regular,
                 color: if active { Color::WHITE } else { text_primary },
                 align: TextAlign::Center,
                 ..Default::default()
@@ -2247,11 +2243,11 @@ fn paint_rack_settings(
     // 5. Display mode selector
     canvas.draw_text(
         "呼出与显示方式",
-        Rect::new(area.x + 16.0, rr.modes[0].y - 21.0, 240.0, 18.0),
+        Rect::new(area.x + 20.0, rr.modes[0].y - 23.0, 240.0, 18.0),
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 11.8,
-            weight: FontWeight::Bold,
+            weight: FontWeight::Regular,
             color: text_muted,
             ..Default::default()
         },
@@ -2290,11 +2286,7 @@ fn paint_rack_settings(
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 11.6,
-                weight: if active {
-                    FontWeight::Bold
-                } else {
-                    FontWeight::Medium
-                },
+                weight: FontWeight::Regular,
                 color: if active { Color::WHITE } else { text_primary },
                 align: TextAlign::Center,
                 ..Default::default()
@@ -2304,16 +2296,16 @@ fn paint_rack_settings(
 
     // 6. Compact interaction guide footer
     let foot = Rect::new(
-        area.x + 16.0,
-        rr.modes[0].bottom() + 18.0,
-        area.width - 32.0,
-        (area.bottom() - rr.modes[0].bottom() - 32.0).max(58.0),
+        area.x + 20.0,
+        rr.modes[0].bottom() + 20.0,
+        area.width - 40.0,
+        (area.bottom() - rr.modes[0].bottom() - 40.0).max(58.0),
     );
     canvas.fill_rounded_rect(foot, CornerRadius::uniform(9.0), row_bg);
     canvas.stroke_rounded_rect(foot, CornerRadius::uniform(9.0), border.with_alpha(0.55), 1.0);
     canvas.draw_text(
         "交互说明：  单击卡片即刻复制并弹出「复制成功」  ·  双击截图置顶贴图 / 双击便签编辑\n横向拖拽卡片让位排序  ·  向下拖出晾衣绳直接贴图  ·  滚轮横向滚动  ·  右键更多批量取下与主题切换",
-        Rect::new(foot.x + 14.0, foot.y + 10.0, foot.width - 28.0, foot.height - 16.0),
+        Rect::new(foot.x + 14.0, foot.y + 12.0, foot.width - 28.0, foot.height - 18.0),
         &TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: 11.2,
@@ -2402,48 +2394,44 @@ impl SettingsWindowDelegate {
             sw_paused: Switch::new(paused, amber, muted),
             sw_autostart: Switch::new(is_autostart_enabled(), Color::from_hex(0x8B5CF6), muted),
             btn_screenshot: Button::new(
-                "屏幕截图 & 滚动长图",
+                "屏幕截图",
                 Color::from_hex(0x0F172A),
                 Color::from_hex(0x1E293B),
                 Color::WHITE,
             )
             .with_icon(IconKind::Camera)
             .with_icon_badge(Color::from_hex(0x059669))
-            .with_subtitle("Ctrl+Alt+A · 标注 / 纵横长图 / OCR / 贴图")
-            .with_border(Color::from_hex(0x10B981).with_alpha(0.45))
+            .with_subtitle("Ctrl+Alt+A")
             .with_radius(10.0),
             btn_lua_demo: Button::new(
-                "运行 Lua 扩展脚本",
+                "Lua 脚本",
                 Color::from_hex(0x0F172A),
                 Color::from_hex(0x1E293B),
                 Color::WHITE,
             )
             .with_icon(IconKind::Code)
             .with_icon_badge(Color::from_hex(0x7C3AED))
-            .with_subtitle("执行 hello_qrcode.lua 并弹出二维码")
-            .with_border(Color::from_hex(0x8B5CF6).with_alpha(0.35))
+            .with_subtitle("运行扩展")
             .with_radius(10.0),
             btn_remote_host: Button::new(
-                "局域网远程屏幕",
+                "远程屏幕",
                 Color::from_hex(0x0F172A),
                 Color::from_hex(0x1E293B),
                 Color::WHITE,
             )
             .with_icon(IconKind::ScreenShare)
             .with_icon_badge(Color::from_hex(0x0284C7))
-            .with_subtitle("端口 :19725 实时共享与本机预览")
-            .with_border(Color::from_hex(0x38BDF8).with_alpha(0.35))
+            .with_subtitle("局域网共享")
             .with_radius(10.0),
             btn_test_find: Button::new(
-                "查找鼠标聚光灯",
+                "查找鼠标",
                 Color::from_hex(0x0F172A),
                 Color::from_hex(0x1E293B),
                 Color::WHITE,
             )
             .with_icon(IconKind::Spotlight)
             .with_icon_badge(Color::from_hex(0x0891B2))
-            .with_subtitle("快速左右晃动鼠标高亮指针位置")
-            .with_border(Color::from_hex(0x06B6D4).with_alpha(0.35))
+            .with_subtitle("聚光灯高亮")
             .with_radius(10.0),
             btn_theme: Button::new(
                 "深浅主题",
@@ -2452,7 +2440,6 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::Theme)
-            .with_border(Color::from_hex(0x334155))
             .with_radius(9.0),
             btn_quit: Button::new(
                 "退出程序",
@@ -2461,7 +2448,6 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::Power)
-            .with_border(Color::from_hex(0x334155))
             .with_radius(9.0),
             btn_min: Button::new(
                 "",
@@ -2483,70 +2469,81 @@ impl SettingsWindowDelegate {
     }
 
     fn layout_rects(&self, size: Size) -> SettingsRects {
-        let pad = 16.0;
-        let titlebar = Rect::new(0.0, 0.0, size.width, 50.0);
-        let btn_close = Rect::new(size.width - 44.0, 11.0, 32.0, 28.0);
-        let btn_min = Rect::new(size.width - 82.0, 11.0, 32.0, 28.0);
-        let title_repo_pill = Rect::new(196.0, 14.0, 92.0, 22.0);
-        let title_mon_pill = Rect::new(btn_min.x - 318.0, 12.0, 304.0, 26.0);
+        let pad = 20.0;
+        let titlebar = Rect::new(0.0, 0.0, size.width, 54.0);
+        let btn_close = Rect::new(size.width - 48.0, 13.0, 32.0, 28.0);
+        let btn_min = Rect::new(size.width - 86.0, 13.0, 32.0, 28.0);
+        let title_repo_pill = Rect::new(202.0, 16.0, 92.0, 22.0);
+        let title_mon_pill = Rect::new(btn_min.x - 320.0, 14.0, 304.0, 26.0);
 
-        let left_card = Rect::new(pad, 58.0, 312.0, size.height - 74.0);
+        let left_card = Rect::new(pad, 62.0, 336.0, (size.height - 82.0).max(520.0));
         let right_card = Rect::new(
-            left_card.right() + 14.0,
-            58.0,
-            (size.width - left_card.right() - 14.0 - pad).max(200.0),
-            size.height - 74.0,
+            left_card.right() + 18.0,
+            62.0,
+            (size.width - left_card.right() - 18.0 - pad).max(240.0),
+            (size.height - 82.0).max(520.0),
         );
 
-        let sw_x = left_card.right() - 56.0;
-        let sw_gesture = Rect::new(sw_x, left_card.y + 44.0, 42.0, 22.0);
-        let sw_keyecho = Rect::new(sw_x, left_card.y + 80.0, 42.0, 22.0);
-        let pill_y = left_card.y + 110.0;
+        let inner_pad = 18.0;
+        let btn_x = left_card.x + inner_pad;
+        let btn_w = left_card.width - inner_pad * 2.0;
+
+        let sw_x = left_card.right() - inner_pad - 42.0;
+        let sw_gesture = Rect::new(sw_x, left_card.y + 48.0, 42.0, 22.0);
+        let sw_keyecho = Rect::new(sw_x, left_card.y + 90.0, 42.0, 22.0);
+        let pill_y = left_card.y + 124.0;
         let keyecho_pos_pills = [
-            Rect::new(left_card.x + 76.0, pill_y, 70.0, 22.0),
-            Rect::new(left_card.x + 152.0, pill_y, 70.0, 22.0),
-            Rect::new(left_card.x + 228.0, pill_y, 70.0, 22.0),
+            Rect::new(left_card.x + 84.0, pill_y, 74.0, 24.0),
+            Rect::new(left_card.x + 164.0, pill_y, 74.0, 24.0),
+            Rect::new(left_card.x + 244.0, pill_y, 74.0, 24.0),
         ];
-        let sw_findmouse = Rect::new(sw_x, left_card.y + 144.0, 42.0, 22.0);
-        let sw_paused = Rect::new(sw_x, left_card.y + 180.0, 42.0, 22.0);
-        let sw_autostart = Rect::new(sw_x, left_card.y + 216.0, 42.0, 22.0);
+        let sw_findmouse = Rect::new(sw_x, left_card.y + 166.0, 42.0, 22.0);
+        let sw_paused = Rect::new(sw_x, left_card.y + 208.0, 42.0, 22.0);
+        let sw_autostart = Rect::new(sw_x, left_card.y + 250.0, 42.0, 22.0);
         let sw_rows = [
-            Rect::new(left_card.x + 8.0, left_card.y + 37.0, left_card.width - 16.0, 35.0),
-            Rect::new(left_card.x + 8.0, left_card.y + 73.0, left_card.width - 16.0, 35.0),
-            Rect::new(left_card.x + 8.0, left_card.y + 137.0, left_card.width - 16.0, 35.0),
-            Rect::new(left_card.x + 8.0, left_card.y + 173.0, left_card.width - 16.0, 35.0),
-            Rect::new(left_card.x + 8.0, left_card.y + 209.0, left_card.width - 16.0, 35.0),
+            Rect::new(left_card.x + 10.0, left_card.y + 40.0, left_card.width - 20.0, 38.0),
+            Rect::new(left_card.x + 10.0, left_card.y + 82.0, left_card.width - 20.0, 38.0),
+            Rect::new(left_card.x + 10.0, left_card.y + 158.0, left_card.width - 20.0, 38.0),
+            Rect::new(left_card.x + 10.0, left_card.y + 200.0, left_card.width - 20.0, 38.0),
+            Rect::new(left_card.x + 10.0, left_card.y + 242.0, left_card.width - 20.0, 38.0),
         ];
 
-        let btn_x = left_card.x + 14.0;
-        let btn_w = left_card.width - 28.0;
-        let card_h = 41.0;
-        let gap = 6.0;
-        let bottom_row_h = 32.0;
-        let bottom_y = left_card.bottom() - bottom_row_h - 12.0;
-        let btn_test_find = Rect::new(btn_x, bottom_y - gap - card_h, btn_w, card_h);
-        let btn_remote_host = Rect::new(btn_x, btn_test_find.y - gap - card_h, btn_w, card_h);
-        let btn_lua_demo = Rect::new(btn_x, btn_remote_host.y - gap - card_h, btn_w, card_h);
-        let btn_screenshot = Rect::new(btn_x, btn_lua_demo.y - gap - card_h, btn_w, card_h);
-
-        let half_w = (btn_w - 8.0) * 0.5;
-        let btn_theme = Rect::new(btn_x, bottom_y, half_w, bottom_row_h);
-        let btn_quit = Rect::new(btn_x + half_w + 8.0, bottom_y, half_w, bottom_row_h);
-        let btn_scroll_key = Rect::new(left_card.right() - 14.0 - 126.0, btn_screenshot.y - 26.0, 126.0, 22.0);
-
-        let ocr_card = Rect::new(btn_x, left_card.y + 290.0, btn_w, 52.0);
-        let ocr_pill_y = ocr_card.y + 4.0;
+        let ocr_card = Rect::new(btn_x, left_card.y + 304.0, btn_w, 60.0);
+        let ocr_pill_y = ocr_card.y + 6.0;
         let ocr_mode_pills = [
-            Rect::new(ocr_card.x + 62.0, ocr_pill_y, 70.0, 20.0),
-            Rect::new(ocr_card.x + 136.0, ocr_pill_y, 70.0, 20.0),
-            Rect::new(ocr_card.x + 210.0, ocr_pill_y, 68.0, 20.0),
+            Rect::new(ocr_card.x + 66.0, ocr_pill_y, 72.0, 22.0),
+            Rect::new(ocr_card.x + 144.0, ocr_pill_y, 72.0, 22.0),
+            Rect::new(ocr_card.x + 222.0, ocr_pill_y, 72.0, 22.0),
         ];
-        let btn_ocr_model = Rect::new(ocr_card.right() - 92.0, ocr_card.y + 28.0, 86.0, 20.0);
+        let btn_ocr_model = Rect::new(ocr_card.right() - 94.0, ocr_card.y + 34.0, 88.0, 20.0);
 
-        let tab_gestures = Rect::new(right_card.x + 14.0, right_card.y + 11.0, 74.0, 28.0);
-        let tab_rack = Rect::new(tab_gestures.right() + 6.0, right_card.y + 11.0, 88.0, 28.0);
-        let tab_monitor = Rect::new(tab_rack.right() + 6.0, right_card.y + 11.0, 82.0, 28.0);
-        let tab_history = Rect::new(tab_monitor.right() + 6.0, right_card.y + 11.0, 108.0, 28.0);
+        // 2x2 minimalist quick-action grid + spacious footer
+        let bottom_row_h = 34.0;
+        let bottom_y = left_card.bottom() - bottom_row_h - 16.0;
+        let half_w = (btn_w - 12.0) * 0.5;
+        let btn_theme = Rect::new(btn_x, bottom_y, half_w, bottom_row_h);
+        let btn_quit = Rect::new(btn_x + half_w + 12.0, bottom_y, half_w, bottom_row_h);
+
+        let tile_h = 52.0;
+        let tile_gap = 12.0;
+        let row1_y = bottom_y - 20.0 - tile_h;
+        let row0_y = row1_y - tile_gap - tile_h;
+        let btn_screenshot = Rect::new(btn_x, row0_y, half_w, tile_h);
+        let btn_test_find = Rect::new(btn_x + half_w + tile_gap, row0_y, half_w, tile_h);
+        let btn_remote_host = Rect::new(btn_x, row1_y, half_w, tile_h);
+        let btn_lua_demo = Rect::new(btn_x + half_w + tile_gap, row1_y, half_w, tile_h);
+
+        let btn_scroll_key = Rect::new(
+            left_card.right() - inner_pad - 128.0,
+            row0_y - 32.0,
+            128.0,
+            24.0,
+        );
+
+        let tab_gestures = Rect::new(right_card.x + 20.0, right_card.y + 14.0, 74.0, 30.0);
+        let tab_rack = Rect::new(tab_gestures.right() + 6.0, right_card.y + 14.0, 88.0, 30.0);
+        let tab_monitor = Rect::new(tab_rack.right() + 6.0, right_card.y + 14.0, 82.0, 30.0);
+        let tab_history = Rect::new(tab_monitor.right() + 6.0, right_card.y + 14.0, 108.0, 30.0);
 
         SettingsRects {
             titlebar,
@@ -2840,7 +2837,7 @@ struct SettingsRects {
 }
 
 impl WindowDelegate for SettingsWindowDelegate {
-    fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, size: Size, dpi_scale: f32) {
+    fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, size: Size, _dpi_scale: f32) {
         let r = self.layout_rects(size);
         let mut state = self.shared.borrow_mut();
         let dark = state.config.dark_mode;
@@ -2854,30 +2851,30 @@ impl WindowDelegate for SettingsWindowDelegate {
 
         let (bg, card_bg, row_bg, border, text_primary, text_muted) = if dark {
             (
-                Color::from_hex(0x0F172A).with_alpha(0.96),
-                Color::from_hex(0x1E293B).with_alpha(0.92),
-                Color::from_hex(0x0F172A).with_alpha(0.65),
-                Color::from_hex(0x334155),
-                Color::from_hex(0xF8FAFC),
+                Color::from_hex(0x0B1120).with_alpha(0.97),
+                Color::from_hex(0x111827).with_alpha(0.94),
+                Color::from_hex(0x1A2333).with_alpha(0.72),
+                Color::from_hex(0x334155).with_alpha(0.55),
+                Color::from_hex(0xF1F5F9),
                 Color::from_hex(0x94A3B8),
             )
         } else {
             (
-                Color::from_hex(0xF8FAFC).with_alpha(0.97),
-                Color::from_hex(0xFFFFFF).with_alpha(0.96),
+                Color::from_hex(0xF4F6F9).with_alpha(0.98),
+                Color::from_hex(0xFFFFFF).with_alpha(0.98),
                 Color::from_hex(0xF1F5F9),
-                Color::from_hex(0xCBD5E1),
+                Color::from_hex(0xCBD5E1).with_alpha(0.70),
                 Color::from_hex(0x0F172A),
-                Color::from_hex(0x475569),
+                Color::from_hex(0x64748B),
             )
         };
 
         let window_rect = Rect::new(1.0, 1.0, size.width - 2.0, size.height - 2.0);
         canvas.fill_rounded_rect(window_rect, CornerRadius::uniform(14.0), bg);
-        canvas.stroke_rounded_rect(window_rect, CornerRadius::uniform(14.0), border, 1.2);
+        canvas.stroke_rounded_rect(window_rect, CornerRadius::uniform(14.0), border, 1.0);
 
         // Native vector Aitiy-RS app logo badge in the title bar + live status dot
-        let logo_rect = Rect::new(16.0, 11.0, 26.0, 26.0);
+        let logo_rect = Rect::new(20.0, 14.0, 26.0, 26.0);
         canvas.fill_rounded_rect(
             logo_rect,
             CornerRadius::uniform(7.0),
@@ -2886,49 +2883,49 @@ impl WindowDelegate for SettingsWindowDelegate {
         canvas.stroke_rounded_rect(
             logo_rect,
             CornerRadius::uniform(7.0),
-            Color::from_hex(0x7DD3FC).with_alpha(0.85),
-            1.1,
+            Color::from_hex(0x7DD3FC).with_alpha(0.75),
+            1.0,
         );
         // Geometric "A" + cyan swoop crossbar matching the embedded Windows .ico
         canvas.draw_line(
-            Point::new(29.0, 16.5),
-            Point::new(22.5, 31.5),
+            Point::new(33.0, 19.5),
+            Point::new(26.5, 34.5),
             Color::WHITE,
-            2.1,
+            2.0,
         );
         canvas.draw_line(
-            Point::new(29.0, 16.5),
-            Point::new(35.5, 31.5),
+            Point::new(33.0, 19.5),
+            Point::new(39.5, 34.5),
             Color::WHITE,
-            2.1,
+            2.0,
         );
         canvas.draw_line(
-            Point::new(24.5, 27.0),
-            Point::new(35.0, 25.0),
+            Point::new(28.5, 30.0),
+            Point::new(39.0, 28.0),
             Color::from_hex(0x7DD3FC),
-            1.7,
+            1.6,
         );
         let status_dot = if state.config.paused {
             Color::from_hex(0xF59E0B)
         } else {
             Color::from_hex(0x10B981)
         };
-        canvas.fill_circle(Point::new(40.0, 35.0), 4.2, bg);
-        canvas.fill_circle(Point::new(40.0, 35.0), 3.0, status_dot);
+        canvas.fill_circle(Point::new(44.0, 38.0), 4.0, bg);
+        canvas.fill_circle(Point::new(44.0, 38.0), 2.8, status_dot);
 
         canvas.draw_text(
             "Aitiy-RS",
-            Rect::new(50.0, 8.0, 82.0, 32.0),
+            Rect::new(56.0, 11.0, 80.0, 32.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 14.5,
-                weight: FontWeight::Bold,
+                font_size: 15.0,
+                weight: FontWeight::Regular,
                 color: text_primary,
                 ..Default::default()
             },
         );
         // Clean live service state pill beside brand name
-        let st_pill = Rect::new(132.0, 15.0, 56.0, 20.0);
+        let st_pill = Rect::new(138.0, 17.0, 54.0, 20.0);
         canvas.fill_rounded_rect(st_pill, CornerRadius::uniform(10.0), status_dot.with_alpha(0.16));
         canvas.stroke_rounded_rect(st_pill, CornerRadius::uniform(10.0), status_dot.with_alpha(0.45), 0.9);
         canvas.draw_text(
@@ -2937,7 +2934,7 @@ impl WindowDelegate for SettingsWindowDelegate {
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 10.2,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: status_dot,
                 align: TextAlign::Center,
                 ..Default::default()
@@ -2971,7 +2968,7 @@ impl WindowDelegate for SettingsWindowDelegate {
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 10.2,
-                weight: FontWeight::Medium,
+                weight: FontWeight::Regular,
                 color: if repo_hov {
                     Color::from_hex(0x38BDF8)
                 } else {
@@ -3037,7 +3034,7 @@ impl WindowDelegate for SettingsWindowDelegate {
             &TextStyle {
                 font_family: "Consolas".into(),
                 font_size: 10.6,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: text_primary,
                 ..Default::default()
             },
@@ -3048,21 +3045,21 @@ impl WindowDelegate for SettingsWindowDelegate {
         // Sync light/dark theme colors onto action card buttons
         let (action_bg, action_hover, action_text, action_sub, sec_bg, win_icon_col) = if dark {
             (
-                Color::from_hex(0x0F172A).with_alpha(0.82),
-                Color::from_hex(0x1E293B),
-                Color::from_hex(0xF8FAFC),
+                Color::from_hex(0x1A2333).with_alpha(0.75),
+                Color::from_hex(0x243147),
+                Color::from_hex(0xF1F5F9),
                 Color::from_hex(0x94A3B8),
-                Color::from_hex(0x0F172A).with_alpha(0.85),
-                Color::from_hex(0xCBD5E1),
+                Color::from_hex(0x1A2333).with_alpha(0.75),
+                Color::from_hex(0x94A3B8),
             )
         } else {
             (
                 Color::from_hex(0xF8FAFC),
-                Color::from_hex(0xE2E8F0),
+                Color::from_hex(0xEEF2F7),
                 Color::from_hex(0x0F172A),
                 Color::from_hex(0x64748B),
                 Color::from_hex(0xF1F5F9),
-                Color::from_hex(0x475569),
+                Color::from_hex(0x64748B),
             )
         };
         for btn in [
@@ -3075,63 +3072,67 @@ impl WindowDelegate for SettingsWindowDelegate {
             btn.bg_hover = action_hover;
             btn.text_color = action_text;
             btn.subtitle_color = action_sub;
+            btn.border_color = Some(border);
         }
         self.btn_theme.bg = sec_bg;
+        self.btn_theme.border_color = Some(border);
         self.btn_theme.text_color = if self.btn_theme.hovered { Color::WHITE } else { action_text };
         self.btn_theme.label = if dark { "浅色外观".into() } else { "深色外观".into() };
         self.btn_quit.bg = sec_bg;
+        self.btn_quit.border_color = Some(border);
         self.btn_quit.text_color = if self.btn_quit.hovered { Color::WHITE } else { action_text };
         self.btn_min.text_color = win_icon_col;
         self.btn_close.text_color = if self.btn_close.hovered { Color::WHITE } else { win_icon_col };
         self.btn_remote_host.label = if state.remote_server.is_some() {
-            "停止远程屏幕共享".into()
+            "停止共享".into()
         } else {
-            "局域网远程屏幕".into()
+            "远程屏幕".into()
         };
 
-        canvas.fill_rounded_rect(r.left_card, CornerRadius::uniform(12.0), card_bg);
-        canvas.stroke_rounded_rect(r.left_card, CornerRadius::uniform(12.0), border, 1.0);
+        canvas.fill_rounded_rect(r.left_card, CornerRadius::uniform(14.0), card_bg);
+        canvas.stroke_rounded_rect(r.left_card, CornerRadius::uniform(14.0), border, 1.0);
 
+        let lx = r.left_card.x + 18.0;
         canvas.draw_text(
-            "核心服务开关",
-            Rect::new(r.left_card.x + 14.0, r.left_card.y + 12.0, 200.0, 24.0),
+            "核心服务",
+            Rect::new(lx, r.left_card.y + 15.0, 200.0, 20.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 13.5,
-                weight: FontWeight::Bold,
-                color: text_primary,
+                font_size: 12.0,
+                weight: FontWeight::Regular,
+                color: text_muted,
                 ..Default::default()
             },
         );
 
         let label_style = TextStyle {
             font_family: "Microsoft YaHei UI".into(),
-            font_size: 12.8,
-            weight: FontWeight::Medium,
+            font_size: 13.0,
+            weight: FontWeight::Regular,
             color: text_primary,
             ..Default::default()
         };
         let sub_style = TextStyle {
             font_family: "Microsoft YaHei UI".into(),
-            font_size: 10.5,
+            font_size: 10.6,
+            weight: FontWeight::Regular,
             color: text_muted,
             ..Default::default()
         };
-        let lx = r.left_card.x + 14.0;
         let sw_rows = [
-            (r.left_card.y + 39.0, "全局右键手势", "按住右键滑动触发常用操作"),
-            (r.left_card.y + 75.0, "按键回显 (KeyEcho)", "屏幕底部悬浮展示快捷键"),
-            (r.left_card.y + 139.0, "晃动查找鼠标", "快速左右晃动高亮光标位置"),
-            (r.left_card.y + 175.0, "临时暂停全部服务", "游戏或演示时一键静默放行"),
-            (r.left_card.y + 211.0, "开机自动启动", "随系统静默启动至托盘"),
+            (r.left_card.y + 42.0, "全局右键手势", "按住右键滑动触发常用操作"),
+            (r.left_card.y + 84.0, "按键回显", "屏幕底部悬浮展示快捷键"),
+            (r.left_card.y + 160.0, "晃动查找鼠标", "快速晃动高亮指针位置"),
+            (r.left_card.y + 202.0, "暂停全部服务", "游戏或演示时一键静默放行"),
+            (r.left_card.y + 244.0, "开机自动启动", "随系统静默启动至托盘"),
         ];
         for (i, (ry, title, desc)) in sw_rows.iter().enumerate() {
             let row_r = r.sw_rows[i];
             if self.cursor_pos.is_some_and(|p| row_r.contains(p)) {
                 canvas.fill_rounded_rect(row_r, CornerRadius::uniform(8.0), row_bg);
             }
-            canvas.draw_text(title, Rect::new(lx, *ry, 224.0, 16.0), &label_style);
-            canvas.draw_text(desc, Rect::new(lx, *ry + 16.0, 224.0, 15.0), &sub_style);
+            canvas.draw_text(title, Rect::new(lx, *ry, 224.0, 17.0), &label_style);
+            canvas.draw_text(desc, Rect::new(lx, *ry + 18.0, 224.0, 15.0), &sub_style);
         }
         self.sw_gesture.paint_at(canvas, r.sw_gesture);
         self.sw_keyecho.paint_at(canvas, r.sw_keyecho);
@@ -3140,14 +3141,14 @@ impl WindowDelegate for SettingsWindowDelegate {
         self.sw_autostart.paint_at(canvas, r.sw_autostart);
 
         // KeyEcho display position selector ("显示位置": 左下角 / 底部居中 / 右下角)
-        let pos_alpha = if state.config.key_echo_enabled { 1.0 } else { 0.55 };
+        let pos_alpha = if state.config.key_echo_enabled { 1.0 } else { 0.48 };
         canvas.draw_text(
             "显示位置",
-            Rect::new(lx, r.left_card.y + 110.0, 56.0, 22.0),
+            Rect::new(lx, r.left_card.y + 124.0, 58.0, 24.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.8,
-                weight: FontWeight::Medium,
+                font_size: 11.0,
+                weight: FontWeight::Regular,
                 color: text_muted.with_alpha(pos_alpha),
                 ..Default::default()
             },
@@ -3157,32 +3158,28 @@ impl WindowDelegate for SettingsWindowDelegate {
             let active = state.config.key_echo_position == *pos;
             let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
             let pill_bg = if active {
-                Color::from_hex(0x10B981).with_alpha(0.92 * pos_alpha)
+                Color::from_hex(0x10B981).with_alpha(0.88 * pos_alpha)
             } else if hov {
-                Color::from_hex(0x10B981).with_alpha(0.18 * pos_alpha)
+                Color::from_hex(0x10B981).with_alpha(0.16 * pos_alpha)
             } else {
                 row_bg
             };
             let pill_border = if active {
-                Color::from_hex(0x10B981).with_alpha(pos_alpha)
+                Color::from_hex(0x10B981).with_alpha(0.9 * pos_alpha)
             } else if hov {
-                Color::from_hex(0x10B981).with_alpha(0.55 * pos_alpha)
+                Color::from_hex(0x10B981).with_alpha(0.45 * pos_alpha)
             } else {
-                border.with_alpha(0.6)
+                border
             };
-            canvas.fill_rounded_rect(pr, CornerRadius::uniform(6.0), pill_bg);
-            canvas.stroke_rounded_rect(pr, CornerRadius::uniform(6.0), pill_border, 1.0);
+            canvas.fill_rounded_rect(pr, CornerRadius::uniform(7.0), pill_bg);
+            canvas.stroke_rounded_rect(pr, CornerRadius::uniform(7.0), pill_border, 1.0);
             canvas.draw_text(
                 pos.label(),
                 pr,
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
-                    font_size: 10.5,
-                    weight: if active {
-                        FontWeight::SemiBold
-                    } else {
-                        FontWeight::Medium
-                    },
+                    font_size: 10.8,
+                    weight: FontWeight::Regular,
                     color: if active {
                         Color::WHITE.with_alpha(pos_alpha)
                     } else {
@@ -3194,58 +3191,25 @@ impl WindowDelegate for SettingsWindowDelegate {
             );
         }
 
-        // Live status pill banner
-        let status_box = Rect::new(lx, r.left_card.y + 248.0, r.left_card.width - 28.0, 36.0);
-        canvas.fill_rounded_rect(status_box, CornerRadius::uniform(8.0), row_bg);
-        canvas.stroke_rounded_rect(
-            status_box,
-            CornerRadius::uniform(8.0),
-            border.with_alpha(0.6),
+        // Subtle section hairline divider
+        canvas.draw_line(
+            Point::new(lx, r.left_card.y + 292.0),
+            Point::new(r.left_card.right() - 18.0, r.left_card.y + 292.0),
+            border,
             1.0,
         );
-        canvas.fill_circle(
-            Point::new(status_box.x + 11.0, status_box.y + 11.5),
-            3.2,
-            status_dot,
-        );
+
+        // OCR Engine selector & local PP-OCRv4 model status card
+        canvas.fill_rounded_rect(r.ocr_card, CornerRadius::uniform(10.0), row_bg);
+        canvas.stroke_rounded_rect(r.ocr_card, CornerRadius::uniform(10.0), border, 1.0);
         canvas.draw_text(
-            &state.last_status,
-            Rect::new(status_box.x + 20.0, status_box.y + 2.0, status_box.width - 26.0, 17.0),
+            "OCR 引擎",
+            Rect::new(r.ocr_card.x + 10.0, r.ocr_card.y + 6.0, 54.0, 22.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 11.0,
-                weight: FontWeight::Medium,
-                color: Color::from_hex(0x38BDF8),
-                ..Default::default()
-            },
-        );
-        canvas.draw_text(
-            &format!("DPI {:.0}% · 按 ✕ 隐藏至托盘 · 原生渲染引擎", dpi_scale * 100.0),
-            Rect::new(status_box.x + 20.0, status_box.y + 19.0, status_box.width - 26.0, 15.0),
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 9.8,
+                weight: FontWeight::Regular,
                 color: text_muted,
-                ..Default::default()
-            },
-        );
-
-        // OCR Engine selector & local PP-OCRv5 model status card
-        canvas.fill_rounded_rect(r.ocr_card, CornerRadius::uniform(8.0), row_bg);
-        canvas.stroke_rounded_rect(
-            r.ocr_card,
-            CornerRadius::uniform(8.0),
-            border.with_alpha(0.6),
-            1.0,
-        );
-        canvas.draw_text(
-            "OCR 引擎",
-            Rect::new(r.ocr_card.x + 8.0, r.ocr_card.y + 4.0, 52.0, 20.0),
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.6,
-                weight: FontWeight::SemiBold,
-                color: text_primary,
                 ..Default::default()
             },
         );
@@ -3254,32 +3218,28 @@ impl WindowDelegate for SettingsWindowDelegate {
             let active = state.config.ocr_engine == *mode;
             let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
             let bg = if active {
-                Color::from_hex(0x7C3AED).with_alpha(0.92)
+                Color::from_hex(0x7C3AED).with_alpha(0.88)
             } else if hov {
-                Color::from_hex(0x8B5CF6).with_alpha(0.22)
+                Color::from_hex(0x8B5CF6).with_alpha(0.18)
             } else {
                 card_bg
             };
             let bd = if active {
-                Color::from_hex(0x8B5CF6)
+                Color::from_hex(0x8B5CF6).with_alpha(0.9)
             } else if hov {
-                Color::from_hex(0x8B5CF6).with_alpha(0.6)
+                Color::from_hex(0x8B5CF6).with_alpha(0.5)
             } else {
-                border.with_alpha(0.55)
+                border
             };
-            canvas.fill_rounded_rect(pr, CornerRadius::uniform(5.0), bg);
-            canvas.stroke_rounded_rect(pr, CornerRadius::uniform(5.0), bd, 1.0);
+            canvas.fill_rounded_rect(pr, CornerRadius::uniform(6.0), bg);
+            canvas.stroke_rounded_rect(pr, CornerRadius::uniform(6.0), bd, 1.0);
             canvas.draw_text(
                 mode.label(),
                 pr,
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
-                    font_size: 10.0,
-                    weight: if active {
-                        FontWeight::SemiBold
-                    } else {
-                        FontWeight::Medium
-                    },
+                    font_size: 10.4,
+                    weight: FontWeight::Regular,
                     color: if active { Color::WHITE } else { text_primary.with_alpha(0.88) },
                     align: TextAlign::Center,
                     ..Default::default()
@@ -3303,22 +3263,28 @@ impl WindowDelegate for SettingsWindowDelegate {
         } else {
             (
                 Color::from_hex(0x94A3B8),
-                "未下载模型 · 默认原生增强",
+                "未下载模型 · 原生增强",
                 "下载模型 15M",
                 Color::from_hex(0x7C3AED),
             )
         };
         canvas.fill_circle(
-            Point::new(r.ocr_card.x + 12.0, r.ocr_card.y + 38.0),
+            Point::new(r.ocr_card.x + 14.0, r.ocr_card.y + 44.0),
             3.0,
             ocr_dot,
         );
         canvas.draw_text(
             ocr_status_txt,
-            Rect::new(r.ocr_card.x + 20.0, r.ocr_card.y + 28.0, r.btn_ocr_model.x - r.ocr_card.x - 24.0, 20.0),
+            Rect::new(
+                r.ocr_card.x + 22.0,
+                r.ocr_card.y + 34.0,
+                r.btn_ocr_model.x - r.ocr_card.x - 26.0,
+                20.0,
+            ),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.0,
+                font_size: 10.4,
+                weight: FontWeight::Regular,
                 color: text_muted,
                 ..Default::default()
             },
@@ -3326,17 +3292,17 @@ impl WindowDelegate for SettingsWindowDelegate {
         let ocr_btn_hov = self.cursor_pos.is_some_and(|p| r.btn_ocr_model.contains(p));
         canvas.fill_rounded_rect(
             r.btn_ocr_model,
-            CornerRadius::uniform(5.0),
+            CornerRadius::uniform(6.0),
             if ocr_btn_hov && !state.ocr_downloading {
-                ocr_btn_col.with_alpha(0.95)
+                ocr_btn_col.with_alpha(0.92)
             } else {
-                ocr_btn_col.with_alpha(0.20)
+                ocr_btn_col.with_alpha(0.14)
             },
         );
         canvas.stroke_rounded_rect(
             r.btn_ocr_model,
-            CornerRadius::uniform(5.0),
-            ocr_btn_col.with_alpha(0.75),
+            CornerRadius::uniform(6.0),
+            ocr_btn_col.with_alpha(0.55),
             1.0,
         );
         canvas.draw_text(
@@ -3344,8 +3310,8 @@ impl WindowDelegate for SettingsWindowDelegate {
             r.btn_ocr_model,
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 9.8,
-                weight: FontWeight::SemiBold,
+                font_size: 10.2,
+                weight: FontWeight::Regular,
                 color: if ocr_btn_hov && !state.ocr_downloading {
                     Color::WHITE
                 } else {
@@ -3356,13 +3322,33 @@ impl WindowDelegate for SettingsWindowDelegate {
             },
         );
 
+        // Clean single-line live status whisper strip
+        let status_box = Rect::new(lx, r.left_card.y + 374.0, r.left_card.width - 36.0, 30.0);
+        canvas.fill_rounded_rect(status_box, CornerRadius::uniform(8.0), row_bg);
+        canvas.fill_circle(
+            Point::new(status_box.x + 12.0, status_box.y + 15.0),
+            3.0,
+            status_dot,
+        );
         canvas.draw_text(
-            "快捷功能",
-            Rect::new(lx, r.btn_screenshot.y - 24.0, 100.0, 20.0),
+            &state.last_status,
+            Rect::new(status_box.x + 22.0, status_box.y, status_box.width - 28.0, status_box.height),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.8,
+                weight: FontWeight::Regular,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+
+        canvas.draw_text(
+            "快捷工具",
+            Rect::new(lx, r.btn_screenshot.y - 30.0, 100.0, 22.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 12.0,
-                weight: FontWeight::Bold,
+                weight: FontWeight::Regular,
                 color: text_muted,
                 ..Default::default()
             },
@@ -3375,17 +3361,17 @@ impl WindowDelegate for SettingsWindowDelegate {
         let sk_bg = if rebinding {
             Color::from_hex(0xD97706)
         } else if sk_hov {
-            Color::from_hex(0x0284C7).with_alpha(0.24)
+            Color::from_hex(0x0284C7).with_alpha(0.18)
         } else {
             row_bg
         };
         let sk_border = if rebinding {
             Color::from_hex(0xF59E0B)
         } else {
-            Color::from_hex(0x38BDF8).with_alpha(0.55)
+            border
         };
-        canvas.fill_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(6.0), sk_bg);
-        canvas.stroke_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(6.0), sk_border, 1.0);
+        canvas.fill_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(7.0), sk_bg);
+        canvas.stroke_rounded_rect(r.btn_scroll_key, CornerRadius::uniform(7.0), sk_border, 1.0);
         canvas.draw_text(
             &if rebinding {
                 "请按任意键...".into()
@@ -3396,11 +3382,11 @@ impl WindowDelegate for SettingsWindowDelegate {
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 10.6,
-                weight: FontWeight::SemiBold,
+                weight: FontWeight::Regular,
                 color: if rebinding {
                     Color::WHITE
                 } else {
-                    Color::from_hex(0x38BDF8)
+                    text_muted
                 },
                 align: TextAlign::Center,
                 ..Default::default()
@@ -3414,8 +3400,8 @@ impl WindowDelegate for SettingsWindowDelegate {
         self.btn_theme.paint_at(canvas, r.btn_theme);
         self.btn_quit.paint_at(canvas, r.btn_quit);
 
-        canvas.fill_rounded_rect(r.right_card, CornerRadius::uniform(12.0), card_bg);
-        canvas.stroke_rounded_rect(r.right_card, CornerRadius::uniform(12.0), border, 1.0);
+        canvas.fill_rounded_rect(r.right_card, CornerRadius::uniform(14.0), card_bg);
+        canvas.stroke_rounded_rect(r.right_card, CornerRadius::uniform(14.0), border, 1.0);
 
         // Right-card top tabs: unified modern segmented pill track [手势 | 悬浮晾衣架 | 硬件监控 | 历史]
         let tab_track = Rect::new(
@@ -3472,11 +3458,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 12.0,
-                    weight: if active {
-                        FontWeight::Bold
-                    } else {
-                        FontWeight::Medium
-                    },
+                    weight: FontWeight::Regular,
                     color: if active { Color::WHITE } else { text_primary },
                     align: TextAlign::Center,
                     ..Default::default()
@@ -3484,24 +3466,17 @@ impl WindowDelegate for SettingsWindowDelegate {
             );
         }
 
-        // Right-aligned shortcut hint chip
-        let chip = Rect::new(r.right_card.right() - 236.0, r.right_card.y + 13.0, 222.0, 24.0);
-        let chip_col = if dark {
-            Color::from_hex(0x38BDF8)
-        } else {
-            Color::from_hex(0x0369A1)
-        };
-        canvas.fill_rounded_rect(chip, CornerRadius::uniform(6.0), chip_col.with_alpha(0.12));
-        canvas.stroke_rounded_rect(chip, CornerRadius::uniform(6.0), chip_col.with_alpha(0.38), 1.0);
+        // Right-aligned subtle shortcut hint
+        let chip = Rect::new(r.right_card.right() - 246.0, r.right_card.y + 17.0, 226.0, 24.0);
         canvas.draw_text(
             "Ctrl+Alt+ A截图 · R晾衣架 · M监控",
             chip,
             &TextStyle {
-                font_family: "Consolas".into(),
-                font_size: 10.2,
-                weight: FontWeight::SemiBold,
-                color: chip_col,
-                align: TextAlign::Center,
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.6,
+                weight: FontWeight::Regular,
+                color: text_muted,
+                align: TextAlign::Trailing,
                 ..Default::default()
             },
         );
@@ -5412,8 +5387,8 @@ fn main() {
             WindowConfig {
                 title: "Aitiy-RS 控制中心".into(),
                 class_name: "AitiyRS.Settings".into(),
-                width: 1060,
-                height: 680,
+                width: 1120,
+                height: 720,
                 borderless: true,
                 transparent: true,
                 initially_visible: !start_minimized,

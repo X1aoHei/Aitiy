@@ -850,11 +850,11 @@ impl Button {
             let title_h = rect.height * 0.46;
             canvas.draw_text(
                 &self.label,
-                Rect::new(text_x, rect.y + 4.0, text_w, title_h),
+                Rect::new(text_x, rect.y + 7.0, text_w, title_h),
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: self.font_size,
-                    weight: FontWeight::SemiBold,
+                    weight: FontWeight::Regular,
                     color: self.text_color,
                     align: TextAlign::Leading,
                     ..Default::default()
@@ -862,7 +862,7 @@ impl Button {
             );
             canvas.draw_text(
                 sub,
-                Rect::new(text_x, rect.y + title_h + 1.0, text_w, rect.height - title_h - 6.0),
+                Rect::new(text_x, rect.y + title_h + 4.0, text_w, rect.height - title_h - 9.0),
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 10.5,
