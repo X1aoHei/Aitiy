@@ -12,8 +12,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_WEIGHT_SEMI_LIGHT,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_TEXT_RANGE,
@@ -55,38 +56,68 @@ impl<'a> D2DCanvas<'a> {
         Some(brush)
     }
 
-    fn get_text_format(&self, style: &TextStyle) -> Option<IDWriteTextFormat> {
-        let weight_id = match style.weight {
-            FontWeight::Light => 0,
-            FontWeight::Regular => 1,
-            FontWeight::Medium => 2,
-            FontWeight::SemiBold => 3,
-            FontWeight::Bold => 4,
+    fn resolve_family_and_weight<'b>(&'b self, style: &'b TextStyle) -> (&'b str, DWRITE_FONT_WEIGHT) {
+        let is_ui_alias = matches!(
+            style.font_family.as_str(),
+            "" | "Microsoft YaHei UI" | "Microsoft YaHei" | "Segoe UI"
+        );
+        let is_mono_alias = style.font_family == "Consolas";
+
+        let family: &str = if is_ui_alias {
+            self.device.ui_font_family.as_str()
+        } else if is_mono_alias {
+            self.device.mono_font_family.as_str()
+        } else {
+            style.font_family.as_str()
         };
+
+        let weight = if is_ui_alias || is_mono_alias {
+            // Optical size-adaptive sleek weight: genuinely slender Light (300) for standard &
+            // heading sizes, SemiLight (350) for tiny captions (<11.5px) to stay crisp at 96 DPI.
+            match style.weight {
+                FontWeight::Light => DWRITE_FONT_WEIGHT_LIGHT,
+                FontWeight::Regular => {
+                    if style.font_size >= 11.5 {
+                        DWRITE_FONT_WEIGHT_LIGHT
+                    } else {
+                        DWRITE_FONT_WEIGHT_SEMI_LIGHT
+                    }
+                }
+                FontWeight::Medium => DWRITE_FONT_WEIGHT_SEMI_LIGHT,
+                FontWeight::SemiBold => DWRITE_FONT_WEIGHT_NORMAL,
+                FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
+            }
+        } else {
+            match style.weight {
+                FontWeight::Light => DWRITE_FONT_WEIGHT_LIGHT,
+                FontWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+                FontWeight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
+                FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
+            }
+        };
+        (family, weight)
+    }
+
+    fn get_text_format(&self, style: &TextStyle) -> Option<IDWriteTextFormat> {
+        let (resolved_family, dwrite_weight) = self.resolve_family_and_weight(style);
         let align_id = match style.align {
             TextAlign::Leading => 0,
             TextAlign::Center => 1,
             TextAlign::Trailing => 2,
         };
         let key = TextFormatKey {
-            family: style.font_family.clone(),
+            family: resolved_family.to_string(),
             size_bits: style.font_size.to_bits(),
-            weight: weight_id,
+            weight: dwrite_weight.0 as u16,
             italic: style.italic,
             align: align_id,
             top_aligned: style.top_aligned,
         };
 
         self.device.get_or_create_text_format(key, |dwrite| {
-            let family = HSTRING::from(style.font_family.as_str());
+            let family = HSTRING::from(resolved_family);
             let locale = HSTRING::from("zh-CN");
-            let weight = match style.weight {
-                FontWeight::Light => DWRITE_FONT_WEIGHT_LIGHT,
-                FontWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
-                FontWeight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
-                FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
-            };
             let font_style = if style.italic {
                 DWRITE_FONT_STYLE_ITALIC
             } else {
@@ -97,7 +128,7 @@ impl<'a> D2DCanvas<'a> {
                     .CreateTextFormat(
                         &family,
                         None,
-                        weight,
+                        dwrite_weight,
                         font_style,
                         DWRITE_FONT_STRETCH_NORMAL,
                         style.font_size,

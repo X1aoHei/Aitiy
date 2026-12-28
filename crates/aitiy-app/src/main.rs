@@ -3467,9 +3467,9 @@ impl WindowDelegate for SettingsWindowDelegate {
         }
 
         // Right-aligned subtle shortcut hint
-        let chip = Rect::new(r.right_card.right() - 246.0, r.right_card.y + 17.0, 226.0, 24.0);
+        let chip = Rect::new(r.right_card.right() - 254.0, r.right_card.y + 17.0, 234.0, 24.0);
         canvas.draw_text(
-            "Ctrl+Alt+ A截图 · R晾衣架 · M监控",
+            "Ctrl+Alt+A 截图 · R 晾衣架 · M 监控",
             chip,
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
@@ -5259,7 +5259,7 @@ fn main() {
         key_echo: KeyEchoState::new(),
         find_mouse: FindMouseState::new(),
         virtual_rect,
-        last_status: "就绪 · Ctrl+Alt+A 截图 · Ctrl+Alt+R 悬浮晾衣架 · Ctrl+Alt+M 硬件监控".into(),
+        last_status: "就绪 · 各项后台服务运行正常".into(),
         tray: None,
         active_screenshot: None,
         active_long_screenshot: None,

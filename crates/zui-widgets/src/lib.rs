@@ -893,7 +893,7 @@ impl Button {
                         &TextStyle {
                             font_family: "Microsoft YaHei UI".into(),
                             font_size: 10.2,
-                            weight: FontWeight::Medium,
+                            weight: FontWeight::Regular,
                             color: self.text_color.with_alpha(0.92),
                             align: TextAlign::Center,
                             ..Default::default()
@@ -920,7 +920,7 @@ impl Button {
             let style = TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: self.font_size,
-                weight: FontWeight::Medium,
+                weight: FontWeight::Regular,
                 color: self.text_color,
                 align: TextAlign::Leading,
                 ..Default::default()
@@ -948,7 +948,7 @@ impl Button {
         let style = TextStyle {
             font_family: "Microsoft YaHei UI".into(),
             font_size: self.font_size,
-            weight: FontWeight::Medium,
+            weight: FontWeight::Regular,
             color: self.text_color,
             align: TextAlign::Center,
             ..Default::default()

@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
-    D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
@@ -24,7 +24,8 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -55,6 +56,8 @@ pub struct NativeGraphicsDevice {
     pub dwrite_factory: IDWriteFactory,
     pub dcomp_device: IDCompositionDevice,
     pub round_stroke: Option<ID2D1StrokeStyle>,
+    pub ui_font_family: String,
+    pub mono_font_family: String,
     text_format_cache: RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>,
 }
 
@@ -62,10 +65,57 @@ pub struct NativeGraphicsDevice {
 pub(crate) struct TextFormatKey {
     pub family: String,
     pub size_bits: u32,
-    pub weight: u8,
+    pub weight: u16,
     pub italic: bool,
     pub align: u8,
     pub top_aligned: bool,
+}
+
+const UI_FONT_CANDIDATES: &[&str] = &[
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "HarmonyOS Sans SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "OPPOSans",
+    "MiSans",
+    "DengXian",
+    "Microsoft YaHei UI",
+];
+
+const MONO_FONT_CANDIDATES: &[&str] = &[
+    "SF Mono",
+    "JetBrains Mono",
+    "Cascadia Mono",
+    "Consolas",
+];
+
+fn resolve_preferred_font(
+    dwrite: &IDWriteFactory,
+    candidates: &[&str],
+    fallback: &str,
+) -> String {
+    unsafe {
+        let mut collection: Option<IDWriteFontCollection> = None;
+        if dwrite
+            .GetSystemFontCollection(&mut collection, false)
+            .is_ok()
+        {
+            if let Some(col) = collection {
+                for &name in candidates {
+                    let wide = windows::core::HSTRING::from(name);
+                    let mut index = 0u32;
+                    let mut exists = windows::core::BOOL(0);
+                    if col.FindFamilyName(&wide, &mut index, &mut exists).is_ok()
+                        && exists.as_bool()
+                    {
+                        return name.to_string();
+                    }
+                }
+            }
+        }
+    }
+    fallback.to_string()
 }
 
 impl NativeGraphicsDevice {
@@ -156,7 +206,16 @@ impl NativeGraphicsDevice {
                 .ok()
                 .and_then(|s| s.cast::<ID2D1StrokeStyle>().ok());
 
-            info!("Initialized shared NativeGraphicsDevice (D3D11 + DXGI + DComp + D2D + DWrite)");
+            let ui_font_family =
+                resolve_preferred_font(&dwrite_factory, UI_FONT_CANDIDATES, "Microsoft YaHei UI");
+            let mono_font_family =
+                resolve_preferred_font(&dwrite_factory, MONO_FONT_CANDIDATES, "Consolas");
+
+            info!(
+                ui_font = %ui_font_family,
+                mono_font = %mono_font_family,
+                "Initialized shared NativeGraphicsDevice (D3D11 + DXGI + DComp + D2D + DWrite)"
+            );
             Ok(Self {
                 d3d_device,
                 dxgi_device,
@@ -166,6 +225,8 @@ impl NativeGraphicsDevice {
                 dwrite_factory,
                 dcomp_device,
                 round_stroke,
+                ui_font_family,
+                mono_font_family,
                 text_format_cache: RefCell::new(HashMap::new()),
             })
         }
@@ -274,6 +335,8 @@ impl DCompSurface {
                 .d2d_device
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                 .map_err(|e| SurfaceError::Backend(format!("CreateDeviceContext failed: {e}")))?;
+            // Smooth macOS-style grayscale text antialiasing with zero ClearType color fringing
+            d2d_context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
             let solid_brush = d2d_context
                 .CreateSolidColorBrush(
