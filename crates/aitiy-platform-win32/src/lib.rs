@@ -15,6 +15,8 @@ pub mod keyboard_hook;
 #[cfg(windows)]
 pub mod mouse_hook;
 #[cfg(windows)]
+pub mod ocr_onnx;
+#[cfg(windows)]
 pub mod ocr_winrt;
 #[cfg(windows)]
 pub mod shell;
@@ -54,6 +56,11 @@ pub use instance::{trim_process_working_set, SingleInstanceGuard};
 pub use keyboard_hook::{KeyboardHookEvent, Win32KeyboardHook};
 #[cfg(windows)]
 pub use mouse_hook::{replay_right_click_at, MouseHookAction, MouseHookEvent, Win32MouseHook};
+#[cfg(windows)]
+pub use ocr_onnx::{
+    clear_ppocr_session_cache, download_ppocr_models, find_onnxruntime_dll, recognize_with_mode,
+    PaddleOnnxOcrEngine,
+};
 #[cfg(windows)]
 pub use ocr_winrt::Win32OcrEngine;
 #[cfg(windows)]

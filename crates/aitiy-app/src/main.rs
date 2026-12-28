@@ -23,21 +23,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aitiy_actions::execute_action;
 use aitiy_config::{
-    format_vk_short_name, normalize_toggle_vk, ActionId, AppConfig, KeyEchoPosition,
+    format_vk_short_name, normalize_toggle_vk, ActionId, AppConfig, KeyEchoPosition, OcrEngineMode,
 };
 use aitiy_gesture::GestureRecognizer;
 use aitiy_hud::{format_vk_label, FindMouseState, KeyEchoState};
 use aitiy_lua::{run_lua_script, LuaHost, ScriptManager};
-use aitiy_ocr::OcrEngine;
+use aitiy_ocr::OcrModelStore;
 use aitiy_platform::{ActionExecutor, ScreenCapture, WindowManager};
 use aitiy_platform_win32::{
     add_clipboard_listener, clipboard_sequence_number, copy_bgra_to_clipboard,
-    enumerate_visible_windows, focus_window_at_point, format_gb_pair, format_net_speed,
-    get_clipboard_bgra, get_clipboard_text, is_autostart_enabled, remove_clipboard_listener,
-    replay_right_click_at, set_autostart_enabled, set_clipboard_text, shell_open,
-    show_tray_context_menu, DedicatedHookThread, HardwareSnapshot, HookInputMessage,
-    HookSharedFlags, SingleInstanceGuard, SystemMonitorSampler, TrayCommand, Win32ActionExecutor,
-    Win32OcrEngine, Win32ScreenCapture, Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY,
+    download_ppocr_models, enumerate_visible_windows, focus_window_at_point, format_gb_pair,
+    format_net_speed, get_clipboard_bgra, get_clipboard_text, is_autostart_enabled,
+    recognize_with_mode, remove_clipboard_listener, replay_right_click_at, set_autostart_enabled,
+    set_clipboard_text, shell_open, show_tray_context_menu, DedicatedHookThread, HardwareSnapshot,
+    HookInputMessage, HookSharedFlags, SingleInstanceGuard, SystemMonitorSampler, TrayCommand,
+    Win32ActionExecutor, Win32ScreenCapture, Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY,
     WM_CLIPBOARDUPDATE,
 };
 use aitiy_qr::{decode_qr_from_bgra, generate_qr_bgra};
@@ -155,6 +155,10 @@ enum BgCompletion {
         toast: Option<String>,
     },
     HardwareSample(HardwareSnapshot),
+    OcrDownloadFinished {
+        ready: bool,
+        toast: String,
+    },
 }
 
 fn post_app_msg(settings_hwnd: HWND, msg: u32) {
@@ -205,6 +209,9 @@ struct SharedAppState {
     rack_win: Option<Rc<Win32Window>>,
     monitor_state: Rc<RefCell<MonitorSharedState>>,
     monitor_win: Option<Rc<Win32Window>>,
+    ocr_store: OcrModelStore,
+    ocr_model_ready: bool,
+    ocr_downloading: bool,
 }
 
 impl SharedAppState {
@@ -794,13 +801,25 @@ fn launch_screenshot(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
                     }
                     ScreenshotResult::RunOcr(img) => {
                         let tx = bg_tx.clone();
-                        toast_msg = Some("正在识别文字 (OCR)...".into());
+                        let mode = s.config.ocr_engine;
+                        let store = s.ocr_store.clone();
+                        toast_msg = Some(format!("正在识别文字 ({})...", mode.label()));
                         thread::spawn(move || {
-                            let msg = match Win32OcrEngine.recognize(&img) {
+                            let msg = match recognize_with_mode(&img, mode, &store) {
                                 Ok(r) if !r.text.trim().is_empty() => {
                                     let _ = set_clipboard_text(&r.text);
-                                    let preview: String = r.text.chars().take(24).collect();
-                                    format!("OCR 已复制: {preview}")
+                                    let single_line: String = r
+                                        .text
+                                        .replace(['\r', '\n'], " ")
+                                        .chars()
+                                        .take(22)
+                                        .collect();
+                                    let tag = if r.engine_name.contains("PP-OCR") {
+                                        "PP-OCRv4"
+                                    } else {
+                                        "原生增强"
+                                    };
+                                    format!("OCR[{tag}] 已复制: {single_line}")
                                 }
                                 Ok(_) => "OCR: 未识别到文字".into(),
                                 Err(e) => format!("OCR 失败: {e}"),
@@ -2498,10 +2517,10 @@ impl SettingsWindowDelegate {
 
         let btn_x = left_card.x + 14.0;
         let btn_w = left_card.width - 28.0;
-        let card_h = 48.0;
-        let gap = 8.0;
-        let bottom_row_h = 34.0;
-        let bottom_y = left_card.bottom() - bottom_row_h - 14.0;
+        let card_h = 41.0;
+        let gap = 6.0;
+        let bottom_row_h = 32.0;
+        let bottom_y = left_card.bottom() - bottom_row_h - 12.0;
         let btn_test_find = Rect::new(btn_x, bottom_y - gap - card_h, btn_w, card_h);
         let btn_remote_host = Rect::new(btn_x, btn_test_find.y - gap - card_h, btn_w, card_h);
         let btn_lua_demo = Rect::new(btn_x, btn_remote_host.y - gap - card_h, btn_w, card_h);
@@ -2511,6 +2530,15 @@ impl SettingsWindowDelegate {
         let btn_theme = Rect::new(btn_x, bottom_y, half_w, bottom_row_h);
         let btn_quit = Rect::new(btn_x + half_w + 8.0, bottom_y, half_w, bottom_row_h);
         let btn_scroll_key = Rect::new(left_card.right() - 14.0 - 126.0, btn_screenshot.y - 26.0, 126.0, 22.0);
+
+        let ocr_card = Rect::new(btn_x, left_card.y + 290.0, btn_w, 52.0);
+        let ocr_pill_y = ocr_card.y + 4.0;
+        let ocr_mode_pills = [
+            Rect::new(ocr_card.x + 62.0, ocr_pill_y, 70.0, 20.0),
+            Rect::new(ocr_card.x + 136.0, ocr_pill_y, 70.0, 20.0),
+            Rect::new(ocr_card.x + 210.0, ocr_pill_y, 68.0, 20.0),
+        ];
+        let btn_ocr_model = Rect::new(ocr_card.right() - 92.0, ocr_card.y + 28.0, 86.0, 20.0);
 
         let tab_gestures = Rect::new(right_card.x + 14.0, right_card.y + 11.0, 74.0, 28.0);
         let tab_rack = Rect::new(tab_gestures.right() + 6.0, right_card.y + 11.0, 88.0, 28.0);
@@ -2532,6 +2560,9 @@ impl SettingsWindowDelegate {
             sw_paused,
             sw_autostart,
             sw_rows,
+            ocr_card,
+            ocr_mode_pills,
+            btn_ocr_model,
             btn_screenshot,
             btn_lua_demo,
             btn_remote_host,
@@ -2789,6 +2820,9 @@ struct SettingsRects {
     sw_paused: Rect,
     sw_autostart: Rect,
     sw_rows: [Rect; 5],
+    ocr_card: Rect,
+    ocr_mode_pills: [Rect; 3],
+    btn_ocr_model: Rect,
     btn_screenshot: Rect,
     btn_lua_demo: Rect,
     btn_remote_host: Rect,
@@ -3158,25 +3192,25 @@ impl WindowDelegate for SettingsWindowDelegate {
         }
 
         // Live status pill banner
-        let status_box = Rect::new(lx, r.left_card.y + 250.0, r.left_card.width - 28.0, 42.0);
-        canvas.fill_rounded_rect(status_box, CornerRadius::uniform(9.0), row_bg);
+        let status_box = Rect::new(lx, r.left_card.y + 248.0, r.left_card.width - 28.0, 36.0);
+        canvas.fill_rounded_rect(status_box, CornerRadius::uniform(8.0), row_bg);
         canvas.stroke_rounded_rect(
             status_box,
-            CornerRadius::uniform(9.0),
+            CornerRadius::uniform(8.0),
             border.with_alpha(0.6),
             1.0,
         );
         canvas.fill_circle(
-            Point::new(status_box.x + 12.0, status_box.y + 14.0),
-            3.5,
+            Point::new(status_box.x + 11.0, status_box.y + 11.5),
+            3.2,
             status_dot,
         );
         canvas.draw_text(
             &state.last_status,
-            Rect::new(status_box.x + 22.0, status_box.y + 4.0, status_box.width - 30.0, 20.0),
+            Rect::new(status_box.x + 20.0, status_box.y + 2.0, status_box.width - 26.0, 17.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 11.5,
+                font_size: 11.0,
                 weight: FontWeight::Medium,
                 color: Color::from_hex(0x38BDF8),
                 ..Default::default()
@@ -3184,11 +3218,137 @@ impl WindowDelegate for SettingsWindowDelegate {
         );
         canvas.draw_text(
             &format!("DPI {:.0}% · 按 ✕ 隐藏至托盘 · 原生渲染引擎", dpi_scale * 100.0),
-            Rect::new(status_box.x + 22.0, status_box.y + 23.0, status_box.width - 30.0, 16.0),
+            Rect::new(status_box.x + 20.0, status_box.y + 19.0, status_box.width - 26.0, 15.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.2,
+                font_size: 9.8,
                 color: text_muted,
+                ..Default::default()
+            },
+        );
+
+        // OCR Engine selector & local PP-OCRv5 model status card
+        canvas.fill_rounded_rect(r.ocr_card, CornerRadius::uniform(8.0), row_bg);
+        canvas.stroke_rounded_rect(
+            r.ocr_card,
+            CornerRadius::uniform(8.0),
+            border.with_alpha(0.6),
+            1.0,
+        );
+        canvas.draw_text(
+            "OCR 引擎",
+            Rect::new(r.ocr_card.x + 8.0, r.ocr_card.y + 4.0, 52.0, 20.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.6,
+                weight: FontWeight::SemiBold,
+                color: text_primary,
+                ..Default::default()
+            },
+        );
+        for (idx, mode) in OcrEngineMode::ALL.iter().enumerate() {
+            let pr = r.ocr_mode_pills[idx];
+            let active = state.config.ocr_engine == *mode;
+            let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
+            let bg = if active {
+                Color::from_hex(0x7C3AED).with_alpha(0.92)
+            } else if hov {
+                Color::from_hex(0x8B5CF6).with_alpha(0.22)
+            } else {
+                card_bg
+            };
+            let bd = if active {
+                Color::from_hex(0x8B5CF6)
+            } else if hov {
+                Color::from_hex(0x8B5CF6).with_alpha(0.6)
+            } else {
+                border.with_alpha(0.55)
+            };
+            canvas.fill_rounded_rect(pr, CornerRadius::uniform(5.0), bg);
+            canvas.stroke_rounded_rect(pr, CornerRadius::uniform(5.0), bd, 1.0);
+            canvas.draw_text(
+                mode.label(),
+                pr,
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 10.0,
+                    weight: if active {
+                        FontWeight::SemiBold
+                    } else {
+                        FontWeight::Medium
+                    },
+                    color: if active { Color::WHITE } else { text_primary.with_alpha(0.88) },
+                    align: TextAlign::Center,
+                    ..Default::default()
+                },
+            );
+        }
+        let (ocr_dot, ocr_status_txt, ocr_btn_txt, ocr_btn_col) = if state.ocr_downloading {
+            (
+                Color::from_hex(0xF59E0B),
+                "正在下载 PP-OCRv4 模型...",
+                "下载中...",
+                Color::from_hex(0xD97706),
+            )
+        } else if state.ocr_model_ready {
+            (
+                Color::from_hex(0x10B981),
+                "PP-OCRv4 本地模型已就绪",
+                "打开目录",
+                Color::from_hex(0x059669),
+            )
+        } else {
+            (
+                Color::from_hex(0x94A3B8),
+                "未下载模型 · 默认原生增强",
+                "下载模型 15M",
+                Color::from_hex(0x7C3AED),
+            )
+        };
+        canvas.fill_circle(
+            Point::new(r.ocr_card.x + 12.0, r.ocr_card.y + 38.0),
+            3.0,
+            ocr_dot,
+        );
+        canvas.draw_text(
+            ocr_status_txt,
+            Rect::new(r.ocr_card.x + 20.0, r.ocr_card.y + 28.0, r.btn_ocr_model.x - r.ocr_card.x - 24.0, 20.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.0,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+        let ocr_btn_hov = self.cursor_pos.is_some_and(|p| r.btn_ocr_model.contains(p));
+        canvas.fill_rounded_rect(
+            r.btn_ocr_model,
+            CornerRadius::uniform(5.0),
+            if ocr_btn_hov && !state.ocr_downloading {
+                ocr_btn_col.with_alpha(0.95)
+            } else {
+                ocr_btn_col.with_alpha(0.20)
+            },
+        );
+        canvas.stroke_rounded_rect(
+            r.btn_ocr_model,
+            CornerRadius::uniform(5.0),
+            ocr_btn_col.with_alpha(0.75),
+            1.0,
+        );
+        canvas.draw_text(
+            ocr_btn_txt,
+            r.btn_ocr_model,
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 9.8,
+                weight: FontWeight::SemiBold,
+                color: if ocr_btn_hov && !state.ocr_downloading {
+                    Color::WHITE
+                } else {
+                    text_primary
+                },
+                align: TextAlign::Center,
                 ..Default::default()
             },
         );
@@ -3692,6 +3852,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                     || r.title_mon_pill.contains(p)
                     || r.btn_scroll_key.contains(p)
                     || r.keyecho_pos_pills.iter().any(|x| x.contains(p))
+                    || r.ocr_mode_pills.iter().any(|x| x.contains(p))
+                    || r.btn_ocr_model.contains(p)
                     || r.sw_rows.iter().any(|x| x.contains(p))
             };
             if matches!(m.kind, MouseEventKind::Move) {
@@ -3889,6 +4051,85 @@ impl WindowDelegate for SettingsWindowDelegate {
                             self.sw_autostart.checked = is_autostart_enabled();
                             show_toast(&self.shared, hwnd, e);
                         }
+                    }
+                    return EventResponse::HANDLED;
+                }
+                for (idx, mode) in OcrEngineMode::ALL.iter().enumerate() {
+                    if r.ocr_mode_pills[idx].contains(m.position) {
+                        let hwnd = *self.self_hwnd.borrow();
+                        let msg = {
+                            let mut s = self.shared.borrow_mut();
+                            s.ocr_model_ready = s.ocr_store.is_ppocr_ready();
+                            s.config.ocr_engine = *mode;
+                            s.save_config();
+                            if *mode == OcrEngineMode::PaddleOnnx && !s.ocr_model_ready {
+                                "已选 PP-OCRv4（点「下载模型」启用，当前回退原生增强）".into()
+                            } else {
+                                format!("OCR 引擎已切换为: {}", mode.label())
+                            }
+                        };
+                        show_toast(&self.shared, hwnd, msg);
+                        return EventResponse::HANDLED;
+                    }
+                }
+                if r.btn_ocr_model.contains(m.position) {
+                    let hwnd = *self.self_hwnd.borrow();
+                    let (ready, downloading, store, tx) = {
+                        let mut s = self.shared.borrow_mut();
+                        if !s.ocr_downloading {
+                            s.ocr_model_ready = s.ocr_store.is_ppocr_ready();
+                        }
+                        (
+                            s.ocr_model_ready,
+                            s.ocr_downloading,
+                            s.ocr_store.clone(),
+                            s.bg_tx.clone(),
+                        )
+                    };
+                    if downloading {
+                        return EventResponse::HANDLED;
+                    }
+                    if ready {
+                        let _ = std::fs::create_dir_all(&store.local_dir);
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(&store.local_dir)
+                            .spawn();
+                        show_toast(
+                            &self.shared,
+                            hwnd,
+                            format!("已打开模型目录: {}", store.local_dir.display()),
+                        );
+                    } else {
+                        {
+                            let mut s = self.shared.borrow_mut();
+                            s.ocr_downloading = true;
+                            s.last_status = format!(
+                                "正在下载 PP-OCRv4 模型至 {} ...",
+                                store.local_dir.display()
+                            );
+                        }
+                        show_toast(&self.shared, hwnd, "开始下载 PP-OCRv4 高精度模型 (~15MB)...");
+                        let hwnd_raw = hwnd.0 as isize;
+                        thread::spawn(move || {
+                            let (ok, msg) = match download_ppocr_models(&store) {
+                                Ok(()) => (
+                                    true,
+                                    format!(
+                                        "PP-OCRv4 模型已就绪 ({})",
+                                        store.local_dir.display()
+                                    ),
+                                ),
+                                Err(e) => (false, format!("模型下载失败: {e}")),
+                            };
+                            send_bg_completion(
+                                &tx,
+                                hwnd_raw,
+                                BgCompletion::OcrDownloadFinished {
+                                    ready: ok,
+                                    toast: msg,
+                                },
+                            );
+                        });
                     }
                     return EventResponse::HANDLED;
                 }
@@ -4654,6 +4895,15 @@ impl WindowDelegate for SettingsWindowDelegate {
                         // Repaint Control Center so the titlebar live hardware pill & Monitor tab stay fresh
                         need_repaint = true;
                     }
+                    BgCompletion::OcrDownloadFinished { ready, toast } => {
+                        {
+                            let mut s = self.shared.borrow_mut();
+                            s.ocr_downloading = false;
+                            s.ocr_model_ready = ready || s.ocr_store.is_ppocr_ready();
+                        }
+                        show_toast(&self.shared, hwnd, toast);
+                        need_repaint = true;
+                    }
                 }
             }
             if need_repaint {
@@ -5014,6 +5264,9 @@ fn main() {
         rack_win: None,
         monitor_state: Rc::clone(&monitor_state),
         monitor_win: None,
+        ocr_store: OcrModelStore::default(),
+        ocr_model_ready: OcrModelStore::default().is_ppocr_ready(),
+        ocr_downloading: false,
     }));
     shared.borrow().sync_hook_flags();
 

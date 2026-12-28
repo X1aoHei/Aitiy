@@ -57,11 +57,13 @@ png = "0.17"
 rqrr = { version = "0.9", default-features = false }
 qrcode = { version = "0.14", default-features = false }
 mlua = { version = "0.10", features = ["lua54", "vendored"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }
 windows-numerics = "0.2"
 
 [workspace.dependencies.windows]
 version = "0.61"
 features = [
+    "Globalization",
     "Graphics_Imaging",
     "Media_Ocr",
     "Security_Cryptography",

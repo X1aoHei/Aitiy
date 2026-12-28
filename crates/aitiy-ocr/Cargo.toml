@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 aitiy-screenshot.workspace = true
 thiserror.workspace = true
+zui-core.workspace = true

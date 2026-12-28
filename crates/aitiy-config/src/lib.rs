@@ -416,6 +416,34 @@ impl KeyEchoPosition {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEngineMode {
+    /// Automatically uses local PaddleOCR PP-OCRv5 when downloaded, otherwise enhanced WinRT OCR.
+    #[default]
+    Auto,
+    /// Native Windows.Media.Ocr with bicubic upscaling, dark-mode inversion, and CJK layout cleanup.
+    WinRt,
+    /// Local offline PaddleOCR PP-OCRv5 ONNX engine (falls back to WinRT if models are missing).
+    PaddleOnnx,
+}
+
+impl OcrEngineMode {
+    pub const ALL: [OcrEngineMode; 3] = [
+        OcrEngineMode::Auto,
+        OcrEngineMode::WinRt,
+        OcrEngineMode::PaddleOnnx,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OcrEngineMode::Auto => "自动优选",
+            OcrEngineMode::WinRt => "原生增强",
+            OcrEngineMode::PaddleOnnx => "PP-OCRv4",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -425,6 +453,8 @@ pub struct AppConfig {
     pub key_echo_enabled: bool,
     #[serde(default)]
     pub key_echo_position: KeyEchoPosition,
+    #[serde(default)]
+    pub ocr_engine: OcrEngineMode,
     #[serde(default = "default_true")]
     pub find_mouse_enabled: bool,
     /// Virtual-Key code used to start/pause auto-scrolling during Long Screenshot (default: Space = 0x20).
@@ -482,6 +512,7 @@ impl Default for AppConfig {
             show_tray_icon: true,
             key_echo_enabled: true,
             key_echo_position: KeyEchoPosition::default(),
+            ocr_engine: OcrEngineMode::default(),
             find_mouse_enabled: true,
             long_scroll_toggle_vk: default_long_scroll_vk(),
             rack: RackConfig::default(),
@@ -576,9 +607,18 @@ mod tests {
             assert_eq!(back.key_echo_position, pos);
         }
 
-        // Legacy config JSON missing `key_echo_position` falls back to BottomLeft.
+        // Legacy config JSON missing `key_echo_position` / `ocr_engine` falls back cleanly.
         let legacy: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.key_echo_position, KeyEchoPosition::BottomLeft);
+        assert_eq!(legacy.ocr_engine, OcrEngineMode::Auto);
+
+        for mode in OcrEngineMode::ALL {
+            let mut c = AppConfig::default();
+            c.ocr_engine = mode;
+            let raw = serde_json::to_string(&c).unwrap();
+            let back: AppConfig = serde_json::from_str(&raw).unwrap();
+            assert_eq!(back.ocr_engine, mode);
+        }
     }
 
     #[test]
