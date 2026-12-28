@@ -1,5 +1,6 @@
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
 };
@@ -45,9 +46,12 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// Hints Windows to trim unused physical working-set pages when idling in the system tray.
+/// Compacts the process heap and hints Windows to trim unused physical working-set pages.
 pub fn trim_process_working_set() {
     unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }

@@ -327,6 +327,12 @@ impl ClipboardHistoryStore {
         self.save_index();
     }
 
+    /// Releases decoded BGRA thumbnails from RAM while keeping on-disk images intact;
+    /// thumbnails reload lazily when the History tab is opened again.
+    pub fn clear_thumbnails(&mut self) {
+        self.thumbs.clear();
+    }
+
     fn sort_pinned_first(&mut self) {
         self.entries.sort_by(|a, b| {
             b.pinned

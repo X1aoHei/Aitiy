@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use aitiy_config::OcrEngineMode;
 use aitiy_ocr::postprocess::{join_line_words, merge_tiled_lines, WordBox};
@@ -19,18 +21,22 @@ use ort::value::Tensor;
 use tracing::{info, warn};
 use zui_core::Rect;
 
+use crate::instance::trim_process_working_set;
 use crate::ocr_winrt::Win32OcrEngine;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PPOCR_IDLE_EVICT_SECS: u64 = 30;
 
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 static PPOCR_CACHE: Mutex<Option<CachedPpOcr>> = Mutex::new(None);
+static PPOCR_REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 struct CachedPpOcr {
     model_dir: PathBuf,
     det: Session,
     rec: Session,
     charset: Vec<String>,
+    last_used: Instant,
 }
 
 /// Locates a usable `onnxruntime.dll` (custom model dir -> executable dir -> Windows 11 System32).
@@ -132,40 +138,47 @@ fn ensure_sessions_loaded<'a>(
             )));
         }
         let env = ensure_ort_initialized(store)?;
+        // Cap to 2 threads and disable ORT memory-pattern pre-allocation & thread spinning
+        // to keep peak RAM low while maintaining ~60ms warm inference.
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
+            .map(|n| n.get().clamp(1, 2))
             .unwrap_or(2);
 
-        let det = Session::builder(env)
-            .map_err(|e| OcrError::Failed(format!("ORT det builder failed: {e}")))?
-            .with_intra_threads(threads)
-            .map_err(|e| OcrError::Failed(format!("ORT det threads failed: {e}")))?
-            .commit_from_file(store.det_model_path())
-            .map_err(|e| OcrError::Failed(format!("加载 det 模型失败: {e}")))?;
+        let build_low_ram = |path: PathBuf, tag: &str| -> Result<Session, OcrError> {
+            Session::builder(env)
+                .map_err(|e| OcrError::Failed(format!("ORT {tag} builder failed: {e}")))?
+                .with_intra_threads(threads)
+                .map_err(|e| OcrError::Failed(format!("ORT {tag} threads failed: {e}")))?
+                .with_memory_pattern(false)
+                .map_err(|e| OcrError::Failed(format!("ORT {tag} mem pattern failed: {e}")))?
+                .with_config_entry("session.intra_op.allow_spinning", "0")
+                .map_err(|e| OcrError::Failed(format!("ORT {tag} spinning config failed: {e}")))?
+                .commit_from_file(path)
+                .map_err(|e| OcrError::Failed(format!("加载 {tag} 模型失败: {e}")))
+        };
 
-        let rec = Session::builder(env)
-            .map_err(|e| OcrError::Failed(format!("ORT rec builder failed: {e}")))?
-            .with_intra_threads(threads)
-            .map_err(|e| OcrError::Failed(format!("ORT rec threads failed: {e}")))?
-            .commit_from_file(store.rec_model_path())
-            .map_err(|e| OcrError::Failed(format!("加载 rec 模型失败: {e}")))?;
+        let det = build_low_ram(store.det_model_path(), "det")?;
+        let rec = build_low_ram(store.rec_model_path(), "rec")?;
 
         let charset = load_rec_charset(&rec, &store.local_dir)?;
         info!(
             chars = charset.len(),
             dir = %store.local_dir.display(),
-            "Loaded PaddleOCR PP-OCRv4 ONNX sessions"
+            "Loaded PaddleOCR PP-OCRv4 ONNX sessions (low-RAM mode)"
         );
         *guard = Some(CachedPpOcr {
             model_dir: store.local_dir.clone(),
             det,
             rec,
             charset,
+            last_used: Instant::now(),
         });
     }
-    guard
+    let cached = guard
         .as_mut()
-        .ok_or_else(|| OcrError::Unavailable("PP-OCRv4 session missing".into()))
+        .ok_or_else(|| OcrError::Unavailable("PP-OCRv4 session missing".into()))?;
+    cached.last_used = Instant::now();
+    Ok(cached)
 }
 
 /// Clears cached ONNX sessions (e.g. after downloading fresh models or to reclaim RAM).
@@ -173,6 +186,62 @@ pub fn clear_ppocr_session_cache() {
     if let Ok(mut g) = PPOCR_CACHE.lock() {
         *g = None;
     }
+}
+
+/// Evicts cached PP-OCRv4 ONNX sessions if idle for at least `max_idle`, freeing ~80-120 MB RAM.
+/// Returns `true` if a cached session was dropped.
+pub fn evict_ppocr_if_idle(max_idle: Duration) -> bool {
+    let evicted = if let Ok(mut g) = PPOCR_CACHE.lock() {
+        if g.as_ref().is_some_and(|c| c.last_used.elapsed() >= max_idle) {
+            *g = None;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if evicted {
+        info!("Evicted idle PP-OCRv4 ONNX sessions to reclaim RAM");
+        trim_process_working_set();
+    }
+    evicted
+}
+
+fn arm_ppocr_idle_reaper() {
+    if PPOCR_REAPER_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let idle_limit = Duration::from_secs(PPOCR_IDLE_EVICT_SECS);
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let remaining = if let Ok(g) = PPOCR_CACHE.lock() {
+                match g.as_ref() {
+                    Some(c) => {
+                        let elapsed = c.last_used.elapsed();
+                        if elapsed >= idle_limit {
+                            Some(Duration::ZERO)
+                        } else {
+                            Some(idle_limit - elapsed)
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            match remaining {
+                None => break,
+                Some(rem) if rem.is_zero() => {
+                    evict_ppocr_if_idle(idle_limit);
+                    break;
+                }
+                Some(_) => continue,
+            }
+        }
+        PPOCR_REAPER_RUNNING.store(false, Ordering::Release);
+    });
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -590,6 +659,9 @@ impl OcrEngine for PaddleOnnxOcrEngine {
         }
 
         let lines = merge_tiled_lines(&tile_results);
+        cached.last_used = Instant::now();
+        drop(guard);
+        arm_ppocr_idle_reaper();
         let text = lines.join("\n");
         Ok(OcrResult {
             text,

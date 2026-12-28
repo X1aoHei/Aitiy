@@ -358,7 +358,7 @@ impl CanvasBackend for D2DCanvas<'_> {
                     img_width * 4,
                     &props,
                 ) {
-                    if self.cached_bitmaps.len() >= 12 {
+                    if self.cached_bitmaps.len() >= 8 {
                         self.cached_bitmaps.remove(0);
                     }
                     self.cached_bitmaps.push(CachedBitmap {

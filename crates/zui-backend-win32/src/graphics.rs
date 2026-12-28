@@ -191,8 +191,10 @@ impl NativeGraphicsDevice {
         Some(created)
     }
 
-    /// Instructs the DXGI / D3D11 driver to release temporary GPU allocations while idle.
+    /// Instructs the DXGI / D3D11 driver to release temporary GPU allocations while idle
+    /// and clears cached DirectWrite text format objects.
     pub fn trim_gpu_memory(&self) {
+        self.text_format_cache.borrow_mut().clear();
         if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
             unsafe {
                 dxgi3.Trim();

@@ -242,6 +242,12 @@ impl HistoryStore {
         self.save_index();
     }
 
+    /// Releases decoded BGRA thumbnails from RAM while keeping the on-disk index intact;
+    /// thumbnails reload lazily when the History tab is opened again.
+    pub fn clear_thumbnails(&mut self) {
+        self.thumbs.clear();
+    }
+
     fn save_index(&self) {
         let _ = fs::create_dir_all(&self.base_dir);
         if let Ok(json) = serde_json::to_string_pretty(&self.entries) {

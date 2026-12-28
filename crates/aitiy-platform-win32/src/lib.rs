@@ -58,8 +58,8 @@ pub use keyboard_hook::{KeyboardHookEvent, Win32KeyboardHook};
 pub use mouse_hook::{replay_right_click_at, MouseHookAction, MouseHookEvent, Win32MouseHook};
 #[cfg(windows)]
 pub use ocr_onnx::{
-    clear_ppocr_session_cache, download_ppocr_models, find_onnxruntime_dll, recognize_with_mode,
-    PaddleOnnxOcrEngine,
+    clear_ppocr_session_cache, download_ppocr_models, evict_ppocr_if_idle, find_onnxruntime_dll,
+    recognize_with_mode, PaddleOnnxOcrEngine,
 };
 #[cfg(windows)]
 pub use ocr_winrt::Win32OcrEngine;

@@ -32,13 +32,13 @@ use aitiy_ocr::OcrModelStore;
 use aitiy_platform::{ActionExecutor, ScreenCapture, WindowManager};
 use aitiy_platform_win32::{
     add_clipboard_listener, clipboard_sequence_number, copy_bgra_to_clipboard,
-    download_ppocr_models, enumerate_visible_windows, focus_window_at_point, format_gb_pair,
-    format_net_speed, get_clipboard_bgra, get_clipboard_text, is_autostart_enabled,
+    download_ppocr_models, enumerate_visible_windows, evict_ppocr_if_idle, focus_window_at_point,
+    format_gb_pair, format_net_speed, get_clipboard_bgra, get_clipboard_text, is_autostart_enabled,
     recognize_with_mode, remove_clipboard_listener, replay_right_click_at, set_autostart_enabled,
-    set_clipboard_text, shell_open, show_tray_context_menu, DedicatedHookThread, HardwareSnapshot,
-    HookInputMessage, HookSharedFlags, SingleInstanceGuard, SystemMonitorSampler, TrayCommand,
-    Win32ActionExecutor, Win32ScreenCapture, Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY,
-    WM_CLIPBOARDUPDATE,
+    set_clipboard_text, shell_open, show_tray_context_menu, trim_process_working_set,
+    DedicatedHookThread, HardwareSnapshot, HookInputMessage, HookSharedFlags, SingleInstanceGuard,
+    SystemMonitorSampler, TrayCommand, Win32ActionExecutor, Win32ScreenCapture, Win32TrayIcon,
+    Win32WindowManager, WM_AITIY_TRAY, WM_CLIPBOARDUPDATE,
 };
 use aitiy_qr::{decode_qr_from_bgra, generate_qr_bgra};
 use aitiy_remote_screen::{RemoteScreenServer, DEFAULT_PORT};
@@ -74,8 +74,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, KillTimer, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WM_APP, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
+    GetCursorPos, IsWindowVisible, KillTimer, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
+    WM_RBUTTONUP,
 };
 use zui_backend_win32::{
     post_quit, run_win32_message_loop, trim_shared_gpu_memory, D2DCanvas, Win32Window,
@@ -2334,6 +2335,7 @@ struct SettingsWindowDelegate {
     right_tab: RightTab,
     gesture_tab: GestureTabState,
     last_caret_phase: bool,
+    last_idle_trim: Instant,
     history_category: HistoryCategory,
     history_only_pinned: bool,
     history_page: usize,
@@ -2389,6 +2391,7 @@ impl SettingsWindowDelegate {
             right_tab: RightTab::Gestures,
             gesture_tab: GestureTabState::new(),
             last_caret_phase: false,
+            last_idle_trim: Instant::now(),
             history_category: HistoryCategory::All,
             history_only_pinned: false,
             history_page: 0,
@@ -3969,6 +3972,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                     return EventResponse::HANDLED;
                 }
                 if r.title_mon_pill.contains(m.position) {
+                    if self.right_tab == RightTab::History {
+                        let mut s = self.shared.borrow_mut();
+                        s.history.clear_thumbnails();
+                        s.clipboard_history.clear_thumbnails();
+                    }
                     self.right_tab = RightTab::Monitor;
                     return EventResponse::HANDLED;
                 }
@@ -4147,6 +4155,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                     return EventResponse::HANDLED;
                 }
                 if r.tab_gestures.contains(m.position) {
+                    if self.right_tab == RightTab::History {
+                        let mut s = self.shared.borrow_mut();
+                        s.history.clear_thumbnails();
+                        s.clipboard_history.clear_thumbnails();
+                    }
                     self.right_tab = RightTab::Gestures;
                     return EventResponse::HANDLED;
                 }
@@ -4155,10 +4168,20 @@ impl WindowDelegate for SettingsWindowDelegate {
                     return EventResponse::HANDLED;
                 }
                 if r.tab_rack.contains(m.position) {
+                    if self.right_tab == RightTab::History {
+                        let mut s = self.shared.borrow_mut();
+                        s.history.clear_thumbnails();
+                        s.clipboard_history.clear_thumbnails();
+                    }
                     self.right_tab = RightTab::Rack;
                     return EventResponse::HANDLED;
                 }
                 if r.tab_monitor.contains(m.position) {
+                    if self.right_tab == RightTab::History {
+                        let mut s = self.shared.borrow_mut();
+                        s.history.clear_thumbnails();
+                        s.clipboard_history.clear_thumbnails();
+                    }
                     self.right_tab = RightTab::Monitor;
                     return EventResponse::HANDLED;
                 }
@@ -4688,15 +4711,37 @@ impl WindowDelegate for SettingsWindowDelegate {
         if self.right_tab == RightTab::History {
             self.right_tab = RightTab::Gestures;
         }
-        trim_shared_gpu_memory();
+        {
+            let mut s = self.shared.borrow_mut();
+            s.history.clear_thumbnails();
+            s.clipboard_history.clear_thumbnails();
+        }
+        // Schedule post-hide GC so working-set trim runs AFTER WM_CLOSE finishes SW_HIDE + surface.trim()
+        let hwnd = *self.self_hwnd.borrow();
+        schedule_gc(hwnd);
         true
     }
 
-    fn on_timer(&mut self, _hwnd: HWND, timer_id: usize) -> bool {
+    fn on_timer(&mut self, hwnd: HWND, timer_id: usize) -> bool {
         if timer_id != TIMER_RACK_EDGE {
             return false;
         }
         let mut need_repaint = false;
+        if self.last_idle_trim.elapsed() >= Duration::from_secs(30) {
+            self.last_idle_trim = Instant::now();
+            let evicted_ocr = evict_ppocr_if_idle(Duration::from_secs(30));
+            let idle_for_trim = {
+                let s = self.shared.borrow();
+                !s.screenshot_active
+                    && s.active_long_screenshot.is_none()
+                    && s.active_long_preview.is_none()
+            };
+            let settings_hidden = unsafe { !IsWindowVisible(hwnd).as_bool() };
+            if idle_for_trim && (evicted_ocr || settings_hidden) {
+                trim_shared_gpu_memory();
+                trim_process_working_set();
+            }
+        }
         if self.right_tab == RightTab::Gestures && self.gesture_tab.needs_caret_blink() {
             if let Some(ref ed) = self.gesture_tab.editor {
                 let phase = (ed.caret_epoch.elapsed().as_millis() / 530) % 2 == 0;
@@ -5033,6 +5078,7 @@ impl WindowDelegate for SettingsWindowDelegate {
         if msg == WM_AITIY_GC {
             gc_shared_windows(&self.shared);
             trim_shared_gpu_memory();
+            trim_process_working_set();
             return true;
         }
         if msg == WM_HOTKEY {
@@ -5545,6 +5591,7 @@ fn main() {
     }
 
     settings_win.set_timer(TIMER_RACK_EDGE, 75);
+    schedule_gc(settings_win.hwnd());
 
     unsafe {
         let _ = RegisterHotKey(
