@@ -44,6 +44,7 @@ pub enum ActionId {
     Screenshot,
     ToggleRack,
     ToggleMonitor,
+    ToggleRuler,
     OpenHistory,
     ShowDesktop,
     VolumeMute,
@@ -150,6 +151,7 @@ pub fn action_default_label(action: &ActionId) -> String {
         ActionId::Screenshot => "屏幕截图".into(),
         ActionId::ToggleRack => "呼出悬浮晾衣架".into(),
         ActionId::ToggleMonitor => "开关硬件监控".into(),
+        ActionId::ToggleRuler => "开关屏幕标尺".into(),
         ActionId::OpenHistory => "打开历史记录".into(),
         ActionId::ShowDesktop => "显示桌面".into(),
         ActionId::VolumeMute => "静音切换".into(),
@@ -195,6 +197,7 @@ pub fn action_description(action: &ActionId) -> String {
         ActionId::Screenshot => "启动 Aitiy 屏幕截图 & 长图".into(),
         ActionId::ToggleRack => "展开或收起悬浮晾衣架".into(),
         ActionId::ToggleMonitor => "显示或隐藏硬件实时监控".into(),
+        ActionId::ToggleRuler => "显示或关闭高精度屏幕标尺".into(),
         ActionId::OpenHistory => "打开截图与剪贴板历史画廊".into(),
         ActionId::ShowDesktop => "快速显示桌面 (Win+D)".into(),
         ActionId::VolumeMute => "切换系统扬声器静音".into(),
@@ -444,6 +447,104 @@ impl OcrEngineMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulerOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl RulerOrientation {
+    pub fn label(self) -> &'static str {
+        match self {
+            RulerOrientation::Horizontal => "横向标尺",
+            RulerOrientation::Vertical => "竖向标尺",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            RulerOrientation::Horizontal => RulerOrientation::Vertical,
+            RulerOrientation::Vertical => RulerOrientation::Horizontal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulerZeroOrigin {
+    /// 0 at left edge (horizontal) or top edge (vertical)
+    #[default]
+    Start,
+    /// 0 at exact center (-N ... 0 ... +N)
+    Center,
+    /// 0 at right edge (horizontal) or bottom edge (vertical)
+    End,
+    /// Custom zero-tick offset in physical pixels from start edge
+    Custom(i32),
+}
+
+impl RulerZeroOrigin {
+    pub fn resolved_px(self, total_px: i32) -> i32 {
+        let max_px = total_px.max(1);
+        match self {
+            RulerZeroOrigin::Start => 0,
+            RulerZeroOrigin::Center => max_px / 2,
+            RulerZeroOrigin::End => max_px,
+            RulerZeroOrigin::Custom(px) => px.clamp(0, max_px),
+        }
+    }
+
+    pub fn short_label(self, orientation: RulerOrientation) -> &'static str {
+        match (self, orientation) {
+            (RulerZeroOrigin::Start, RulerOrientation::Horizontal) => "左端",
+            (RulerZeroOrigin::Start, RulerOrientation::Vertical) => "顶端",
+            (RulerZeroOrigin::Center, _) => "居中",
+            (RulerZeroOrigin::End, RulerOrientation::Horizontal) => "右端",
+            (RulerZeroOrigin::End, RulerOrientation::Vertical) => "底端",
+            (RulerZeroOrigin::Custom(_), _) => "自定义",
+        }
+    }
+
+    pub fn cycle_preset(self) -> Self {
+        match self {
+            RulerZeroOrigin::Start => RulerZeroOrigin::Center,
+            RulerZeroOrigin::Center => RulerZeroOrigin::End,
+            RulerZeroOrigin::End | RulerZeroOrigin::Custom(_) => RulerZeroOrigin::Start,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RulerConfig {
+    /// Disabled by default so zero window/GPU memory is allocated until explicitly opened.
+    pub enabled: bool,
+    pub orientation: RulerOrientation,
+    pub zero_origin: RulerZeroOrigin,
+    /// Ruler length in physical pixels (default 720, clamped 260..=3840).
+    pub length_px: u32,
+    /// Translucent glass opacity in 0.55..=0.98.
+    pub opacity: f32,
+    pub pos_x: Option<i32>,
+    pub pos_y: Option<i32>,
+}
+
+impl Default for RulerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            orientation: RulerOrientation::Horizontal,
+            zero_origin: RulerZeroOrigin::Start,
+            length_px: 720,
+            opacity: 0.90,
+            pos_x: None,
+            pos_y: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -464,6 +565,8 @@ pub struct AppConfig {
     pub rack: RackConfig,
     #[serde(default)]
     pub monitor: MonitorConfig,
+    #[serde(default)]
+    pub ruler: RulerConfig,
     pub excluded_processes: Vec<String>,
     pub gesture: GestureConfig,
 }
@@ -517,6 +620,7 @@ impl Default for AppConfig {
             long_scroll_toggle_vk: default_long_scroll_vk(),
             rack: RackConfig::default(),
             monitor: MonitorConfig::default(),
+            ruler: RulerConfig::default(),
             excluded_processes: vec![
                 "cs2.exe".into(),
                 "VALORANT-Win64-Shipping.exe".into(),
@@ -607,10 +711,20 @@ mod tests {
             assert_eq!(back.key_echo_position, pos);
         }
 
-        // Legacy config JSON missing `key_echo_position` / `ocr_engine` falls back cleanly.
+        // Legacy config JSON missing `key_echo_position` / `ocr_engine` / `ruler` falls back cleanly.
         let legacy: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.key_echo_position, KeyEchoPosition::BottomLeft);
         assert_eq!(legacy.ocr_engine, OcrEngineMode::Auto);
+        assert!(!legacy.ruler.enabled);
+        assert_eq!(legacy.ruler.orientation, RulerOrientation::Horizontal);
+        assert_eq!(legacy.ruler.zero_origin, RulerZeroOrigin::Start);
+        assert_eq!(legacy.ruler.length_px, 720);
+        assert_eq!(RulerZeroOrigin::Start.resolved_px(720), 0);
+        assert_eq!(RulerZeroOrigin::Center.resolved_px(720), 360);
+        assert_eq!(RulerZeroOrigin::End.resolved_px(720), 720);
+        assert_eq!(RulerZeroOrigin::Custom(180).resolved_px(720), 180);
+        assert_eq!(RulerZeroOrigin::Custom(9999).resolved_px(720), 720);
+        assert_eq!(RulerZeroOrigin::Custom(-50).resolved_px(720), 0);
 
         for mode in OcrEngineMode::ALL {
             let mut c = AppConfig::default();

@@ -73,8 +73,9 @@ pub use sys_monitor::{
 pub use text_raster::{draw_styled_text_onto_bgra, draw_text_onto_bgra};
 #[cfg(windows)]
 pub use tray::{
-    show_monitor_context_menu, show_rack_context_menu, show_tray_context_menu, MonitorMenuCommand,
-    RackMenuCommand, TrayCommand, Win32TrayIcon, WM_AITIY_TRAY,
+    show_monitor_context_menu, show_rack_context_menu, show_ruler_context_menu,
+    show_tray_context_menu, MonitorMenuCommand, RackMenuCommand, RulerMenuCommand, TrayCommand,
+    Win32TrayIcon, WM_AITIY_TRAY,
 };
 #[cfg(windows)]
 pub use uia_probe::{AsyncUiaScanner, WM_AITIY_UIA_UPDATED};

@@ -33,6 +33,7 @@ pub fn execute_action(
         ActionId::Screenshot
         | ActionId::ToggleRack
         | ActionId::ToggleMonitor
+        | ActionId::ToggleRuler
         | ActionId::OpenHistory
         | ActionId::OpenSettings
         | ActionId::TogglePaused

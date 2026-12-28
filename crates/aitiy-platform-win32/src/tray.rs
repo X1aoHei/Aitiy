@@ -22,6 +22,7 @@ const CMD_OPEN_HISTORY: usize = 1005;
 const CMD_OPEN_CLIPBOARD: usize = 1006;
 const CMD_TOGGLE_RACK: usize = 1007;
 const CMD_TOGGLE_MONITOR: usize = 1008;
+const CMD_TOGGLE_RULER: usize = 1010;
 const CMD_OPEN_REPO: usize = 1009;
 const CMD_SCREENSHOT: usize = 1004;
 const CMD_TOGGLE_PAUSE: usize = 1002;
@@ -34,6 +35,7 @@ pub enum TrayCommand {
     OpenClipboard,
     ToggleRack,
     ToggleMonitor,
+    ToggleRuler,
     OpenRepo,
     Screenshot,
     TogglePause,
@@ -47,6 +49,18 @@ pub enum MonitorMenuCommand {
     ToggleExcludeCapture,
     OpenDashboard,
     Hide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulerMenuCommand {
+    ToggleOrientation,
+    SetZeroStart,
+    SetZeroCenter,
+    SetZeroEnd,
+    SetZeroHere,
+    ResetLength,
+    OpenSettings,
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +177,7 @@ pub fn show_tray_context_menu(hwnd: HWND, paused: bool) -> Option<TrayCommand> {
         let s_open = HSTRING::from("打开 Aitiy-RS 控制中心");
         let s_rack = HSTRING::from("展开 / 收起悬浮晾衣架 (Ctrl+Alt+R)");
         let s_mon = HSTRING::from("显示 / 隐藏硬件监控悬浮窗 (Ctrl+Alt+M)");
+        let s_ruler = HSTRING::from("打开 / 关闭屏幕标尺 (Ctrl+Alt+L)");
         let s_hist = HSTRING::from("截图 / 贴图历史记录");
         let s_clip = HSTRING::from("剪贴板历史 (Ctrl+Alt+V)");
         let s_shot = HSTRING::from("屏幕截图 (Ctrl+Alt+A)");
@@ -177,6 +192,7 @@ pub fn show_tray_context_menu(hwnd: HWND, paused: bool) -> Option<TrayCommand> {
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_SETTINGS, &s_open);
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_RACK, &s_rack);
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_MONITOR, &s_mon);
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_RULER, &s_ruler);
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_HISTORY, &s_hist);
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_CLIPBOARD, &s_clip);
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_SCREENSHOT, &s_shot);
@@ -205,6 +221,7 @@ pub fn show_tray_context_menu(hwnd: HWND, paused: bool) -> Option<TrayCommand> {
             CMD_OPEN_SETTINGS => Some(TrayCommand::OpenSettings),
             CMD_TOGGLE_RACK => Some(TrayCommand::ToggleRack),
             CMD_TOGGLE_MONITOR => Some(TrayCommand::ToggleMonitor),
+            CMD_TOGGLE_RULER => Some(TrayCommand::ToggleRuler),
             CMD_OPEN_HISTORY => Some(TrayCommand::OpenHistory),
             CMD_OPEN_CLIPBOARD => Some(TrayCommand::OpenClipboard),
             CMD_SCREENSHOT => Some(TrayCommand::Screenshot),
@@ -446,6 +463,114 @@ pub fn show_rack_context_menu(
             RACK_SIZE_1 => Some(RackMenuCommand::SetSize(1)),
             RACK_SIZE_2 => Some(RackMenuCommand::SetSize(2)),
             RACK_RETRACT => Some(RackMenuCommand::RetractRack),
+            _ => None,
+        }
+    }
+}
+
+/// Native right-click context menu for the floating Screen Ruler overlay.
+pub fn show_ruler_context_menu(
+    hwnd: HWND,
+    is_horizontal: bool,
+    zero_mode: u8, // 0=Start, 1=Center, 2=End, 3=Custom
+) -> Option<RulerMenuCommand> {
+    const RULER_ORIENT: usize = 5001;
+    const RULER_ZERO_START: usize = 5002;
+    const RULER_ZERO_CENTER: usize = 5003;
+    const RULER_ZERO_END: usize = 5004;
+    const RULER_ZERO_HERE: usize = 5005;
+    const RULER_RESET_LEN: usize = 5006;
+    const RULER_SETTINGS: usize = 5007;
+    const RULER_CLOSE: usize = 5008;
+
+    unsafe {
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return None;
+        };
+        let s_orient = HSTRING::from(if is_horizontal {
+            "切换为竖向标尺 (R / Space)"
+        } else {
+            "切换为横向标尺 (R / Space)"
+        });
+        let s_z0 = HSTRING::from(if is_horizontal {
+            "零刻度：左端 (0)"
+        } else {
+            "零刻度：顶端 (0)"
+        });
+        let s_zc = HSTRING::from("零刻度：居中 (双向)");
+        let s_ze = HSTRING::from(if is_horizontal {
+            "零刻度：右端"
+        } else {
+            "零刻度：底端"
+        });
+        let s_zh = HSTRING::from("将此处设为 0 刻度 (或双击标尺)");
+        let s_reset = HSTRING::from("重置默认长度 (720 px)");
+        let s_cfg = HSTRING::from("打开屏幕标尺设置");
+        let s_close = HSTRING::from("关闭屏幕标尺 (Esc)");
+
+        let _ = AppendMenuW(hmenu, MF_STRING, RULER_ORIENT, &s_orient);
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(
+            hmenu,
+            if zero_mode == 0 {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+            RULER_ZERO_START,
+            &s_z0,
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            if zero_mode == 1 {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+            RULER_ZERO_CENTER,
+            &s_zc,
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            if zero_mode == 2 {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+            RULER_ZERO_END,
+            &s_ze,
+        );
+        let _ = AppendMenuW(hmenu, MF_STRING, RULER_ZERO_HERE, &s_zh);
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, RULER_RESET_LEN, &s_reset);
+        let _ = AppendMenuW(hmenu, MF_STRING, RULER_SETTINGS, &s_cfg);
+        let _ = AppendMenuW(hmenu, MF_STRING, RULER_CLOSE, &s_close);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+
+        match cmd.0 as usize {
+            RULER_ORIENT => Some(RulerMenuCommand::ToggleOrientation),
+            RULER_ZERO_START => Some(RulerMenuCommand::SetZeroStart),
+            RULER_ZERO_CENTER => Some(RulerMenuCommand::SetZeroCenter),
+            RULER_ZERO_END => Some(RulerMenuCommand::SetZeroEnd),
+            RULER_ZERO_HERE => Some(RulerMenuCommand::SetZeroHere),
+            RULER_RESET_LEN => Some(RulerMenuCommand::ResetLength),
+            RULER_SETTINGS => Some(RulerMenuCommand::OpenSettings),
+            RULER_CLOSE => Some(RulerMenuCommand::Close),
             _ => None,
         }
     }

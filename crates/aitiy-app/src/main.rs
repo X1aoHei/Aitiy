@@ -8,6 +8,7 @@ mod monitor_ui;
 mod pin_ui;
 mod rack_ui;
 mod remote_ui;
+mod ruler_ui;
 mod screenshot_ui;
 mod selection_ui;
 mod text_tool_ui;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aitiy_actions::execute_action;
 use aitiy_config::{
     format_vk_short_name, normalize_toggle_vk, ActionId, AppConfig, KeyEchoPosition, OcrEngineMode,
+    RulerOrientation, RulerZeroOrigin,
 };
 use aitiy_gesture::GestureRecognizer;
 use aitiy_hud::{format_vk_label, FindMouseState, KeyEchoState};
@@ -63,6 +65,10 @@ use monitor_ui::{
 use pin_ui::PinWindowDelegate;
 use rack_ui::{resize_rack_window_height, RackController, RackHostAction, RackWindowDelegate};
 use remote_ui::RemoteViewerDelegate;
+use ruler_ui::{
+    build_ruler_tab_rects, paint_ruler_settings, sync_active_ruler_window, RulerHostAction,
+    RulerSharedState, RulerWindowDelegate, RULER_MAX_LEN_PX, RULER_MIN_LEN_PX,
+};
 use screenshot_ui::{ScreenshotOverlayDelegate, ScreenshotResult};
 use selection_ui::{SelectionToolbarDelegate, SelectionToolbarResult};
 use tracing::{info, warn};
@@ -98,6 +104,7 @@ const HOTKEY_SELECTION: i32 = 2;
 const HOTKEY_CLIPBOARD: i32 = 3;
 const HOTKEY_RACK: i32 = 4;
 const HOTKEY_MONITOR: i32 = 5;
+const HOTKEY_RULER: i32 = 6;
 const WM_AITIY_GC: u32 = WM_APP + 202;
 const WM_AITIY_DRAIN_TASKS: u32 = WM_APP + 203;
 const WM_AITIY_HOOK_MSG: u32 = WM_APP + 204;
@@ -114,6 +121,7 @@ enum AsyncUiTask {
     InvalidateSettings,
     OpenHistoryGallery,
     OpenMonitorTab,
+    OpenRulerTab,
     SpawnPin {
         image: ScreenshotImage,
         screen_x: i32,
@@ -199,6 +207,7 @@ struct SharedAppState {
     gc_long_preview: bool,
     gc_selection: bool,
     gc_remote_viewer: bool,
+    gc_ruler: bool,
     pending_tasks: VecDeque<AsyncUiTask>,
     pins: Vec<(u64, Rc<Win32Window>)>,
     closed_pin_ids: Vec<u64>,
@@ -210,6 +219,8 @@ struct SharedAppState {
     rack_win: Option<Rc<Win32Window>>,
     monitor_state: Rc<RefCell<MonitorSharedState>>,
     monitor_win: Option<Rc<Win32Window>>,
+    ruler_state: Rc<RefCell<RulerSharedState>>,
+    ruler_win: Option<Rc<Win32Window>>,
     ocr_store: OcrModelStore,
     ocr_model_ready: bool,
     ocr_downloading: bool,
@@ -304,6 +315,12 @@ impl SharedAppState {
             }
             self.gc_remote_viewer = false;
         }
+        if self.gc_ruler {
+            if let Some(w) = self.ruler_win.take() {
+                to_drop.push(w);
+            }
+            self.gc_ruler = false;
+        }
         if !self.closed_pin_ids.is_empty() {
             let closed = std::mem::take(&mut self.closed_pin_ids);
             let mut remaining = Vec::with_capacity(self.pins.len());
@@ -324,6 +341,135 @@ impl SharedAppState {
 fn gc_shared_windows(shared: &Rc<RefCell<SharedAppState>>) {
     let to_drop = shared.borrow_mut().take_closed_windows();
     drop(to_drop);
+}
+
+/// Lazily spawns the Screen Ruler overlay when `want_open == true`, or destroys its window
+/// and reclaims GPU/working-set memory immediately when `want_open == false`.
+fn set_ruler_enabled(
+    shared: &Rc<RefCell<SharedAppState>>,
+    settings_hwnd: HWND,
+    want_open: bool,
+) {
+    if want_open {
+        gc_shared_windows(shared);
+        let work_area = Win32WindowManager
+            .primary_work_area()
+            .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
+        let (existing, cfg, rstate, hook_flags) = {
+            let mut s = shared.borrow_mut();
+            s.gc_ruler = false;
+            s.config.ruler.enabled = true;
+            {
+                let mut rs = s.ruler_state.borrow_mut();
+                rs.config = s.config.ruler.clone();
+                rs.dark_mode = s.config.dark_mode;
+            }
+            s.last_status = "屏幕标尺已打开（Esc 或 × 关闭释放内存）".into();
+            s.save_config();
+            (
+                s.ruler_win.clone(),
+                s.config.ruler.clone(),
+                Rc::clone(&s.ruler_state),
+                Arc::clone(&s.hook_flags),
+            )
+        };
+        if let Some(w) = existing {
+            if let Some((nx, ny)) = sync_active_ruler_window(&w, &cfg, work_area) {
+                let mut s = shared.borrow_mut();
+                s.config.ruler.pos_x = Some(nx);
+                s.config.ruler.pos_y = Some(ny);
+                s.ruler_state.borrow_mut().config.pos_x = Some(nx);
+                s.ruler_state.borrow_mut().config.pos_y = Some(ny);
+                s.save_config();
+            }
+        } else {
+            let shared_cb = Rc::clone(shared);
+            let shwnd = settings_hwnd;
+            match RulerWindowDelegate::spawn(
+                rstate,
+                work_area,
+                hook_flags,
+                Box::new(move |action| match action {
+                    RulerHostAction::ConfigChanged(new_cfg) => {
+                        if let Ok(mut s) = shared_cb.try_borrow_mut() {
+                            s.config.ruler = new_cfg;
+                            s.save_config();
+                            s.pending_tasks.push_back(AsyncUiTask::InvalidateSettings);
+                        }
+                        post_app_msg(shwnd, WM_AITIY_DRAIN_TASKS);
+                    }
+                    RulerHostAction::OpenSettingsTab => {
+                        if let Ok(mut s) = shared_cb.try_borrow_mut() {
+                            s.pending_tasks.push_back(AsyncUiTask::OpenRulerTab);
+                        }
+                        post_app_msg(shwnd, WM_AITIY_DRAIN_TASKS);
+                    }
+                    RulerHostAction::CloseRequested => {
+                        if let Ok(mut s) = shared_cb.try_borrow_mut() {
+                            s.config.ruler.enabled = false;
+                            s.ruler_state.borrow_mut().config.enabled = false;
+                            s.gc_ruler = true;
+                            s.last_status = "已关闭屏幕标尺并释放窗口内存".into();
+                            s.save_config();
+                            s.pending_tasks.push_back(AsyncUiTask::InvalidateSettings);
+                        }
+                        schedule_gc(shwnd);
+                        post_app_msg(shwnd, WM_AITIY_DRAIN_TASKS);
+                    }
+                }),
+            ) {
+                Ok(win) => {
+                    shared.borrow_mut().ruler_win = Some(win);
+                }
+                Err(e) => {
+                    warn!(error = %e, "Failed to spawn Screen Ruler window");
+                    let mut s = shared.borrow_mut();
+                    s.config.ruler.enabled = false;
+                    s.ruler_state.borrow_mut().config.enabled = false;
+                    s.last_status = format!("屏幕标尺创建失败: {e}");
+                }
+            }
+        }
+    } else {
+        {
+            let mut s = shared.borrow_mut();
+            s.config.ruler.enabled = false;
+            s.ruler_state.borrow_mut().config.enabled = false;
+            s.gc_ruler = true;
+            s.last_status = "已关闭屏幕标尺并释放窗口内存".into();
+            s.save_config();
+        }
+        schedule_gc(settings_hwnd);
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(settings_hwnd), None, false);
+    }
+}
+
+/// Applies ruler config changes to an open ruler window if currently active.
+fn sync_ruler_if_open(shared: &Rc<RefCell<SharedAppState>>) {
+    let work_area = Win32WindowManager
+        .primary_work_area()
+        .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
+    let (win_opt, cfg) = {
+        let s = shared.borrow();
+        {
+            let mut rs = s.ruler_state.borrow_mut();
+            rs.config = s.config.ruler.clone();
+            rs.dark_mode = s.config.dark_mode;
+        }
+        (s.ruler_win.clone(), s.config.ruler.clone())
+    };
+    if let Some(w) = win_opt {
+        if let Some((nx, ny)) = sync_active_ruler_window(&w, &cfg, work_area) {
+            let mut s = shared.borrow_mut();
+            s.config.ruler.pos_x = Some(nx);
+            s.config.ruler.pos_y = Some(ny);
+            s.ruler_state.borrow_mut().config.pos_x = Some(nx);
+            s.ruler_state.borrow_mut().config.pos_y = Some(ny);
+            s.save_config();
+        }
+    }
 }
 
 fn show_toast(
@@ -1383,6 +1529,7 @@ enum RightTab {
     History,
     Rack,
     Monitor,
+    Ruler,
 }
 
 struct MonitorTabRects {
@@ -2558,10 +2705,11 @@ impl SettingsWindowDelegate {
         let btn_remote_host = Rect::new(dx, 458.0 + tool_h + tool_gap, dw, tool_h);
         let btn_lua_demo = Rect::new(dx, 458.0 + (tool_h + tool_gap) * 2.0, dw, tool_h);
 
-        let tab_gestures = Rect::new(right_card.x + 20.0, right_card.y + 14.0, 74.0, 30.0);
-        let tab_rack = Rect::new(tab_gestures.right() + 6.0, right_card.y + 14.0, 88.0, 30.0);
-        let tab_monitor = Rect::new(tab_rack.right() + 6.0, right_card.y + 14.0, 82.0, 30.0);
-        let tab_history = Rect::new(tab_monitor.right() + 6.0, right_card.y + 14.0, 108.0, 30.0);
+        let tab_gestures = Rect::new(right_card.x + 20.0, right_card.y + 14.0, 62.0, 30.0);
+        let tab_rack = Rect::new(tab_gestures.right() + 4.0, right_card.y + 14.0, 84.0, 30.0);
+        let tab_monitor = Rect::new(tab_rack.right() + 4.0, right_card.y + 14.0, 76.0, 30.0);
+        let tab_ruler = Rect::new(tab_monitor.right() + 4.0, right_card.y + 14.0, 76.0, 30.0);
+        let tab_history = Rect::new(tab_ruler.right() + 4.0, right_card.y + 14.0, 94.0, 30.0);
 
         SettingsRects {
             titlebar,
@@ -2597,6 +2745,7 @@ impl SettingsWindowDelegate {
             tab_history,
             tab_rack,
             tab_monitor,
+            tab_ruler,
         }
     }
 
@@ -2784,6 +2933,11 @@ impl SettingsWindowDelegate {
                     }
                     need_settings_paint = true;
                 }
+                ActionId::ToggleRuler => {
+                    let next = !self.shared.borrow().config.ruler.enabled;
+                    set_ruler_enabled(&self.shared, hwnd, next);
+                    need_settings_paint = true;
+                }
                 ActionId::OpenHistory => {
                     self.right_tab = RightTab::History;
                     self.history_category = HistoryCategory::All;
@@ -2862,6 +3016,7 @@ struct SettingsRects {
     tab_history: Rect,
     tab_rack: Rect,
     tab_monitor: Rect,
+    tab_ruler: Rect,
 }
 
 impl WindowDelegate for SettingsWindowDelegate {
@@ -3306,6 +3461,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                 self.right_tab == RightTab::Monitor,
             ),
             (
+                r.tab_ruler,
+                "屏幕标尺".to_string(),
+                self.right_tab == RightTab::Ruler,
+            ),
+            (
                 r.tab_history,
                 format!("历史 ({total_hist})"),
                 self.right_tab == RightTab::History,
@@ -3342,9 +3502,9 @@ impl WindowDelegate for SettingsWindowDelegate {
         }
 
         // Right-aligned subtle shortcut hint (exact vertical centerline with tabs)
-        let chip = Rect::new(r.right_card.right() - 256.0, r.right_card.y + 14.0, 236.0, 30.0);
+        let chip = Rect::new(r.right_card.right() - 286.0, r.right_card.y + 14.0, 266.0, 30.0);
         canvas.draw_text(
-            "Ctrl+Alt+A 截图 · R 晾衣架 · M 监控",
+            "Ctrl+Alt+A 截图 · L 标尺 · R 晾衣架 · M 监控",
             chip,
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
@@ -3394,6 +3554,19 @@ impl WindowDelegate for SettingsWindowDelegate {
                 &rack_cfg,
                 rack_exp,
                 rack_cnt,
+                bg_cursor,
+                dark,
+                row_bg,
+                border,
+                text_primary,
+                text_muted,
+            );
+        } else if self.right_tab == RightTab::Ruler {
+            let ruler_cfg = state.config.ruler.clone();
+            paint_ruler_settings(
+                canvas,
+                r.right_card,
+                &ruler_cfg,
                 bg_cursor,
                 dark,
                 row_bg,
@@ -4134,6 +4307,10 @@ impl WindowDelegate for SettingsWindowDelegate {
             if let Some(ref mwin) = s.monitor_win {
                 mwin.invalidate();
             }
+            s.ruler_state.borrow_mut().dark_mode = dm;
+            if let Some(ref rwin) = s.ruler_win {
+                rwin.invalidate();
+            }
             s.save_config();
             repaint = true;
         }
@@ -4221,6 +4398,18 @@ impl WindowDelegate for SettingsWindowDelegate {
                     }
                     return EventResponse::HANDLED;
                 }
+            } else if self.right_tab == RightTab::Ruler {
+                let rr = build_ruler_tab_rects(r.right_card);
+                if rr.btn_opacity.contains(w.position) {
+                    let delta = if w.delta_y > 0.0 { 0.05 } else { -0.05 };
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        s.config.ruler.opacity = (s.config.ruler.opacity + delta).clamp(0.55, 0.98);
+                        s.save_config();
+                    }
+                    sync_ruler_if_open(&self.shared);
+                    return EventResponse::HANDLED;
+                }
             }
         }
 
@@ -4258,6 +4447,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                     || r.tab_history.contains(p)
                     || r.tab_rack.contains(p)
                     || r.tab_monitor.contains(p)
+                    || r.tab_ruler.contains(p)
                     || r.title_repo_pill.contains(p)
                     || r.title_mon_pill.contains(p)
                     || r.btn_drawer_toggle.contains(p)
@@ -4273,7 +4463,11 @@ impl WindowDelegate for SettingsWindowDelegate {
 
                 if matches!(
                     self.right_tab,
-                    RightTab::Gestures | RightTab::History | RightTab::Rack | RightTab::Monitor
+                    RightTab::Gestures
+                        | RightTab::History
+                        | RightTab::Rack
+                        | RightTab::Monitor
+                        | RightTab::Ruler
                 ) && (was_right || now_right)
                 {
                     repaint = true;
@@ -4312,6 +4506,20 @@ impl WindowDelegate for SettingsWindowDelegate {
                     } else {
                         zui_core::CursorIcon::Default
                     }));
+                } else if self.right_tab == RightTab::Ruler && now_right {
+                    let rr = build_ruler_tab_rects(r.right_card);
+                    let hit = rr.btn_toggle.contains(m.position)
+                        || rr.btn_reset_pos.contains(m.position)
+                        || rr.orient_cards.iter().any(|x| x.contains(m.position))
+                        || rr.zero_cards.iter().any(|x| x.contains(m.position))
+                        || rr.custom_steps.iter().any(|x| x.contains(m.position))
+                        || rr.len_pills.iter().any(|x| x.contains(m.position))
+                        || rr.btn_opacity.contains(m.position);
+                    ctx.push_command(WindowCommand::SetCursor(if hit {
+                        zui_core::CursorIcon::Pointer
+                    } else {
+                        zui_core::CursorIcon::Default
+                    }));
                 } else if self.right_tab == RightTab::History && now_right {
                     let items = {
                         let s = self.shared.borrow();
@@ -4345,6 +4553,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                 && !r.tab_gestures.contains(m.position)
                 && !r.tab_rack.contains(m.position)
                 && !r.tab_monitor.contains(m.position)
+                && !r.tab_ruler.contains(m.position)
                 && !r.tab_history.contains(m.position)
                 && !r.titlebar.contains(m.position)
             {
@@ -4452,6 +4661,112 @@ impl WindowDelegate for SettingsWindowDelegate {
                     }
                     self.right_tab = RightTab::Monitor;
                     return EventResponse::HANDLED;
+                }
+                if r.tab_ruler.contains(m.position) {
+                    if self.right_tab == RightTab::History {
+                        let mut s = self.shared.borrow_mut();
+                        s.history.clear_thumbnails();
+                        s.clipboard_history.clear_thumbnails();
+                    }
+                    self.right_tab = RightTab::Ruler;
+                    return EventResponse::HANDLED;
+                }
+                if self.right_tab == RightTab::Ruler && r.right_card.contains(m.position) {
+                    let rr = build_ruler_tab_rects(r.right_card);
+                    let hwnd = *self.self_hwnd.borrow();
+                    if rr.btn_toggle.contains(m.position) {
+                        let next = !self.shared.borrow().config.ruler.enabled;
+                        set_ruler_enabled(&self.shared, hwnd, next);
+                        return EventResponse::HANDLED;
+                    }
+                    if rr.btn_reset_pos.contains(m.position) {
+                        {
+                            let mut s = self.shared.borrow_mut();
+                            s.config.ruler.pos_x = None;
+                            s.config.ruler.pos_y = None;
+                            s.save_config();
+                        }
+                        if self.shared.borrow().config.ruler.enabled {
+                            sync_ruler_if_open(&self.shared);
+                        }
+                        show_toast(&self.shared, hwnd, "标尺位置已重置为屏幕居中");
+                        return EventResponse::HANDLED;
+                    }
+                    let mut changed = false;
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        if rr.orient_cards[0].contains(m.position) {
+                            s.config.ruler.orientation = RulerOrientation::Horizontal;
+                            changed = true;
+                        } else if rr.orient_cards[1].contains(m.position) {
+                            s.config.ruler.orientation = RulerOrientation::Vertical;
+                            changed = true;
+                        } else if rr.zero_cards[0].contains(m.position) {
+                            s.config.ruler.zero_origin = RulerZeroOrigin::Start;
+                            changed = true;
+                        } else if rr.zero_cards[1].contains(m.position) {
+                            s.config.ruler.zero_origin = RulerZeroOrigin::Center;
+                            changed = true;
+                        } else if rr.zero_cards[2].contains(m.position) {
+                            s.config.ruler.zero_origin = RulerZeroOrigin::End;
+                            changed = true;
+                        } else if rr.zero_cards[3].contains(m.position) {
+                            let cur = s
+                                .config
+                                .ruler
+                                .zero_origin
+                                .resolved_px(s.config.ruler.length_px as i32);
+                            s.config.ruler.zero_origin = RulerZeroOrigin::Custom(cur);
+                            changed = true;
+                        } else if rr.btn_opacity.contains(m.position) {
+                            let cur = s.config.ruler.opacity;
+                            s.config.ruler.opacity = if cur < 0.80 {
+                                0.90
+                            } else if cur < 0.94 {
+                                0.96
+                            } else {
+                                0.72
+                            };
+                            changed = true;
+                        } else {
+                            let step_deltas = [-50i32, -10, -1, 1, 10, 50];
+                            for (i, d) in step_deltas.iter().enumerate() {
+                                if rr.custom_steps[i].contains(m.position) {
+                                    let len = s.config.ruler.length_px as i32;
+                                    let cur = s.config.ruler.zero_origin.resolved_px(len);
+                                    let next = (cur + *d).clamp(0, len);
+                                    s.config.ruler.zero_origin = RulerZeroOrigin::Custom(next);
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                            if !changed {
+                                let wa = Win32WindowManager
+                                    .primary_work_area()
+                                    .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
+                                let full_len = match s.config.ruler.orientation {
+                                    RulerOrientation::Horizontal => wa.width as u32,
+                                    RulerOrientation::Vertical => wa.height as u32,
+                                };
+                                let presets = [480u32, 720, 1080, full_len];
+                                for (i, target_len) in presets.iter().enumerate() {
+                                    if rr.len_pills[i].contains(m.position) {
+                                        s.config.ruler.length_px =
+                                            (*target_len).clamp(RULER_MIN_LEN_PX, RULER_MAX_LEN_PX);
+                                        changed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            s.save_config();
+                        }
+                    }
+                    if changed {
+                        sync_ruler_if_open(&self.shared);
+                        return EventResponse::HANDLED;
+                    }
                 }
                 if self.right_tab == RightTab::Monitor && r.right_card.contains(m.position) {
                     let mr = build_monitor_tab_rects(r.right_card);
@@ -5309,6 +5624,14 @@ impl WindowDelegate for SettingsWindowDelegate {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
+                    AsyncUiTask::OpenRulerTab => {
+                        self.right_tab = RightTab::Ruler;
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
                     AsyncUiTask::SpawnPin {
                         image,
                         screen_x,
@@ -5388,6 +5711,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                     }
                     return true;
                 }
+                HOTKEY_RULER => {
+                    let next = !self.shared.borrow().config.ruler.enabled;
+                    set_ruler_enabled(&self.shared, hwnd, next);
+                    return true;
+                }
                 _ => {}
             }
         }
@@ -5449,6 +5777,10 @@ impl WindowDelegate for SettingsWindowDelegate {
                             unsafe {
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             }
+                        }
+                        TrayCommand::ToggleRuler => {
+                            let next = !self.shared.borrow().config.ruler.enabled;
+                            set_ruler_enabled(&self.shared, hwnd, next);
                         }
                         TrayCommand::OpenHistory => {
                             self.right_tab = RightTab::History;
@@ -5513,7 +5845,9 @@ fn main() {
         .init();
 
     let config_path = AppConfig::default_path();
-    let config = AppConfig::load_or_default(&config_path);
+    let mut config = AppConfig::load_or_default(&config_path);
+    // Screen Ruler is always closed on startup so zero overlay/GPU memory is allocated until opened.
+    config.ruler.enabled = false;
     let excluded_snapshot = config.excluded_processes.clone();
     let virtual_rect = Win32WindowManager
         .virtual_screen_rect()
@@ -5539,6 +5873,10 @@ fn main() {
     )));
     let monitor_state = Rc::new(RefCell::new(MonitorSharedState::new(
         config.monitor.clone(),
+        config.dark_mode,
+    )));
+    let ruler_state = Rc::new(RefCell::new(RulerSharedState::new(
+        config.ruler.clone(),
         config.dark_mode,
     )));
 
@@ -5567,6 +5905,7 @@ fn main() {
         gc_long_preview: false,
         gc_selection: false,
         gc_remote_viewer: false,
+        gc_ruler: false,
         pending_tasks: VecDeque::new(),
         pins: Vec::new(),
         closed_pin_ids: Vec::new(),
@@ -5578,6 +5917,8 @@ fn main() {
         rack_win: None,
         monitor_state: Rc::clone(&monitor_state),
         monitor_win: None,
+        ruler_state: Rc::clone(&ruler_state),
+        ruler_win: None,
         ocr_store: OcrModelStore::default(),
         ocr_model_ready: OcrModelStore::default().is_ppocr_ready(),
         ocr_downloading: false,
@@ -5892,6 +6233,12 @@ fn main() {
             HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
             b'M' as u32,
         );
+        let _ = RegisterHotKey(
+            Some(settings_win.hwnd()),
+            HOTKEY_RULER,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+            b'L' as u32,
+        );
     }
     let _ = add_clipboard_listener(settings_win.hwnd());
 
@@ -5928,6 +6275,7 @@ fn main() {
         let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_CLIPBOARD);
         let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_RACK);
         let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_MONITOR);
+        let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_RULER);
     }
     // Explicitly remove tray icon (while settings_win.hwnd() is still valid!) and release all
     // child windows & servers cleanly before process exit so no ghost tray icon or handles remain.
@@ -5936,6 +6284,7 @@ fn main() {
         let tray = s.tray.take();
         let rack_win = s.rack_win.take();
         let monitor_win = s.monitor_win.take();
+        let ruler_win = s.ruler_win.take();
         let remote_viewer = s.remote_viewer.take();
         let remote_server = s.remote_server.take();
         let active_shot = s.active_screenshot.take();
@@ -5947,6 +6296,7 @@ fn main() {
             tray,
             rack_win,
             monitor_win,
+            ruler_win,
             remote_viewer,
             remote_server,
             active_shot,
