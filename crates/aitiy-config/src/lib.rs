@@ -391,6 +391,31 @@ impl Default for MonitorConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyEchoPosition {
+    #[default]
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl KeyEchoPosition {
+    pub const ALL: [KeyEchoPosition; 3] = [
+        KeyEchoPosition::BottomLeft,
+        KeyEchoPosition::BottomCenter,
+        KeyEchoPosition::BottomRight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyEchoPosition::BottomLeft => "左下角",
+            KeyEchoPosition::BottomCenter => "底部居中",
+            KeyEchoPosition::BottomRight => "右下角",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -398,6 +423,8 @@ pub struct AppConfig {
     pub paused: bool,
     pub show_tray_icon: bool,
     pub key_echo_enabled: bool,
+    #[serde(default)]
+    pub key_echo_position: KeyEchoPosition,
     #[serde(default = "default_true")]
     pub find_mouse_enabled: bool,
     /// Virtual-Key code used to start/pause auto-scrolling during Long Screenshot (default: Space = 0x20).
@@ -454,6 +481,7 @@ impl Default for AppConfig {
             paused: false,
             show_tray_icon: true,
             key_echo_enabled: true,
+            key_echo_position: KeyEchoPosition::default(),
             find_mouse_enabled: true,
             long_scroll_toggle_vk: default_long_scroll_vk(),
             rack: RackConfig::default(),
@@ -533,11 +561,20 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.gesture.bindings.len(), cfg.gesture.bindings.len());
+        assert_eq!(parsed.key_echo_position, KeyEchoPosition::BottomLeft);
         assert_eq!(parsed.long_scroll_toggle_vk, 0x20);
         assert_eq!(format_vk_short_name(0xA0), "Shift");
         assert_eq!(format_vk_short_name(0x20), "Space");
         assert!(parsed.is_process_excluded("CS2.EXE"));
         assert!(!parsed.is_process_excluded("notepad.exe"));
+
+        for pos in KeyEchoPosition::ALL {
+            let mut c = AppConfig::default();
+            c.key_echo_position = pos;
+            let raw = serde_json::to_string(&c).unwrap();
+            let back: AppConfig = serde_json::from_str(&raw).unwrap();
+            assert_eq!(back.key_echo_position, pos);
+        }
     }
 
     #[test]

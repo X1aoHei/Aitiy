@@ -22,7 +22,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aitiy_actions::execute_action;
-use aitiy_config::{format_vk_short_name, normalize_toggle_vk, ActionId, AppConfig};
+use aitiy_config::{
+    format_vk_short_name, normalize_toggle_vk, ActionId, AppConfig, KeyEchoPosition,
+};
 use aitiy_gesture::GestureRecognizer;
 use aitiy_hud::{format_vk_label, FindMouseState, KeyEchoState};
 use aitiy_lua::{run_lua_script, LuaHost, ScriptManager};
@@ -72,8 +74,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, KillTimer, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    WM_APP, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
+    GetCursorPos, KillTimer, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
+    WM_RBUTTONUP,
 };
 use zui_backend_win32::{
     post_quit, run_win32_message_loop, trim_shared_gpu_memory, D2DCanvas, Win32Window,
@@ -1096,6 +1099,51 @@ impl WindowDelegate for GestureOverlayDelegate {
     }
 }
 
+const KEY_ECHO_W: u32 = 580;
+const KEY_ECHO_H: u32 = 72;
+
+fn keyecho_window_pos(work_area: Rect, dpi_scale: f32, pos: KeyEchoPosition) -> (i32, i32) {
+    let ke_phys_w = (KEY_ECHO_W as f32) * dpi_scale;
+    let ke_phys_h = (KEY_ECHO_H as f32) * dpi_scale;
+    let margin_x = 24.0 * dpi_scale;
+    let margin_y = 36.0 * dpi_scale;
+    let min_x = work_area.x + 8.0;
+    let max_x = (work_area.right() - ke_phys_w - 8.0).max(min_x);
+    let ke_x = match pos {
+        KeyEchoPosition::BottomLeft => (work_area.x + margin_x).clamp(min_x, max_x),
+        KeyEchoPosition::BottomCenter => {
+            (work_area.x + (work_area.width - ke_phys_w) * 0.5).clamp(min_x, max_x)
+        }
+        KeyEchoPosition::BottomRight => (work_area.right() - ke_phys_w - margin_x).clamp(min_x, max_x),
+    };
+    let ke_y = (work_area.bottom() - ke_phys_h - margin_y).max(work_area.y + 8.0);
+    (ke_x as i32, ke_y as i32)
+}
+
+fn reposition_keyecho_window(win: &Win32Window, pos: KeyEchoPosition) {
+    let work_area = Win32WindowManager
+        .primary_work_area()
+        .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1080.0));
+    let sys_dpi = unsafe { GetDpiForSystem() };
+    let dpi_scale = if sys_dpi == 0 {
+        1.0
+    } else {
+        (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
+    };
+    let (ke_x, ke_y) = keyecho_window_pos(work_area, dpi_scale, pos);
+    unsafe {
+        let _ = SetWindowPos(
+            win.hwnd(),
+            None,
+            ke_x,
+            ke_y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 struct KeyEchoOverlayDelegate {
     shared: Rc<RefCell<SharedAppState>>,
     settings_hwnd: Rc<RefCell<HWND>>,
@@ -1106,7 +1154,10 @@ impl WindowDelegate for KeyEchoOverlayDelegate {
         canvas.clear(Color::TRANSPARENT);
 
         let now = Instant::now();
-        let items = self.shared.borrow().key_echo.visible_items(now);
+        let (items, position) = {
+            let s = self.shared.borrow();
+            (s.key_echo.visible_items(now), s.config.key_echo_position)
+        };
         if items.is_empty() {
             return;
         }
@@ -1137,7 +1188,11 @@ impl WindowDelegate for KeyEchoOverlayDelegate {
             .collect();
         let total_w: f32 =
             widths.iter().sum::<f32>() + gap * (items.len().saturating_sub(1) as f32);
-        let mut x = ((size.width - total_w) * 0.5).max(8.0);
+        let mut x = match position {
+            KeyEchoPosition::BottomLeft => 8.0,
+            KeyEchoPosition::BottomCenter => ((size.width - total_w) * 0.5).max(8.0),
+            KeyEchoPosition::BottomRight => (size.width - total_w - 8.0).max(8.0),
+        };
         let y = (size.height - pill_h) * 0.5;
 
         for ((text, alpha), w) in items.iter().zip(widths.iter()) {
@@ -2410,15 +2465,21 @@ impl SettingsWindowDelegate {
         let sw_x = left_card.right() - 56.0;
         let sw_gesture = Rect::new(sw_x, left_card.y + 44.0, 42.0, 22.0);
         let sw_keyecho = Rect::new(sw_x, left_card.y + 80.0, 42.0, 22.0);
-        let sw_findmouse = Rect::new(sw_x, left_card.y + 116.0, 42.0, 22.0);
-        let sw_paused = Rect::new(sw_x, left_card.y + 152.0, 42.0, 22.0);
-        let sw_autostart = Rect::new(sw_x, left_card.y + 188.0, 42.0, 22.0);
+        let pill_y = left_card.y + 110.0;
+        let keyecho_pos_pills = [
+            Rect::new(left_card.x + 76.0, pill_y, 70.0, 22.0),
+            Rect::new(left_card.x + 152.0, pill_y, 70.0, 22.0),
+            Rect::new(left_card.x + 228.0, pill_y, 70.0, 22.0),
+        ];
+        let sw_findmouse = Rect::new(sw_x, left_card.y + 144.0, 42.0, 22.0);
+        let sw_paused = Rect::new(sw_x, left_card.y + 180.0, 42.0, 22.0);
+        let sw_autostart = Rect::new(sw_x, left_card.y + 216.0, 42.0, 22.0);
         let sw_rows = [
             Rect::new(left_card.x + 8.0, left_card.y + 37.0, left_card.width - 16.0, 35.0),
             Rect::new(left_card.x + 8.0, left_card.y + 73.0, left_card.width - 16.0, 35.0),
-            Rect::new(left_card.x + 8.0, left_card.y + 109.0, left_card.width - 16.0, 35.0),
-            Rect::new(left_card.x + 8.0, left_card.y + 145.0, left_card.width - 16.0, 35.0),
-            Rect::new(left_card.x + 8.0, left_card.y + 181.0, left_card.width - 16.0, 35.0),
+            Rect::new(left_card.x + 8.0, left_card.y + 137.0, left_card.width - 16.0, 35.0),
+            Rect::new(left_card.x + 8.0, left_card.y + 173.0, left_card.width - 16.0, 35.0),
+            Rect::new(left_card.x + 8.0, left_card.y + 209.0, left_card.width - 16.0, 35.0),
         ];
 
         let btn_x = left_card.x + 14.0;
@@ -2452,6 +2513,7 @@ impl SettingsWindowDelegate {
             right_card,
             sw_gesture,
             sw_keyecho,
+            keyecho_pos_pills,
             sw_findmouse,
             sw_paused,
             sw_autostart,
@@ -2708,6 +2770,7 @@ struct SettingsRects {
     right_card: Rect,
     sw_gesture: Rect,
     sw_keyecho: Rect,
+    keyecho_pos_pills: [Rect; 3],
     sw_findmouse: Rect,
     sw_paused: Rect,
     sw_autostart: Rect,
@@ -3007,9 +3070,9 @@ impl WindowDelegate for SettingsWindowDelegate {
         let sw_rows = [
             (r.left_card.y + 39.0, "全局右键手势", "按住右键滑动触发常用操作"),
             (r.left_card.y + 75.0, "按键回显 (KeyEcho)", "屏幕底部悬浮展示快捷键"),
-            (r.left_card.y + 111.0, "晃动查找鼠标", "快速左右晃动高亮光标位置"),
-            (r.left_card.y + 147.0, "临时暂停全部服务", "游戏或演示时一键静默放行"),
-            (r.left_card.y + 183.0, "开机自动启动", "随系统静默启动至托盘"),
+            (r.left_card.y + 139.0, "晃动查找鼠标", "快速左右晃动高亮光标位置"),
+            (r.left_card.y + 175.0, "临时暂停全部服务", "游戏或演示时一键静默放行"),
+            (r.left_card.y + 211.0, "开机自动启动", "随系统静默启动至托盘"),
         ];
         for (i, (ry, title, desc)) in sw_rows.iter().enumerate() {
             let row_r = r.sw_rows[i];
@@ -3025,8 +3088,63 @@ impl WindowDelegate for SettingsWindowDelegate {
         self.sw_paused.paint_at(canvas, r.sw_paused);
         self.sw_autostart.paint_at(canvas, r.sw_autostart);
 
+        // KeyEcho display position selector ("显示位置": 左下角 / 底部居中 / 右下角)
+        let pos_alpha = if state.config.key_echo_enabled { 1.0 } else { 0.55 };
+        canvas.draw_text(
+            "显示位置",
+            Rect::new(lx, r.left_card.y + 110.0, 56.0, 22.0),
+            &TextStyle {
+                font_family: "Microsoft YaHei UI".into(),
+                font_size: 10.8,
+                weight: FontWeight::Medium,
+                color: text_muted.with_alpha(pos_alpha),
+                ..Default::default()
+            },
+        );
+        for (idx, pos) in KeyEchoPosition::ALL.iter().enumerate() {
+            let pr = r.keyecho_pos_pills[idx];
+            let active = state.config.key_echo_position == *pos;
+            let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
+            let pill_bg = if active {
+                Color::from_hex(0x10B981).with_alpha(0.92 * pos_alpha)
+            } else if hov {
+                Color::from_hex(0x10B981).with_alpha(0.18 * pos_alpha)
+            } else {
+                row_bg
+            };
+            let pill_border = if active {
+                Color::from_hex(0x10B981).with_alpha(pos_alpha)
+            } else if hov {
+                Color::from_hex(0x10B981).with_alpha(0.55 * pos_alpha)
+            } else {
+                border.with_alpha(0.6)
+            };
+            canvas.fill_rounded_rect(pr, CornerRadius::uniform(6.0), pill_bg);
+            canvas.stroke_rounded_rect(pr, CornerRadius::uniform(6.0), pill_border, 1.0);
+            canvas.draw_text(
+                pos.label(),
+                pr,
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 10.5,
+                    weight: if active {
+                        FontWeight::SemiBold
+                    } else {
+                        FontWeight::Medium
+                    },
+                    color: if active {
+                        Color::WHITE.with_alpha(pos_alpha)
+                    } else {
+                        text_primary.with_alpha(0.85 * pos_alpha)
+                    },
+                    align: TextAlign::Center,
+                    ..Default::default()
+                },
+            );
+        }
+
         // Live status pill banner
-        let status_box = Rect::new(lx, r.left_card.y + 224.0, r.left_card.width - 28.0, 42.0);
+        let status_box = Rect::new(lx, r.left_card.y + 250.0, r.left_card.width - 28.0, 42.0);
         canvas.fill_rounded_rect(status_box, CornerRadius::uniform(9.0), row_bg);
         canvas.stroke_rounded_rect(
             status_box,
@@ -3559,6 +3677,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                     || r.title_repo_pill.contains(p)
                     || r.title_mon_pill.contains(p)
                     || r.btn_scroll_key.contains(p)
+                    || r.keyecho_pos_pills.iter().any(|x| x.contains(p))
                     || r.sw_rows.iter().any(|x| x.contains(p))
             };
             if matches!(m.kind, MouseEventKind::Move) {
@@ -3691,6 +3810,23 @@ impl WindowDelegate for SettingsWindowDelegate {
                     s.sync_hook_flags();
                     s.save_config();
                     return EventResponse::HANDLED;
+                }
+                for (idx, pos) in KeyEchoPosition::ALL.iter().enumerate() {
+                    if r.keyecho_pos_pills[idx].contains(m.position) {
+                        {
+                            let mut s = self.shared.borrow_mut();
+                            s.config.key_echo_position = *pos;
+                            s.save_config();
+                            s.last_status = format!("按键回显位置已切换为: {}", pos.label());
+                            s.key_echo
+                                .push_key(format!("回显位置: {}", pos.label()), Instant::now());
+                        }
+                        reposition_keyecho_window(&self.keyecho_win, *pos);
+                        self.keyecho_win.show();
+                        self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
+                        self.keyecho_win.paint_now();
+                        return EventResponse::HANDLED;
+                    }
                 }
                 if r.sw_rows[2].contains(m.position) && !r.sw_findmouse.contains(m.position) {
                     let mut s = self.shared.borrow_mut();
@@ -4893,14 +5029,8 @@ fn main() {
     } else {
         (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
     };
-    let ke_w = 580;
-    let ke_h = 72;
-    let ke_phys_w = (ke_w as f32) * dpi_scale;
-    let ke_phys_h = (ke_h as f32) * dpi_scale;
-    let ke_x = (work_area.x + (work_area.width - ke_phys_w) * 0.5)
-        .max(work_area.x + 8.0) as i32;
-    let ke_y = (work_area.bottom() - ke_phys_h - (36.0 * dpi_scale))
-        .max(work_area.y + 8.0) as i32;
+    let init_keyecho_pos = shared.borrow().config.key_echo_position;
+    let (ke_x, ke_y) = keyecho_window_pos(work_area, dpi_scale, init_keyecho_pos);
     let keyecho_win = Rc::new(
         Win32Window::create(
             WindowConfig {
@@ -4908,8 +5038,8 @@ fn main() {
                 class_name: "AitiyRS.KeyEcho".into(),
                 x: Some(ke_x),
                 y: Some(ke_y),
-                width: ke_w,
-                height: ke_h,
+                width: KEY_ECHO_W,
+                height: KEY_ECHO_H,
                 borderless: true,
                 transparent: true,
                 topmost: true,
