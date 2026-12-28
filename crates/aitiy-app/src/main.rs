@@ -68,15 +68,14 @@ use selection_ui::{SelectionToolbarDelegate, SelectionToolbarResult};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
     VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, KillTimer, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
-    WM_RBUTTONUP,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WM_APP, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
 };
 use zui_backend_win32::{
     post_quit, run_win32_message_loop, trim_shared_gpu_memory, D2DCanvas, Win32Window,
@@ -1117,29 +1116,36 @@ fn keyecho_window_pos(work_area: Rect, dpi_scale: f32, pos: KeyEchoPosition) -> 
         KeyEchoPosition::BottomRight => (work_area.right() - ke_phys_w - margin_x).clamp(min_x, max_x),
     };
     let ke_y = (work_area.bottom() - ke_phys_h - margin_y).max(work_area.y + 8.0);
-    (ke_x as i32, ke_y as i32)
+    (ke_x.round() as i32, ke_y.round() as i32)
 }
 
 fn reposition_keyecho_window(win: &Win32Window, pos: KeyEchoPosition) {
     let work_area = Win32WindowManager
         .primary_work_area()
         .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1080.0));
-    let sys_dpi = unsafe { GetDpiForSystem() };
-    let dpi_scale = if sys_dpi == 0 {
+    let win_dpi = unsafe { GetDpiForWindow(win.hwnd()) };
+    let dpi = if win_dpi != 0 {
+        win_dpi
+    } else {
+        unsafe { GetDpiForSystem() }
+    };
+    let dpi_scale = if dpi == 0 {
         1.0
     } else {
-        (sys_dpi as f32 / 96.0).clamp(1.0, 3.0)
+        (dpi as f32 / 96.0).clamp(1.0, 3.0)
     };
     let (ke_x, ke_y) = keyecho_window_pos(work_area, dpi_scale, pos);
+    let ke_phys_w = ((KEY_ECHO_W as f32) * dpi_scale).round() as i32;
+    let ke_phys_h = ((KEY_ECHO_H as f32) * dpi_scale).round() as i32;
     unsafe {
         let _ = SetWindowPos(
             win.hwnd(),
             None,
             ke_x,
             ke_y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ke_phys_w,
+            ke_phys_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 }
@@ -1186,8 +1192,16 @@ impl WindowDelegate for KeyEchoOverlayDelegate {
                 (m.width + pad_x * 2.0).max(58.0)
             })
             .collect();
-        let total_w: f32 =
+        let max_w = (size.width - 16.0).max(58.0);
+        let mut start = 0usize;
+        let mut total_w: f32 =
             widths.iter().sum::<f32>() + gap * (items.len().saturating_sub(1) as f32);
+        while start + 1 < items.len() && total_w > max_w {
+            total_w -= widths[start] + gap;
+            start += 1;
+        }
+        let visible_items = &items[start..];
+        let visible_widths = &widths[start..];
         let mut x = match position {
             KeyEchoPosition::BottomLeft => 8.0,
             KeyEchoPosition::BottomCenter => ((size.width - total_w) * 0.5).max(8.0),
@@ -1195,7 +1209,7 @@ impl WindowDelegate for KeyEchoOverlayDelegate {
         };
         let y = (size.height - pill_h) * 0.5;
 
-        for ((text, alpha), w) in items.iter().zip(widths.iter()) {
+        for ((text, alpha), w) in visible_items.iter().zip(visible_widths.iter()) {
             let rect = Rect::new(x, y, *w, pill_h);
             canvas.fill_rounded_rect(
                 rect,
@@ -3813,18 +3827,26 @@ impl WindowDelegate for SettingsWindowDelegate {
                 }
                 for (idx, pos) in KeyEchoPosition::ALL.iter().enumerate() {
                     if r.keyecho_pos_pills[idx].contains(m.position) {
-                        {
+                        let show_preview = {
                             let mut s = self.shared.borrow_mut();
                             s.config.key_echo_position = *pos;
                             s.save_config();
                             s.last_status = format!("按键回显位置已切换为: {}", pos.label());
-                            s.key_echo
-                                .push_key(format!("回显位置: {}", pos.label()), Instant::now());
-                        }
+                            if s.config.key_echo_enabled {
+                                s.key_echo.clear();
+                                s.key_echo
+                                    .push_key(format!("回显位置: {}", pos.label()), Instant::now());
+                                true
+                            } else {
+                                false
+                            }
+                        };
                         reposition_keyecho_window(&self.keyecho_win, *pos);
-                        self.keyecho_win.show();
-                        self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
-                        self.keyecho_win.paint_now();
+                        if show_preview {
+                            self.keyecho_win.show();
+                            self.keyecho_win.set_timer(TIMER_KEY_ECHO, 30);
+                            self.keyecho_win.paint_now();
+                        }
                         return EventResponse::HANDLED;
                     }
                 }

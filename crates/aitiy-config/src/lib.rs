@@ -575,6 +575,10 @@ mod tests {
             let back: AppConfig = serde_json::from_str(&raw).unwrap();
             assert_eq!(back.key_echo_position, pos);
         }
+
+        // Legacy config JSON missing `key_echo_position` falls back to BottomLeft.
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.key_echo_position, KeyEchoPosition::BottomLeft);
     }
 
     #[test]
