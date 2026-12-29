@@ -39,7 +39,7 @@ pub use actions::{
 #[cfg(windows)]
 pub use autostart::{is_autostart_enabled, set_autostart_enabled};
 #[cfg(windows)]
-pub use capture::Win32ScreenCapture;
+pub use capture::{ReusableScreenCapture, Win32ScreenCapture};
 #[cfg(windows)]
 pub use clipboard::{
     add_clipboard_listener, clipboard_sequence_number, copy_bgra_to_clipboard, get_clipboard_bgra,
@@ -74,8 +74,8 @@ pub use text_raster::{draw_styled_text_onto_bgra, draw_text_onto_bgra};
 #[cfg(windows)]
 pub use tray::{
     show_monitor_context_menu, show_rack_context_menu, show_ruler_context_menu,
-    show_tray_context_menu, MonitorMenuCommand, RackMenuCommand, RulerMenuCommand, TrayCommand,
-    Win32TrayIcon, WM_AITIY_TRAY,
+    show_tray_context_menu, MonitorMenuCommand, RackMenuCommand, RulerMenuCommand,
+    RulerZeroMenuMode, TrayCommand, Win32TrayIcon, WM_AITIY_TRAY,
 };
 #[cfg(windows)]
 pub use uia_probe::{AsyncUiaScanner, WM_AITIY_UIA_UPDATED};

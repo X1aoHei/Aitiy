@@ -32,30 +32,36 @@ pub enum RemoteScreenError {
     Stopped,
 }
 
-/// Downscales a BGRA32 image by 2x using fast subsampling for low-latency LAN streaming.
-pub fn downscale_bgra_half(src: &ScreenshotImage) -> ScreenshotImage {
-    let expected = (src.width as usize)
-        .checked_mul(src.height as usize)
+/// Downscales a raw BGRA32 slice by 2x using fast subsampling for low-latency LAN streaming,
+/// avoiding cloning the full-resolution capture buffer before streaming.
+pub fn downscale_bgra_half_slice(width: u32, height: u32, bgra: &[u8]) -> ScreenshotImage {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
         .unwrap_or(usize::MAX);
-    if src.width == 0 || src.height == 0 || src.bgra.len() < expected {
+    if width == 0 || height == 0 || bgra.len() < expected {
         return ScreenshotImage::new(0, 0, Vec::new());
     }
-    let dw = (src.width / 2).max(1);
-    let dh = (src.height / 2).max(1);
+    let dw = (width / 2).max(1);
+    let dh = (height / 2).max(1);
     let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
-    let sw = src.width as usize;
+    let sw = width as usize;
 
     for y in 0..(dh as usize) {
-        let sy = (y * 2).min((src.height - 1) as usize);
+        let sy = (y * 2).min((height - 1) as usize);
         for x in 0..(dw as usize) {
-            let sx = (x * 2).min((src.width - 1) as usize);
+            let sx = (x * 2).min((width - 1) as usize);
             let s_idx = (sy * sw + sx) * 4;
             let d_idx = (y * (dw as usize) + x) * 4;
-            out[d_idx..d_idx + 4].copy_from_slice(&src.bgra[s_idx..s_idx + 4]);
+            out[d_idx..d_idx + 4].copy_from_slice(&bgra[s_idx..s_idx + 4]);
         }
     }
     ScreenshotImage::new(dw, dh, out)
+}
+
+/// Downscales a BGRA32 image by 2x using fast subsampling for low-latency LAN streaming.
+pub fn downscale_bgra_half(src: &ScreenshotImage) -> ScreenshotImage {
+    downscale_bgra_half_slice(src.width, src.height, &src.bgra)
 }
 
 /// Encodes a `ScreenshotImage` into a framed zlib-compressed packet.
@@ -201,8 +207,27 @@ impl RemoteScreenServer {
     where
         F: Fn() -> Option<ScreenshotImage> + Send + Sync + 'static,
     {
+        Self::start_inner(bind_addr, false, capture_fn)
+    }
+
+    /// Starts a host server where `capture_fn` already returns half-resolution BGRA frames
+    /// (e.g. via [`downscale_bgra_half_slice`]), avoiding cloning the full-resolution capture buffer.
+    pub fn start_prescaled<F>(bind_addr: &str, capture_fn: F) -> Result<Self, RemoteScreenError>
+    where
+        F: Fn() -> Option<ScreenshotImage> + Send + Sync + 'static,
+    {
+        Self::start_inner(bind_addr, true, capture_fn)
+    }
+
+    fn start_inner<F>(
+        bind_addr: &str,
+        prescaled: bool,
+        capture_fn: F,
+    ) -> Result<Self, RemoteScreenError>
+    where
+        F: Fn() -> Option<ScreenshotImage> + Send + Sync + 'static,
+    {
         let listener = TcpListener::bind(bind_addr)?;
-        listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -211,9 +236,12 @@ impl RemoteScreenServer {
 
         let accept_handle = thread::spawn(move || {
             info!(%addr, "RemoteScreenServer listening");
-            while !stop_bg.load(Ordering::Relaxed) {
+            while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, peer)) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
                         if active_viewers.load(Ordering::Acquire) >= MAX_VIEWERS {
                             warn!(%peer, "RemoteScreen viewer limit reached, rejecting");
                             continue;
@@ -235,7 +263,11 @@ impl RemoteScreenServer {
                                     break;
                                 }
                                 if let Some(raw) = cap_client() {
-                                    let scaled = downscale_bgra_half(&raw);
+                                    let scaled = if prescaled {
+                                        raw
+                                    } else {
+                                        downscale_bgra_half(&raw)
+                                    };
                                     if scaled.width > 0 && scaled.height > 0 {
                                         let h = quick_frame_hash(&scaled.bgra);
                                         if last_hash != Some(h) {
@@ -268,11 +300,10 @@ impl RemoteScreenServer {
                             info!(%peer, "RemoteScreen viewer disconnected");
                         });
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
                     Err(e) => {
-                        warn!(error = %e, "RemoteScreen accept error");
+                        if !stop_bg.load(Ordering::Acquire) {
+                            warn!(error = %e, "RemoteScreen accept error");
+                        }
                         break;
                     }
                 }
@@ -292,7 +323,18 @@ impl RemoteScreenServer {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        // Wake blocking `TcpListener::accept()` with a matching IPv4/IPv6 self-connect.
+        let wake_addr = match self.addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                SocketAddr::from(([127, 0, 0, 1], v4.port()))
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port()))
+            }
+            other => other,
+        };
+        let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(100));
         if let Some(handle) = self.accept_handle.take() {
             let _ = handle.join();
         }

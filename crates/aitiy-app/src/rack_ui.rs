@@ -36,10 +36,16 @@ pub const WM_AITIY_RACK_SYNC: u32 = WM_APP + 220;
 /// Actions emitted by the Rack window back to the main application controller.
 pub enum RackHostAction {
     OpenHistoryGallery,
-    PinImage {
-        image: ScreenshotImage,
+    PinFromDisk {
+        full_path: Option<PathBuf>,
+        thumb_path: Option<PathBuf>,
         screen_x: i32,
         screen_y: i32,
+    },
+    SaveImageCopy {
+        full_path: Option<PathBuf>,
+        thumb_path: Option<PathBuf>,
+        dst: PathBuf,
     },
     Toast(String),
     ConfigChanged(RackConfig),
@@ -1440,23 +1446,43 @@ impl RackWindowDelegate {
     }
 
     fn copy_card_at(&mut self, idx: usize) {
-        let copied = {
+        let mut trigger_toast = false;
+        let bg_copy: Option<(Option<PathBuf>, Option<PathBuf>)> = {
             let c = self.ctrl.borrow();
             let Some(item) = c.store.items().get(idx) else {
                 return;
             };
             match item.kind {
                 RackCardKind::Image => {
-                    if let Some(img) = c.store.load_full_image(item.id) {
-                        copy_bgra_to_clipboard(img.width, img.height, &img.bgra).is_ok()
+                    let full_path = c.store.full_path(item);
+                    let thumb_path = item
+                        .thumb_file
+                        .as_ref()
+                        .map(|tf| c.store.base_dir().join("thumbs").join(tf));
+                    if full_path.is_some() || thumb_path.is_some() {
+                        trigger_toast = true;
+                        Some((full_path, thumb_path))
                     } else {
-                        false
+                        None
                     }
                 }
-                RackCardKind::Note | RackCardKind::Text => set_clipboard_text(&item.text).is_ok(),
+                RackCardKind::Note | RackCardKind::Text => {
+                    trigger_toast = set_clipboard_text(&item.text).is_ok();
+                    None
+                }
             }
         };
-        if copied {
+        if let Some((full_path, thumb_path)) = bg_copy {
+            std::thread::spawn(move || {
+                let img = full_path
+                    .and_then(|p| ScreenshotImage::load_png(&p).ok())
+                    .or_else(|| thumb_path.and_then(|p| ScreenshotImage::load_png(&p).ok()));
+                if let Some(img) = img {
+                    let _ = copy_bgra_to_clipboard(img.width, img.height, &img.bgra);
+                }
+            });
+        }
+        if trigger_toast {
             let mut c = self.ctrl.borrow_mut();
             c.copied_toast_idx = Some(idx);
             c.copied_toast_until = Some(Instant::now() + Duration::from_millis(1200));
@@ -1476,7 +1502,7 @@ impl RackWindowDelegate {
     }
 
     fn pin_card_at(&mut self, idx: usize, screen_x: i32, screen_y: i32) {
-        let img = {
+        let paths = {
             let c = self.ctrl.borrow();
             let Some(item) = c.store.items().get(idx) else {
                 return;
@@ -1484,15 +1510,19 @@ impl RackWindowDelegate {
             if item.kind != RackCardKind::Image {
                 return;
             }
-            c.store.load_full_image(item.id)
+            let full_path = c.store.full_path(item);
+            let thumb_path = item
+                .thumb_file
+                .as_ref()
+                .map(|tf| c.store.base_dir().join("thumbs").join(tf));
+            (full_path, thumb_path)
         };
-        if let Some(image) = img {
-            (self.on_action)(RackHostAction::PinImage {
-                image,
-                screen_x,
-                screen_y,
-            });
-        }
+        (self.on_action)(RackHostAction::PinFromDisk {
+            full_path: paths.0,
+            thumb_path: paths.1,
+            screen_x,
+            screen_y,
+        });
     }
 
     fn save_card_at(&mut self, idx: usize) {
@@ -1503,41 +1533,62 @@ impl RackWindowDelegate {
         let dir = std::env::var_os("USERPROFILE")
             .map(|p| PathBuf::from(p).join("Pictures").join("Aitiy-RS"))
             .unwrap_or_else(|| PathBuf::from("."));
-        let _ = std::fs::create_dir_all(&dir);
 
-        let msg = {
+        enum SavePlan {
+            Image {
+                full_path: Option<PathBuf>,
+                thumb_path: Option<PathBuf>,
+                dst: PathBuf,
+            },
+            Text {
+                text: String,
+                dst: PathBuf,
+            },
+        }
+        let plan = {
             let c = self.ctrl.borrow();
             let Some(item) = c.store.items().get(idx) else {
                 return;
             };
             match item.kind {
-                RackCardKind::Image => {
-                    if let Some(img) = c.store.load_full_image(item.id) {
-                        let path = dir.join(format!("Aitiy_Rack_{ts}.png"));
-                        match img.save_png(&path) {
-                            Ok(()) => format!(
-                                "已保存: {}",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            ),
-                            Err(e) => format!("保存失败: {e}"),
-                        }
-                    } else {
-                        "图片无法读取".into()
-                    }
-                }
-                RackCardKind::Note | RackCardKind::Text => {
-                    let path = dir.join(format!("Aitiy_Note_{ts}.txt"));
-                    match std::fs::write(&path, &item.text) {
-                        Ok(()) => format!(
-                            "已保存: {}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                        Err(e) => format!("保存失败: {e}"),
-                    }
-                }
+                RackCardKind::Image => SavePlan::Image {
+                    full_path: c.store.full_path(item),
+                    thumb_path: item
+                        .thumb_file
+                        .as_ref()
+                        .map(|tf| c.store.base_dir().join("thumbs").join(tf)),
+                    dst: dir.join(format!("Aitiy_Rack_{ts}.png")),
+                },
+                RackCardKind::Note | RackCardKind::Text => SavePlan::Text {
+                    text: item.text.clone(),
+                    dst: dir.join(format!("Aitiy_Note_{ts}.txt")),
+                },
             }
         };
-        (self.on_action)(RackHostAction::Toast(msg));
+        match plan {
+            SavePlan::Image {
+                full_path,
+                thumb_path,
+                dst,
+            } => {
+                (self.on_action)(RackHostAction::SaveImageCopy {
+                    full_path,
+                    thumb_path,
+                    dst,
+                });
+            }
+            SavePlan::Text { text, dst } => {
+                let _ = std::fs::create_dir_all(&dir);
+                let msg = match std::fs::write(&dst, &text) {
+                    Ok(()) => format!(
+                        "已保存: {}",
+                        dst.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    Err(e) => format!("保存失败: {e}"),
+                };
+                (self.on_action)(RackHostAction::Toast(msg));
+            }
+        }
     }
 
     fn focus_for_typing(&mut self) {
@@ -1705,6 +1756,25 @@ impl WindowDelegate for RackWindowDelegate {
                         canvas.fill_circle(Point::new(ix, ry + 6.0 * s), 2.0, Color::WHITE);
                     }
                 }
+                // Lazily decode thumbnails only for cards currently visible in the viewport.
+                let visible_ids: Vec<u64> = layout
+                    .slots
+                    .iter()
+                    .filter(|slot| {
+                        self.dragging_card == Some(slot.idx)
+                            || (slot.rect.right() >= layout.cards_clip.x - 20.0
+                                && slot.rect.x <= layout.cards_clip.right() + 20.0)
+                    })
+                    .filter_map(|slot| c.store.items().get(slot.idx).map(|it| it.id))
+                    .collect();
+                drop(c);
+                {
+                    let mut cm = self.ctrl.borrow_mut();
+                    for id in visible_ids {
+                        let _ = cm.store.ensure_thumb(id);
+                    }
+                }
+                let c = self.ctrl.borrow();
                 for slot in &layout.slots {
                     if self.dragging_card == Some(slot.idx) {
                         continue; // Drawn floating on top after clip

@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use tracing::{error, info, warn};
 use windows::core::{HSTRING, PCWSTR};
@@ -19,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    GWLP_USERDATA, HICON, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS,
+    GWLP_USERDATA, HCURSOR, HICON, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS,
     IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON,
     LR_DEFAULTCOLOR, LR_SHARED, MSG,
     SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
@@ -81,6 +82,12 @@ pub trait WindowDelegate {
     fn on_timer(&mut self, _hwnd: HWND, _timer_id: usize) -> bool {
         false
     }
+
+    /// Optional hook for `WM_DPICHANGED`. Return `Some(RECT)` to override Windows' suggested
+    /// physical bounds (e.g. a 1:1 physical-pixel ruler that keeps its major axis invariant).
+    fn on_dpi_changed(&mut self, _hwnd: HWND, _dpi_scale: f32, _suggested: RECT) -> Option<RECT> {
+        None
+    }
 }
 
 struct WindowState {
@@ -99,13 +106,15 @@ struct WindowBox {
     state: RefCell<WindowState>,
     tracking_mouse: Cell<bool>,
     pending_mouse_leave: Cell<bool>,
+    pending_resize: Cell<Option<(f32, f32)>>,
+    in_dpi_change: Cell<bool>,
 }
 
 pub struct Win32Window {
     hwnd: HWND,
     no_activate: bool,
     topmost: bool,
-    state: Box<WindowBox>,
+    state: Rc<WindowBox>,
 }
 
 impl Win32Window {
@@ -262,7 +271,7 @@ impl Win32Window {
                 }
             };
 
-            let state = Box::new(WindowBox {
+            let state = Rc::new(WindowBox {
                 state: RefCell::new(WindowState {
                     surface,
                     delegate,
@@ -273,9 +282,11 @@ impl Win32Window {
                 }),
                 tracking_mouse: Cell::new(false),
                 pending_mouse_leave: Cell::new(false),
+                pending_resize: Cell::new(None),
+                in_dpi_change: Cell::new(false),
             });
 
-            let state_ptr = &*state as *const WindowBox as isize;
+            let state_ptr = Rc::as_ptr(&state) as isize;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
 
             if config.initially_visible {
@@ -447,7 +458,13 @@ unsafe extern "system" fn wnd_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
-    let wbox = unsafe { &*ptr };
+    // Retain a local Rc guard for the entire duration of `wnd_proc` so re-entrant drops of
+    // `Win32Window` inside callbacks or modal loops (`TrackPopupMenu`, `BeginDrag`) can never
+    // free `WindowBox` while `wbox` is still live on the stack.
+    let wbox: Rc<WindowBox> = unsafe {
+        Rc::increment_strong_count(ptr);
+        Rc::from_raw(ptr)
+    };
     let state_cell = &wbox.state;
 
     match msg {
@@ -456,6 +473,18 @@ unsafe extern "system" fn wnd_proc(
         WM_PAINT => {
             let mut needs_reinvalidate = false;
             if let Ok(mut state) = state_cell.try_borrow_mut() {
+                if let Some((phys_w, phys_h)) = wbox.pending_resize.take() {
+                    let cur_dpi = unsafe { GetDpiForWindow(hwnd) };
+                    let dpi = if cur_dpi > 0 {
+                        cur_dpi as f32 / 96.0
+                    } else {
+                        state.surface.dpi_scale()
+                    };
+                    let logical = Size::new(phys_w / dpi, phys_h / dpi);
+                    if let Err(e) = state.surface.resize(logical, dpi) {
+                        warn!("Deferred surface resize on paint failed: {e}");
+                    }
+                }
                 let size = state.surface.logical_size();
                 let dpi = state.surface.dpi_scale();
                 let state_ref = &mut *state;
@@ -482,15 +511,22 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_SIZE => {
+            if wbox.in_dpi_change.get() {
+                return LRESULT(0);
+            }
             let phys_w = (lparam.0 & 0xFFFF) as u16 as f32;
             let phys_h = ((lparam.0 >> 16) & 0xFFFF) as u16 as f32;
             if phys_w > 0.0 && phys_h > 0.0 {
                 if let Ok(mut state) = state_cell.try_borrow_mut() {
+                    wbox.pending_resize.set(None);
                     let dpi = state.surface.dpi_scale();
                     let logical = Size::new(phys_w / dpi, phys_h / dpi);
                     if let Err(e) = state.surface.resize(logical, dpi) {
                         warn!("Surface resize failed: {e}");
                     }
+                } else {
+                    // Defer surface resize until the outer `state_cell` borrow ends.
+                    wbox.pending_resize.set(Some((phys_w, phys_h)));
                 }
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -503,17 +539,27 @@ unsafe extern "system" fn wnd_proc(
             let new_dpi = (wparam.0 & 0xFFFF) as u16 as f32;
             let dpi_scale = if new_dpi > 0.0 { new_dpi / 96.0 } else { 1.0 };
             let suggested = unsafe { *(lparam.0 as *const RECT) };
+            let target = if let Ok(mut state) = state_cell.try_borrow_mut() {
+                state
+                    .delegate
+                    .on_dpi_changed(hwnd, dpi_scale, suggested)
+                    .unwrap_or(suggested)
+            } else {
+                suggested
+            };
+            wbox.in_dpi_change.set(true);
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
+                    target.left,
+                    target.top,
+                    (target.right - target.left).max(1),
+                    (target.bottom - target.top).max(1),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            wbox.in_dpi_change.set(false);
             let mut rc = RECT::default();
             unsafe {
                 let _ = GetClientRect(hwnd, &mut rc);
@@ -523,7 +569,11 @@ unsafe extern "system" fn wnd_proc(
                 (rc.bottom - rc.top) as f32 / dpi_scale,
             );
             if let Ok(mut state) = state_cell.try_borrow_mut() {
+                wbox.pending_resize.set(None);
                 let _ = state.surface.resize(logical, dpi_scale);
+            } else {
+                wbox.pending_resize
+                    .set(Some(((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32)));
             }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -690,10 +740,17 @@ unsafe extern "system" fn wnd_proc(
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     },
                     WindowCommand::SetCursor(cursor) => {
-                        if let Ok(mut state) = state_cell.try_borrow_mut() {
-                            state.current_cursor = cursor;
+                        let changed = state_cell
+                            .try_borrow_mut()
+                            .map(|mut state| {
+                                let diff = state.current_cursor != cursor;
+                                state.current_cursor = cursor;
+                                diff
+                            })
+                            .unwrap_or(true);
+                        if changed {
+                            apply_cursor(cursor);
                         }
-                        apply_cursor(cursor);
                     }
                     WindowCommand::ResizePhysical(w, h) => {
                         let is_topmost = state_cell
@@ -715,6 +772,50 @@ unsafe extern "system" fn wnd_proc(
                                 },
                             );
                         }
+                    }
+                    WindowCommand::SetBoundsPhysical {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => {
+                        let is_topmost = state_cell
+                            .try_borrow()
+                            .map(|s| s.topmost)
+                            .unwrap_or(false);
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                if is_topmost { Some(HWND_TOPMOST) } else { None },
+                                x,
+                                y,
+                                width.max(1) as i32,
+                                height.max(1) as i32,
+                                if is_topmost {
+                                    SWP_NOACTIVATE
+                                } else {
+                                    SWP_NOZORDER | SWP_NOACTIVATE
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            if wbox.pending_resize.get().is_some() {
+                if let Ok(mut state) = state_cell.try_borrow_mut() {
+                    if let Some((phys_w, phys_h)) = wbox.pending_resize.take() {
+                        let cur_dpi = unsafe { GetDpiForWindow(hwnd) };
+                        let dpi = if cur_dpi > 0 {
+                            cur_dpi as f32 / 96.0
+                        } else {
+                            state.surface.dpi_scale()
+                        };
+                        let logical = Size::new(phys_w / dpi, phys_h / dpi);
+                        if let Err(e) = state.surface.resize(logical, dpi) {
+                            warn!("Deferred surface resize failed: {e}");
+                        }
+                        needs_repaint = true;
                     }
                 }
             }
@@ -779,10 +880,15 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_DESTROY => {
-            let quit = state_cell
-                .try_borrow()
-                .map(|s| s.quit_on_destroy)
-                .unwrap_or(true);
+            let quit = if let Ok(mut s) = state_cell.try_borrow_mut() {
+                s.surface.trim();
+                s.quit_on_destroy
+            } else {
+                state_cell
+                    .try_borrow()
+                    .map(|s| s.quit_on_destroy)
+                    .unwrap_or(true)
+            };
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if quit {
@@ -882,17 +988,29 @@ fn screen_lparam_to_client_logical_point(hwnd: HWND, lparam: LPARAM, dpi_scale: 
 }
 
 fn apply_cursor(cursor: CursorIcon) {
-    let res = match cursor {
-        CursorIcon::Default => IDC_ARROW,
-        CursorIcon::Pointer => IDC_HAND,
-        CursorIcon::Text => IDC_IBEAM,
-        CursorIcon::Move => IDC_SIZEALL,
-        CursorIcon::Crosshair => IDC_CROSS,
-        CursorIcon::ResizeEw => IDC_SIZEWE,
-        CursorIcon::ResizeNs => IDC_SIZENS,
+    thread_local! {
+        static CURSOR_CACHE: RefCell<[Option<HCURSOR>; 7]> = const { RefCell::new([None; 7]) };
+    }
+    let (idx, res) = match cursor {
+        CursorIcon::Default => (0, IDC_ARROW),
+        CursorIcon::Pointer => (1, IDC_HAND),
+        CursorIcon::Text => (2, IDC_IBEAM),
+        CursorIcon::Move => (3, IDC_SIZEALL),
+        CursorIcon::Crosshair => (4, IDC_CROSS),
+        CursorIcon::ResizeEw => (5, IDC_SIZEWE),
+        CursorIcon::ResizeNs => (6, IDC_SIZENS),
     };
-    unsafe {
-        if let Ok(hcursor) = LoadCursorW(None, res) {
+    let cached = CURSOR_CACHE.with(|c| {
+        let mut arr = c.borrow_mut();
+        if let Some(h) = arr[idx] {
+            return Some(h);
+        }
+        let loaded = unsafe { LoadCursorW(None, res).ok() };
+        arr[idx] = loaded;
+        loaded
+    });
+    if let Some(hcursor) = cached {
+        unsafe {
             SetCursor(Some(hcursor));
         }
     }

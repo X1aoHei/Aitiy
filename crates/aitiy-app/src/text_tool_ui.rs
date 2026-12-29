@@ -32,6 +32,8 @@ pub struct ActiveTextEdit {
     pub dragging: bool,
     pub drag_offset: Point,
     pub caret_epoch: Instant,
+    /// Snapshot of an existing text annotation being re-edited, restored if the user cancels via Esc/right-click.
+    pub original: Option<(Point, String, Color, TextAnnotStyle)>,
 }
 
 impl ActiveTextEdit {
@@ -42,16 +44,18 @@ impl ActiveTextEdit {
             dragging: false,
             drag_offset: Point::ZERO,
             caret_epoch: Instant::now(),
+            original: None,
         }
     }
 
-    pub fn from_existing(pos: Point, text: String) -> Self {
+    pub fn from_existing(pos: Point, text: String, color: Color, style: TextAnnotStyle) -> Self {
         Self {
             pos,
-            text,
+            text: text.clone(),
             dragging: false,
             drag_offset: Point::ZERO,
             caret_epoch: Instant::now(),
+            original: Some((pos, text, color, style)),
         }
     }
 

@@ -414,6 +414,20 @@ impl LongPreviewDelegate {
         }
     }
 
+    /// Cancels active text input; if re-editing an existing text annotation, restores it untouched.
+    fn cancel_active_text(&mut self) {
+        if let Some(edit) = self.editing_text.take() {
+            if let Some((pos, text, color, style)) = edit.original {
+                self.annotations.push(Annotation::Text {
+                    pos,
+                    text,
+                    color,
+                    style,
+                });
+            }
+        }
+    }
+
     fn bake_final_image(&mut self) -> ScreenshotImage {
         self.commit_active_text();
         let mut out = self.image.clone();
@@ -958,7 +972,7 @@ impl WindowDelegate for LongPreviewDelegate {
                         unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
                     match k.vk_code {
                         0x1B => {
-                            self.editing_text = None;
+                            self.cancel_active_text();
                             return EventResponse::HANDLED;
                         }
                         0x0D => {
@@ -1271,7 +1285,7 @@ impl WindowDelegate for LongPreviewDelegate {
             match m.kind {
                 MouseEventKind::Up(MouseButton::Right) => {
                     if self.editing_text.is_some() {
-                        self.editing_text = None;
+                        self.cancel_active_text();
                         return EventResponse::HANDLED;
                     }
                     if self.tool != AnnotationTool::None {
@@ -1329,14 +1343,17 @@ impl WindowDelegate for LongPreviewDelegate {
                             match self.tool {
                                 AnnotationTool::Text => {
                                     self.commit_active_text();
-                                    if let Some((pos, text, col, mut st)) =
+                                    if let Some((pos, text, col, orig_st)) =
                                         self.annotations.take_text_at(img_pt)
                                     {
                                         self.stroke_color = col;
+                                        let mut st = orig_st;
                                         st.font_size = (st.font_size * self.zoom).clamp(12.0, 72.0);
                                         st.stroke_width = (st.stroke_width * self.zoom).clamp(1.2, 6.0);
                                         self.text_style = st;
-                                        self.editing_text = Some(ActiveTextEdit::from_existing(pos, text));
+                                        self.editing_text = Some(ActiveTextEdit::from_existing(
+                                            pos, text, col, orig_st,
+                                        ));
                                     } else {
                                         self.editing_text = Some(ActiveTextEdit::new(img_pt));
                                     }

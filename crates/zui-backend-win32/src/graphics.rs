@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use tracing::{info, warn};
@@ -33,7 +32,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use zui_core::Size;
 use zui_render::{SurfaceBackend, SurfaceError};
@@ -58,7 +57,7 @@ pub struct NativeGraphicsDevice {
     pub round_stroke: Option<ID2D1StrokeStyle>,
     pub ui_font_family: String,
     pub mono_font_family: String,
-    text_format_cache: RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>,
+    text_format_cache: RefCell<Vec<(TextFormatKey, IDWriteTextFormat)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -227,28 +226,53 @@ impl NativeGraphicsDevice {
                 round_stroke,
                 ui_font_family,
                 mono_font_family,
-                text_format_cache: RefCell::new(HashMap::new()),
+                text_format_cache: RefCell::new(Vec::with_capacity(16)),
             })
         }
     }
 
     pub(crate) fn get_or_create_text_format<F>(
         &self,
-        key: TextFormatKey,
+        family: &str,
+        size_bits: u32,
+        weight: u16,
+        italic: bool,
+        align: u8,
+        top_aligned: bool,
         create: F,
     ) -> Option<IDWriteTextFormat>
     where
         F: FnOnce(&IDWriteFactory) -> Option<IDWriteTextFormat>,
     {
-        if let Some(fmt) = self.text_format_cache.borrow().get(&key) {
-            return Some(fmt.clone());
+        {
+            let cache = self.text_format_cache.borrow();
+            if let Some((_, fmt)) = cache.iter().find(|(k, _)| {
+                k.size_bits == size_bits
+                    && k.weight == weight
+                    && k.align == align
+                    && k.italic == italic
+                    && k.top_aligned == top_aligned
+                    && k.family == family
+            }) {
+                return Some(fmt.clone());
+            }
         }
         let created = create(&self.dwrite_factory)?;
         let mut cache = self.text_format_cache.borrow_mut();
         if cache.len() >= 64 {
             cache.clear();
         }
-        cache.insert(key, created.clone());
+        cache.push((
+            TextFormatKey {
+                family: family.to_string(),
+                size_bits,
+                weight,
+                italic,
+                align,
+                top_aligned,
+            },
+            created.clone(),
+        ));
         Some(created)
     }
 
@@ -288,6 +312,7 @@ struct SurfaceResources {
     d2d_context: ID2D1DeviceContext,
     solid_brush: Option<ID2D1SolidColorBrush>,
     cached_bitmaps: Vec<CachedBitmap>,
+    static_layer: Option<(u64, ID2D1Bitmap1)>,
     swap_chain: IDXGISwapChain1,
     target_bitmap: Option<ID2D1Bitmap1>,
     dcomp_target: IDCompositionTarget,
@@ -308,8 +333,25 @@ pub struct DCompSurface {
     hwnd: HWND,
     res: Option<SurfaceResources>,
     logical_size: Size,
+    phys_size: (u32, u32),
     dpi_scale: f32,
     trimmed: bool,
+}
+
+impl Drop for DCompSurface {
+    fn drop(&mut self) {
+        if let Some(mut r) = self.res.take() {
+            unsafe {
+                r.d2d_context.SetTarget(None);
+                r.target_bitmap = None;
+                r.cached_bitmaps.clear();
+                r.static_layer = None;
+                let _ = r.dcomp_visual.SetContent(None);
+                let _ = r.dcomp_target.SetRoot(None);
+                let _ = r.device.dcomp_device.Commit();
+            }
+        }
+    }
 }
 
 impl DCompSurface {
@@ -371,7 +413,7 @@ impl DCompSurface {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
@@ -409,6 +451,7 @@ impl DCompSurface {
                 d2d_context,
                 solid_brush,
                 cached_bitmaps: Vec::new(),
+                static_layer: None,
                 swap_chain,
                 target_bitmap: None,
                 dcomp_target,
@@ -429,10 +472,19 @@ impl DCompSurface {
         start_trimmed: bool,
     ) -> Result<Self, SurfaceError> {
         let r = Self::build_resources(hwnd, device, logical_size, dpi_scale, start_trimmed)?;
+        let phys_size = if start_trimmed {
+            (1, 1)
+        } else {
+            (
+                (logical_size.width * dpi_scale).round().max(1.0) as u32,
+                (logical_size.height * dpi_scale).round().max(1.0) as u32,
+            )
+        };
         Ok(Self {
             hwnd,
             res: Some(r),
             logical_size,
+            phys_size,
             dpi_scale,
             trimmed: start_trimmed,
         })
@@ -489,6 +541,7 @@ impl DCompSurface {
                 r.d2d_context.SetTarget(None);
                 r.target_bitmap = None;
                 r.cached_bitmaps.clear();
+                r.static_layer = None;
                 let _ = r.swap_chain.ResizeBuffers(
                     0,
                     1,
@@ -498,8 +551,8 @@ impl DCompSurface {
                 );
                 let _ = r.device.dcomp_device.Commit();
             }
-            r.device.trim_gpu_memory();
         }
+        self.phys_size = (1, 1);
         self.trimmed = true;
     }
 
@@ -538,6 +591,7 @@ impl DCompSurface {
                     &r.device,
                     r.solid_brush.as_ref(),
                     &mut r.cached_bitmaps,
+                    &mut r.static_layer,
                 );
                 draw(&mut canvas);
             }
@@ -579,19 +633,26 @@ impl DCompSurface {
 
 impl SurfaceBackend for DCompSurface {
     fn resize(&mut self, logical_size: Size, dpi_scale: f32) -> Result<(), SurfaceError> {
+        let prev_dpi = self.dpi_scale;
         self.logical_size = logical_size;
         self.dpi_scale = dpi_scale;
         if self.trimmed {
             return Ok(());
         }
-        let r = self.res.as_mut().ok_or(SurfaceError::DeviceLost)?;
-
         let phys_w = (logical_size.width * dpi_scale).round().max(1.0) as u32;
         let phys_h = (logical_size.height * dpi_scale).round().max(1.0) as u32;
+        let r = self.res.as_mut().ok_or(SurfaceError::DeviceLost)?;
+        if (phys_w, phys_h) == self.phys_size
+            && (dpi_scale - prev_dpi).abs() < 1e-4
+            && r.target_bitmap.is_some()
+        {
+            return Ok(());
+        }
 
         unsafe {
             r.d2d_context.SetTarget(None);
             r.target_bitmap = None;
+            r.static_layer = None;
 
             if let Err(err) = r.swap_chain.ResizeBuffers(
                 0,
@@ -618,6 +679,7 @@ impl SurfaceBackend for DCompSurface {
                 )));
             }
         }
+        self.phys_size = (phys_w, phys_h);
         Ok(())
     }
 
@@ -627,8 +689,20 @@ impl SurfaceBackend for DCompSurface {
 
     fn recover(&mut self) -> Result<(), SurfaceError> {
         info!("Recovering DCompSurface after device loss...");
-        // Release old IDCompositionTarget BEFORE CreateTargetForHwnd to avoid DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED!
-        let old_device = self.res.take().map(|r| r.device);
+        // Detach and commit old IDCompositionTarget BEFORE CreateTargetForHwnd to avoid
+        // DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED.
+        let old_device = self.res.take().map(|mut r| {
+            unsafe {
+                r.d2d_context.SetTarget(None);
+                r.target_bitmap = None;
+                r.cached_bitmaps.clear();
+                r.static_layer = None;
+                let _ = r.dcomp_visual.SetContent(None);
+                let _ = r.dcomp_target.SetRoot(None);
+                let _ = r.device.dcomp_device.Commit();
+            }
+            r.device
+        });
         let device = match old_device {
             Some(old) => NativeGraphicsDevice::reset_shared_if_same(&old)?,
             None => NativeGraphicsDevice::shared()?,
@@ -640,6 +714,14 @@ impl SurfaceBackend for DCompSurface {
             self.dpi_scale,
             self.trimmed,
         )?;
+        self.phys_size = if self.trimmed {
+            (1, 1)
+        } else {
+            (
+                (self.logical_size.width * self.dpi_scale).round().max(1.0) as u32,
+                (self.logical_size.height * self.dpi_scale).round().max(1.0) as u32,
+            )
+        };
         self.res = Some(rebuilt);
         Ok(())
     }

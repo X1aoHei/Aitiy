@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aitiy_config::format_vk_short_name;
 use aitiy_platform_win32::{
     copy_bgra_to_clipboard, focus_scroll_target_root, post_scroll_step, resolve_scroll_targets,
-    HookSharedFlags, ScrollTargetChain, Win32ScreenCapture, WM_AITIY_LONG_CANCEL,
+    HookSharedFlags, ReusableScreenCapture, ScrollTargetChain, WM_AITIY_LONG_CANCEL,
     WM_AITIY_LONG_KEY_REBOUND, WM_AITIY_LONG_TOGGLE,
 };
 use aitiy_screenshot::{
@@ -398,7 +398,8 @@ impl LongScreenshotDelegate {
         // Background worker: zero-alloc ~22 FPS polling + immediate push repaint!
         thread::spawn(move || {
             let mut stitcher = LongStitcher::new(initial, direction);
-            let mut capture_buf = Vec::new();
+            let mut screen_cap = ReusableScreenCapture::new();
+            let mut capture_frame = ScreenshotImage::new(0, 0, Vec::new());
             let mut last_hash = init_hash;
             let mut no_change_streak = 0u32;
             let mut no_overlap_streak = 0u32;
@@ -422,9 +423,11 @@ impl LongScreenshotDelegate {
                 }
 
                 if let Ok((w, h)) =
-                    Win32ScreenCapture.capture_rect_into_bgra(capture_rect, &mut capture_buf)
+                    screen_cap.capture_rect_bgra(capture_rect, &mut capture_frame.bgra)
                 {
-                    let h_val = quick_frame_hash(&capture_buf);
+                    capture_frame.width = w;
+                    capture_frame.height = h;
+                    let h_val = quick_frame_hash(&capture_frame.bgra);
                     if h_val == last_hash {
                         if bg_auto.load(Ordering::Relaxed) {
                             no_change_streak += 1;
@@ -450,8 +453,7 @@ impl LongScreenshotDelegate {
                         }
                     } else {
                         last_hash = h_val;
-                        let frame = ScreenshotImage::new(w, h, capture_buf.clone());
-                        match stitcher.append(&frame) {
+                        match stitcher.append_owned(&mut capture_frame) {
                             StitchOutcome::Appended(delta) => {
                                 no_change_streak = 0;
                                 no_overlap_streak = 0;

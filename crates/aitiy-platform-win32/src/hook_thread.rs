@@ -1,15 +1,15 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_QUIT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -44,6 +44,9 @@ pub struct HookSharedFlags {
     pub gesture_enabled: AtomicBool,
     pub key_echo_enabled: AtomicBool,
     pub find_mouse_enabled: AtomicBool,
+    /// Set to `true` while the FindMouse spotlight animation is visibly active so the hook thread
+    /// forwards throttled cursor updates (~60Hz) only during the 900ms animation.
+    pub find_mouse_active: AtomicBool,
     /// Set to `true` during Screenshot / LongScreenshot so hooks pass everything through.
     pub overlay_busy: AtomicBool,
     /// Set to `true` when right-button gesture capture is active.
@@ -65,6 +68,13 @@ pub struct HookSharedFlags {
     pub rebinding_scroll_key: AtomicBool,
     /// Coalescing flag so high-polling-rate mice (500–8000 Hz) never flood the UI queue and starve `WM_PAINT`.
     pub notify_pending: AtomicBool,
+    /// `true` when Rack hover edge-reveal (`Ctrl + top edge`) is active so the hook thread
+    /// detects it event-driven with 0 idle UI timer wakeups.
+    pub rack_edge_enabled: AtomicBool,
+    pub rack_edge_left_x: AtomicI32,
+    pub rack_edge_right_x: AtomicI32,
+    pub rack_edge_top_y: AtomicI32,
+    pub rack_edge_last_emit_ms: AtomicU64,
 }
 
 impl HookSharedFlags {
@@ -82,6 +92,7 @@ impl Default for HookSharedFlags {
             gesture_enabled: AtomicBool::new(true),
             key_echo_enabled: AtomicBool::new(true),
             find_mouse_enabled: AtomicBool::new(true),
+            find_mouse_active: AtomicBool::new(false),
             overlay_busy: AtomicBool::new(false),
             right_button_captured: AtomicBool::new(false),
             rclick_cooldown_until_ms: AtomicU64::new(0),
@@ -92,6 +103,11 @@ impl Default for HookSharedFlags {
             long_scroll_key_held: AtomicBool::new(false),
             rebinding_scroll_key: AtomicBool::new(false),
             notify_pending: AtomicBool::new(false),
+            rack_edge_enabled: AtomicBool::new(false),
+            rack_edge_left_x: AtomicI32::new(0),
+            rack_edge_right_x: AtomicI32::new(0),
+            rack_edge_top_y: AtomicI32::new(4),
+            rack_edge_last_emit_ms: AtomicU64::new(0),
         }
     }
 }
@@ -100,6 +116,7 @@ impl Default for HookSharedFlags {
 pub enum HookInputMessage {
     RightDown(Point),
     MouseMove(Point),
+    FindMouseTriggered(Point),
     RightUp(Point),
     KeyDown {
         vk_code: u32,
@@ -110,6 +127,8 @@ pub enum HookInputMessage {
     },
     /// Emitted when user finishes (or cancels with `0`) rebinding the Long Screenshot toggle key.
     ScrollKeyRebound(u32),
+    /// Emitted when `Ctrl + cursor at top work-area edge` requests expanding the hidden Rack.
+    RackEdgeReveal,
 }
 
 struct HookThreadContext {
@@ -127,6 +146,98 @@ thread_local! {
 /// Runs `WH_MOUSE_LL` and `WH_KEYBOARD_LL` on a dedicated ultra-lightweight Win32 thread.
 /// Even if the UI thread performs heavy D2D/PNG/OCR/network work, Windows mouse & keyboard
 /// input NEVER freezes!
+/// Zero-allocation mouse shake detector running directly on the low-level hook thread so
+/// normal desktop/gaming mouse movement never pushes to the UI channel or wakes the UI thread.
+struct HookShakeDetector {
+    has_last: bool,
+    last_x: f32,
+    anchor_x: f32,
+    last_dir: i8,
+    rev_times: [u64; 4],
+    rev_len: usize,
+    last_active_emit_ms: u64,
+}
+
+impl HookShakeDetector {
+    const fn new() -> Self {
+        Self {
+            has_last: false,
+            last_x: 0.0,
+            anchor_x: 0.0,
+            last_dir: 0,
+            rev_times: [0; 4],
+            rev_len: 0,
+            last_active_emit_ms: 0,
+        }
+    }
+
+    fn on_move(&mut self, x: f32, now_ms: u64) -> bool {
+        if !self.has_last {
+            self.has_last = true;
+            self.last_x = x;
+            self.anchor_x = x;
+            return false;
+        }
+        let dx = x - self.last_x;
+        let dir = if dx > 4.0 {
+            1
+        } else if dx < -4.0 {
+            -1
+        } else {
+            0
+        };
+        if dir == 0 {
+            return false;
+        }
+        self.last_x = x;
+        if self.last_dir == 0 {
+            self.anchor_x = x;
+            self.last_dir = dir;
+            return false;
+        }
+        if dir == self.last_dir {
+            if (dir > 0 && x > self.anchor_x) || (dir < 0 && x < self.anchor_x) {
+                self.anchor_x = x;
+            }
+            return false;
+        }
+        if (x - self.anchor_x).abs() < 45.0 {
+            return false;
+        }
+        self.last_dir = dir;
+        self.anchor_x = x;
+
+        // Prune reversals older than 420ms
+        let mut keep = 0usize;
+        for i in 0..self.rev_len {
+            if now_ms.saturating_sub(self.rev_times[i]) <= 420 {
+                self.rev_times[keep] = self.rev_times[i];
+                keep += 1;
+            }
+        }
+        self.rev_len = keep;
+        if self.rev_len < self.rev_times.len() {
+            self.rev_times[self.rev_len] = now_ms;
+            self.rev_len += 1;
+        } else {
+            self.rev_times.copy_within(1.., 0);
+            self.rev_times[3] = now_ms;
+        }
+        if self.rev_len >= 4 {
+            self.rev_len = 0;
+            self.last_dir = 0;
+            self.last_active_emit_ms = now_ms;
+            return true;
+        }
+        false
+    }
+}
+
+thread_local! {
+    static HOOK_SHAKE: std::cell::RefCell<HookShakeDetector> =
+        const { std::cell::RefCell::new(HookShakeDetector::new()) };
+}
+
 pub struct DedicatedHookThread {
     thread_id: Arc<AtomicU32>,
 }
@@ -278,10 +389,47 @@ unsafe extern "system" fn hook_thread_mouse_proc(
                     }
                     WM_MOUSEMOVE => {
                         let capturing = ctx.flags.right_button_captured.load(Ordering::Relaxed);
-                        let find_on = ctx.flags.find_mouse_enabled.load(Ordering::Relaxed);
-                        if capturing || find_on {
+                        if capturing {
                             let _ = ctx.tx.send(HookInputMessage::MouseMove(pt));
                             notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
+                        } else {
+                            // Zero-syscall fast path: only query Ctrl when cursor is inside the 4px top strip.
+                            if ctx.flags.rack_edge_enabled.load(Ordering::Relaxed)
+                                && info.pt.y <= ctx.flags.rack_edge_top_y.load(Ordering::Relaxed)
+                                && info.pt.x >= ctx.flags.rack_edge_left_x.load(Ordering::Relaxed)
+                                && info.pt.x <= ctx.flags.rack_edge_right_x.load(Ordering::Relaxed)
+                                && is_vk_down(VK_CONTROL.0)
+                            {
+                                let now_ms = now_epoch_ms();
+                                let prev = ctx.flags.rack_edge_last_emit_ms.load(Ordering::Relaxed);
+                                if now_ms.saturating_sub(prev) >= 250 {
+                                    ctx.flags.rack_edge_last_emit_ms.store(now_ms, Ordering::Relaxed);
+                                    let _ = ctx.tx.send(HookInputMessage::RackEdgeReveal);
+                                    notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
+                                }
+                            }
+                            if ctx.flags.find_mouse_enabled.load(Ordering::Relaxed) {
+                                let now_ms = now_epoch_ms();
+                                let triggered = HOOK_SHAKE.with(|s| s.borrow_mut().on_move(pt.x, now_ms));
+                                if triggered {
+                                    let _ = ctx.tx.send(HookInputMessage::FindMouseTriggered(pt));
+                                    notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
+                                } else if ctx.flags.find_mouse_active.load(Ordering::Relaxed) {
+                                    let send_pos = HOOK_SHAKE.with(|s| {
+                                        let mut d = s.borrow_mut();
+                                        if now_ms.saturating_sub(d.last_active_emit_ms) >= 16 {
+                                            d.last_active_emit_ms = now_ms;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                    if send_pos {
+                                        let _ = ctx.tx.send(HookInputMessage::MouseMove(pt));
+                                        notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
+                                    }
+                                }
+                            }
                         }
                         false
                     }
@@ -412,6 +560,29 @@ unsafe extern "system" fn hook_thread_kb_proc(
                 if shot_raw != 0 && is_down && norm_vk == 0x1B {
                     notify_ui(shot_raw, WM_AITIY_SCREENSHOT_ESC);
                     return true;
+                }
+
+                // 2c. Rack edge-reveal when cursor is already parked at top edge and user presses Ctrl
+                if is_down
+                    && norm_vk == 0x11
+                    && !ctx.flags.paused.load(Ordering::Relaxed)
+                    && !ctx.flags.overlay_busy.load(Ordering::Relaxed)
+                    && ctx.flags.rack_edge_enabled.load(Ordering::Relaxed)
+                {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt).is_ok() }
+                        && pt.y <= ctx.flags.rack_edge_top_y.load(Ordering::Relaxed)
+                        && pt.x >= ctx.flags.rack_edge_left_x.load(Ordering::Relaxed)
+                        && pt.x <= ctx.flags.rack_edge_right_x.load(Ordering::Relaxed)
+                    {
+                        let now_ms = now_epoch_ms();
+                        let prev = ctx.flags.rack_edge_last_emit_ms.load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(prev) >= 250 {
+                            ctx.flags.rack_edge_last_emit_ms.store(now_ms, Ordering::Relaxed);
+                            let _ = ctx.tx.send(HookInputMessage::RackEdgeReveal);
+                            notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
+                        }
+                    }
                 }
 
                 // 3. Normal KeyEcho HUD tracking

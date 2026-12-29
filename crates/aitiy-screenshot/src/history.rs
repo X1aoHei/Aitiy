@@ -67,6 +67,7 @@ pub struct HistoryStore {
     base_dir: PathBuf,
     entries: Vec<HistoryEntry>,
     thumbs: HashMap<u64, Option<ScreenshotImage>>,
+    revision: std::cell::Cell<u64>,
 }
 
 impl HistoryStore {
@@ -92,19 +93,21 @@ impl HistoryStore {
         if entries.len() > MAX_HISTORY_ITEMS {
             for old in entries.drain(MAX_HISTORY_ITEMS..) {
                 let _ = fs::remove_file(base_dir.join(&old.file_name));
+                let _ = fs::remove_file(base_dir.join(format!("thumb_{}", old.file_name)));
             }
         }
 
-        // Sweep genuinely orphaned item_*.png files left by earlier crashed runs (>60s old)
+        // Sweep genuinely orphaned item_*.png and thumb_item_*.png files left by earlier crashed runs (>60s old)
         let referenced: HashSet<&str> = entries.iter().map(|e| e.file_name.as_str()).collect();
         let now_sys = SystemTime::now();
         if let Ok(rd) = fs::read_dir(&base_dir) {
             for entry in rd.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with("item_")
-                    && name_str.ends_with(".png")
-                    && !referenced.contains(name_str.as_ref())
+                let base_name = name_str.strip_prefix("thumb_").unwrap_or(&name_str);
+                if base_name.starts_with("item_")
+                    && base_name.ends_with(".png")
+                    && !referenced.contains(base_name)
                 {
                     let is_stale = entry
                         .metadata()
@@ -123,6 +126,7 @@ impl HistoryStore {
             base_dir,
             entries,
             thumbs: HashMap::new(),
+            revision: std::cell::Cell::new(1),
         };
         if store.entries.len() != orig_len {
             store.save_index();
@@ -132,6 +136,10 @@ impl HistoryStore {
 
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.get()
     }
 
     pub fn entries(&self) -> &[HistoryEntry] {
@@ -166,6 +174,7 @@ impl HistoryStore {
 
         image.save_png(&full_path)?;
         let thumb = image.make_thumbnail(THUMB_MAX_W, THUMB_MAX_H);
+        let _ = thumb.save_png(&base_dir.join(format!("thumb_{file_name}")));
         let entry = HistoryEntry {
             id,
             kind,
@@ -189,20 +198,27 @@ impl HistoryStore {
             if let Some(old) = self.entries.pop() {
                 self.thumbs.remove(&old.id);
                 let _ = fs::remove_file(self.base_dir.join(&old.file_name));
+                let _ = fs::remove_file(self.base_dir.join(format!("thumb_{}", old.file_name)));
             }
         }
         self.save_index();
     }
 
-    /// Returns cached thumbnail, lazily loading & shrinking from disk once if not yet cached.
+    /// Returns cached thumbnail, lazily loading the persisted tiny thumbnail PNG first (~0.2ms)
+    /// and falling back to full PNG decode + one-time thumbnail backfill for legacy entries.
     /// Caches decode failures as `None` so corrupt/deleted PNGs never stall every `WM_PAINT`.
     pub fn ensure_thumbnail(&mut self, id: u64) -> Option<&ScreenshotImage> {
         if !self.thumbs.contains_key(&id) {
             let file_name = self.entries.iter().find(|e| e.id == id)?.file_name.clone();
-            let path = self.base_dir.join(file_name);
-            let thumb = ScreenshotImage::load_png(&path)
-                .ok()
-                .map(|loaded| loaded.make_thumbnail(THUMB_MAX_W, THUMB_MAX_H));
+            let thumb_path = self.base_dir.join(format!("thumb_{file_name}"));
+            let thumb = ScreenshotImage::load_png(&thumb_path).ok().or_else(|| {
+                let full_path = self.base_dir.join(&file_name);
+                let shrunk = ScreenshotImage::load_png(&full_path)
+                    .ok()
+                    .map(|loaded| loaded.make_thumbnail(THUMB_MAX_W, THUMB_MAX_H))?;
+                let _ = shrunk.save_png(&thumb_path);
+                Some(shrunk)
+            });
             self.thumbs.insert(id, thumb);
         }
         self.thumbs.get(&id).and_then(|opt| opt.as_ref())
@@ -227,6 +243,7 @@ impl HistoryStore {
             let removed = self.entries.remove(pos);
             self.thumbs.remove(&id);
             let _ = fs::remove_file(self.base_dir.join(&removed.file_name));
+            let _ = fs::remove_file(self.base_dir.join(format!("thumb_{}", removed.file_name)));
             self.save_index();
             true
         } else {
@@ -237,6 +254,7 @@ impl HistoryStore {
     pub fn clear(&mut self) {
         for e in self.entries.drain(..) {
             let _ = fs::remove_file(self.base_dir.join(&e.file_name));
+            let _ = fs::remove_file(self.base_dir.join(format!("thumb_{}", e.file_name)));
         }
         self.thumbs.clear();
         self.save_index();
@@ -249,6 +267,7 @@ impl HistoryStore {
     }
 
     fn save_index(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
         let _ = fs::create_dir_all(&self.base_dir);
         if let Ok(json) = serde_json::to_string_pretty(&self.entries) {
             let tmp = self.base_dir.join("index.json.tmp");

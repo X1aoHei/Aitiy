@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use aitiy_platform_win32::{set_clipboard_text, shell_open};
+use aitiy_platform::WindowManager;
+use aitiy_platform_win32::{set_clipboard_text, shell_open, Win32WindowManager};
 use aitiy_selection::{encode_base64, encode_url};
 use zui_backend_win32::{D2DCanvas, Win32Window, WindowDelegate};
 use zui_core::{
@@ -64,12 +65,21 @@ impl SelectionToolbarDelegate {
             .with_icon(IconKind::Close),
             on_done: Rc::new(RefCell::new(Some(on_done))),
         };
+        let vr = Win32WindowManager
+            .virtual_screen_rect()
+            .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        let min_x = vr.x.round() as i32 + 8;
+        let min_y = vr.y.round() as i32 + 8;
+        let max_x = ((vr.right() - 386.0).round() as i32).max(min_x);
+        let max_y = ((vr.bottom() - 52.0).round() as i32).max(min_y);
+        let x = ((anchor.x - 180.0).round() as i32).clamp(min_x, max_x);
+        let y = ((anchor.y - 54.0).round() as i32).clamp(min_y, max_y);
         let win = Win32Window::create(
             WindowConfig {
                 title: "Aitiy SelectionToolbar".into(),
                 class_name: "AitiyRS.SelectionToolbar".into(),
-                x: Some((anchor.x - 180.0).max(8.0) as i32),
-                y: Some((anchor.y - 54.0).max(8.0) as i32),
+                x: Some(x),
+                y: Some(y),
                 width: 378,
                 height: 44,
                 borderless: true,

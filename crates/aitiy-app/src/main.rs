@@ -18,14 +18,13 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aitiy_actions::execute_action;
 use aitiy_config::{
     format_vk_short_name, normalize_toggle_vk, ActionId, AppConfig, KeyEchoPosition, OcrEngineMode,
-    RulerOrientation, RulerZeroOrigin,
 };
 use aitiy_gesture::GestureRecognizer;
 use aitiy_hud::{format_vk_label, FindMouseState, KeyEchoState};
@@ -38,9 +37,10 @@ use aitiy_platform_win32::{
     format_gb_pair, format_net_speed, get_clipboard_bgra, get_clipboard_text, is_autostart_enabled,
     recognize_with_mode, remove_clipboard_listener, replay_right_click_at, set_autostart_enabled,
     set_clipboard_text, shell_open, show_tray_context_menu, trim_process_working_set,
-    DedicatedHookThread, HardwareSnapshot, HookInputMessage, HookSharedFlags, SingleInstanceGuard,
-    SystemMonitorSampler, TrayCommand, Win32ActionExecutor, Win32ScreenCapture, Win32TrayIcon,
-    Win32WindowManager, WM_AITIY_TRAY, WM_CLIPBOARDUPDATE,
+    DedicatedHookThread, HardwareSnapshot, HookInputMessage, HookSharedFlags,
+    ReusableScreenCapture, SingleInstanceGuard, SystemMonitorSampler, TrayCommand,
+    Win32ActionExecutor, Win32ScreenCapture, Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY,
+    WM_CLIPBOARDUPDATE,
 };
 use aitiy_qr::{decode_qr_from_bgra, generate_qr_bgra};
 use aitiy_remote_screen::{RemoteScreenServer, DEFAULT_PORT};
@@ -54,7 +54,7 @@ use gesture_ui::{
 };
 use history_ui::{
     build_unified_layout, collect_unified_items, hit_test_unified_history, paint_unified_history,
-    HistoryCategory, HistoryClickAction, HistoryItemSource,
+    HistoryCategory, HistoryClickAction, HistoryItemSource, UnifiedItem,
 };
 use long_preview_ui::{LongPreviewAction, LongPreviewDelegate};
 use long_screenshot_ui::{LongFinishNotice, LongScreenshotDelegate};
@@ -66,21 +66,23 @@ use pin_ui::PinWindowDelegate;
 use rack_ui::{resize_rack_window_height, RackController, RackHostAction, RackWindowDelegate};
 use remote_ui::RemoteViewerDelegate;
 use ruler_ui::{
-    build_ruler_tab_rects, paint_ruler_settings, sync_active_ruler_window, RulerHostAction,
-    RulerSharedState, RulerWindowDelegate, RULER_MAX_LEN_PX, RULER_MIN_LEN_PX,
+    handle_ruler_settings_click, handle_ruler_settings_wheel, paint_ruler_settings,
+    ruler_settings_hover_id, sync_active_ruler_window, RulerHostAction, RulerSettingsClickOutcome,
+    RulerSharedState, RulerWindowDelegate,
 };
 use screenshot_ui::{ScreenshotOverlayDelegate, ScreenshotResult};
 use selection_ui::{SelectionToolbarDelegate, SelectionToolbarResult};
 use tracing::{info, warn};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    VK_CONTROL,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, IsWindowVisible, KillTimer, PostMessageW, SetForegroundWindow, SetWindowPos,
+    IsWindowVisible, KillTimer, PostMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
     WM_RBUTTONUP,
 };
@@ -99,6 +101,8 @@ const REPO_URL: &str = "https://github.com/X1aoHei/Aitiy";
 const TIMER_KEY_ECHO: usize = 1;
 const TIMER_FIND_MOUSE: usize = 2;
 const TIMER_RACK_EDGE: usize = 5;
+const TIMER_CONFIG_SAVE: usize = 6;
+const TIMER_IDLE_TRIM: usize = 7;
 const HOTKEY_SCREENSHOT: i32 = 1;
 const HOTKEY_SELECTION: i32 = 2;
 const HOTKEY_CLIPBOARD: i32 = 3;
@@ -182,6 +186,14 @@ fn schedule_gc(settings_hwnd: HWND) {
     post_app_msg(settings_hwnd, WM_AITIY_GC);
 }
 
+fn schedule_config_save(settings_hwnd: HWND) {
+    if !settings_hwnd.0.is_null() {
+        unsafe {
+            let _ = SetTimer(Some(settings_hwnd), TIMER_CONFIG_SAVE, 500, None);
+        }
+    }
+}
+
 struct SharedAppState {
     config: AppConfig,
     config_path: PathBuf,
@@ -208,6 +220,7 @@ struct SharedAppState {
     gc_selection: bool,
     gc_remote_viewer: bool,
     gc_ruler: bool,
+    config_dirty: bool,
     pending_tasks: VecDeque<AsyncUiTask>,
     pins: Vec<(u64, Rc<Win32Window>)>,
     closed_pin_ids: Vec<u64>,
@@ -219,6 +232,7 @@ struct SharedAppState {
     rack_win: Option<Rc<Win32Window>>,
     monitor_state: Rc<RefCell<MonitorSharedState>>,
     monitor_win: Option<Rc<Win32Window>>,
+    monitor_wake: Arc<(Mutex<bool>, Condvar)>,
     ruler_state: Rc<RefCell<RulerSharedState>>,
     ruler_win: Option<Rc<Win32Window>>,
     ocr_store: OcrModelStore,
@@ -249,12 +263,74 @@ impl SharedAppState {
         if !self.screenshot_active {
             self.hook_flags.screenshot_hwnd.store(0, Ordering::Release);
         }
+        let rack_edge_on = !self.config.paused
+            && self.config.rack.enabled
+            && self.config.rack.display_mode == 0;
+        self.hook_flags
+            .rack_edge_enabled
+            .store(rack_edge_on, Ordering::Relaxed);
+        if let Ok(rc) = self.rack_ctrl.try_borrow() {
+            let wa = rc.work_area;
+            self.hook_flags
+                .rack_edge_left_x
+                .store(wa.x as i32, Ordering::Relaxed);
+            self.hook_flags
+                .rack_edge_right_x
+                .store(wa.right() as i32, Ordering::Relaxed);
+            self.hook_flags
+                .rack_edge_top_y
+                .store(wa.y as i32 + 4, Ordering::Relaxed);
+        }
     }
 
     fn save_config(&self) {
         self.sync_hook_flags();
         if let Err(e) = self.config.save(&self.config_path) {
             warn!(error = %e, "Failed to save config");
+        }
+    }
+
+    /// Marks config dirty and schedules a debounced 500ms disk write on `settings_hwnd`
+    /// so high-frequency wheel/key-repeat adjustments never stall the UI thread with NTFS writes.
+    fn mark_config_dirty(&mut self, settings_hwnd: HWND) {
+        self.sync_hook_flags();
+        self.config_dirty = true;
+        schedule_config_save(settings_hwnd);
+    }
+
+    fn flush_config_if_dirty(&mut self) {
+        if self.config_dirty {
+            self.config_dirty = false;
+            self.save_config();
+        }
+    }
+
+    /// Updates the background hardware monitor sampler gate: parks the thread with 0 wakeups/sec
+    /// when both the floating Hardware Monitor overlay and Control Center window are hidden.
+    fn sync_monitor_sampler_gate(&self, settings_hwnd: HWND) {
+        let want_active = self.config.monitor.enabled
+            || (!settings_hwnd.0.is_null() && unsafe { IsWindowVisible(settings_hwnd).as_bool() });
+        let (lock, cvar) = &*self.monitor_wake;
+        if let Ok(mut active) = lock.lock() {
+            if *active != want_active {
+                *active = want_active;
+                cvar.notify_all();
+            }
+        }
+    }
+
+    /// Syncs hook flags for event-driven Rack edge-reveal and stops the Settings caret timer
+    /// whenever the Control Center window is hidden.
+    fn sync_rack_edge_timer(&self, settings_hwnd: HWND) {
+        self.sync_hook_flags();
+        if settings_hwnd.0.is_null() {
+            return;
+        }
+        let settings_visible = unsafe { IsWindowVisible(settings_hwnd).as_bool() };
+        if !settings_visible {
+            unsafe {
+                let _ = KillTimer(Some(settings_hwnd), TIMER_RACK_EDGE);
+            }
         }
     }
 
@@ -285,23 +361,29 @@ impl SharedAppState {
     /// structurally preventing re-entrant `BorrowMutError` if a window's `Drop` invokes a callback.
     fn take_closed_windows(&mut self) -> Vec<Rc<Win32Window>> {
         let mut to_drop = Vec::new();
+        let mut hooks_changed = false;
         if self.gc_screenshot {
             if let Some(w) = self.active_screenshot.take() {
                 to_drop.push(w);
             }
             self.gc_screenshot = false;
+            hooks_changed = true;
         }
         if self.gc_long_screenshot {
             if let Some(w) = self.active_long_screenshot.take() {
                 to_drop.push(w);
             }
             self.gc_long_screenshot = false;
+            hooks_changed = true;
         }
         if self.gc_long_preview {
             if let Some(w) = self.active_long_preview.take() {
                 to_drop.push(w);
             }
             self.gc_long_preview = false;
+        }
+        if hooks_changed {
+            self.sync_hook_flags();
         }
         if self.gc_selection {
             if let Some(w) = self.active_selection.take() {
@@ -315,7 +397,7 @@ impl SharedAppState {
             }
             self.gc_remote_viewer = false;
         }
-        if self.gc_ruler {
+        if self.gc_ruler && !self.ruler_state.borrow().menu_open {
             if let Some(w) = self.ruler_win.take() {
                 to_drop.push(w);
             }
@@ -343,6 +425,35 @@ fn gc_shared_windows(shared: &Rc<RefCell<SharedAppState>>) {
     drop(to_drop);
 }
 
+fn primary_work_area_or_default() -> Rect {
+    Win32WindowManager
+        .primary_work_area()
+        .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0))
+}
+
+fn apply_ruler_window_sync(
+    shared: &Rc<RefCell<SharedAppState>>,
+    settings_hwnd: HWND,
+    win: &Win32Window,
+    rstate: &Rc<RefCell<RulerSharedState>>,
+    cfg: &aitiy_config::RulerConfig,
+    work_area: Rect,
+) {
+    if let Some((nx, ny, applied_len)) = sync_active_ruler_window(win, rstate, cfg, work_area) {
+        let mut s = shared.borrow_mut();
+        s.config.ruler.pos_x = Some(nx);
+        s.config.ruler.pos_y = Some(ny);
+        s.config.ruler.length_px = applied_len;
+        {
+            let mut rs = s.ruler_state.borrow_mut();
+            rs.config.pos_x = Some(nx);
+            rs.config.pos_y = Some(ny);
+            rs.config.length_px = applied_len;
+        }
+        s.mark_config_dirty(settings_hwnd);
+    }
+}
+
 /// Lazily spawns the Screen Ruler overlay when `want_open == true`, or destroys its window
 /// and reclaims GPU/working-set memory immediately when `want_open == false`.
 fn set_ruler_enabled(
@@ -352,9 +463,7 @@ fn set_ruler_enabled(
 ) {
     if want_open {
         gc_shared_windows(shared);
-        let work_area = Win32WindowManager
-            .primary_work_area()
-            .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
+        let work_area = primary_work_area_or_default();
         let (existing, cfg, rstate, hook_flags) = {
             let mut s = shared.borrow_mut();
             s.gc_ruler = false;
@@ -365,7 +474,6 @@ fn set_ruler_enabled(
                 rs.dark_mode = s.config.dark_mode;
             }
             s.last_status = "屏幕标尺已打开（Esc 或 × 关闭释放内存）".into();
-            s.save_config();
             (
                 s.ruler_win.clone(),
                 s.config.ruler.clone(),
@@ -374,47 +482,54 @@ fn set_ruler_enabled(
             )
         };
         if let Some(w) = existing {
-            if let Some((nx, ny)) = sync_active_ruler_window(&w, &cfg, work_area) {
-                let mut s = shared.borrow_mut();
-                s.config.ruler.pos_x = Some(nx);
-                s.config.ruler.pos_y = Some(ny);
-                s.ruler_state.borrow_mut().config.pos_x = Some(nx);
-                s.ruler_state.borrow_mut().config.pos_y = Some(ny);
-                s.save_config();
-            }
+            apply_ruler_window_sync(shared, settings_hwnd, &w, &rstate, &cfg, work_area);
         } else {
-            let shared_cb = Rc::clone(shared);
+            // Use Weak to avoid a strong Rc cycle: SharedAppState -> ruler_win -> on_action -> SharedAppState.
+            let shared_cb = Rc::downgrade(shared);
             let shwnd = settings_hwnd;
             match RulerWindowDelegate::spawn(
                 rstate,
                 work_area,
                 hook_flags,
-                Box::new(move |action| match action {
-                    RulerHostAction::ConfigChanged(new_cfg) => {
-                        if let Ok(mut s) = shared_cb.try_borrow_mut() {
-                            s.config.ruler = new_cfg;
-                            s.save_config();
-                            s.pending_tasks.push_back(AsyncUiTask::InvalidateSettings);
+                Box::new(move |action| {
+                    let Some(shared_rc) = shared_cb.upgrade() else {
+                        return;
+                    };
+                    match action {
+                        RulerHostAction::ConfigChanged(new_cfg) => {
+                            if let Ok(mut s) = shared_rc.try_borrow_mut() {
+                                s.config.ruler = new_cfg;
+                                s.mark_config_dirty(shwnd);
+                                s.pending_tasks.push_back(AsyncUiTask::InvalidateSettings);
+                            }
+                            post_app_msg(shwnd, WM_AITIY_DRAIN_TASKS);
                         }
-                        post_app_msg(shwnd, WM_AITIY_DRAIN_TASKS);
-                    }
-                    RulerHostAction::OpenSettingsTab => {
-                        if let Ok(mut s) = shared_cb.try_borrow_mut() {
-                            s.pending_tasks.push_back(AsyncUiTask::OpenRulerTab);
+                        RulerHostAction::OpenSettingsTab => {
+                            if let Ok(mut s) = shared_rc.try_borrow_mut() {
+                                s.pending_tasks.push_back(AsyncUiTask::OpenRulerTab);
+                            }
+                            post_app_msg(shwnd, WM_AITIY_DRAIN_TASKS);
                         }
-                        post_app_msg(shwnd, WM_AITIY_DRAIN_TASKS);
-                    }
-                    RulerHostAction::CloseRequested => {
-                        if let Ok(mut s) = shared_cb.try_borrow_mut() {
-                            s.config.ruler.enabled = false;
-                            s.ruler_state.borrow_mut().config.enabled = false;
-                            s.gc_ruler = true;
-                            s.last_status = "已关闭屏幕标尺并释放窗口内存".into();
-                            s.save_config();
-                            s.pending_tasks.push_back(AsyncUiTask::InvalidateSettings);
+                        RulerHostAction::CloseRequested => {
+                            if let Ok(mut s) = shared_rc.try_borrow_mut() {
+                                s.config.ruler.enabled = false;
+                                s.ruler_state.borrow_mut().config.enabled = false;
+                                s.gc_ruler = true;
+                                s.last_status = "已关闭屏幕标尺并释放窗口内存".into();
+                                s.pending_tasks.push_back(AsyncUiTask::InvalidateSettings);
+                            }
+                            schedule_gc(shwnd);
+                            post_app_msg(shwnd, WM_AITIY_DRAIN_TASKS);
                         }
-                        schedule_gc(shwnd);
-                        post_app_msg(shwnd, WM_AITIY_DRAIN_TASKS);
+                        RulerHostAction::MenuClosed => {
+                            let need_gc = shared_rc
+                                .try_borrow()
+                                .map(|s| s.gc_ruler)
+                                .unwrap_or(false);
+                            if need_gc {
+                                schedule_gc(shwnd);
+                            }
+                        }
                     }
                 }),
             ) {
@@ -437,7 +552,6 @@ fn set_ruler_enabled(
             s.ruler_state.borrow_mut().config.enabled = false;
             s.gc_ruler = true;
             s.last_status = "已关闭屏幕标尺并释放窗口内存".into();
-            s.save_config();
         }
         schedule_gc(settings_hwnd);
     }
@@ -447,28 +561,23 @@ fn set_ruler_enabled(
 }
 
 /// Applies ruler config changes to an open ruler window if currently active.
-fn sync_ruler_if_open(shared: &Rc<RefCell<SharedAppState>>) {
-    let work_area = Win32WindowManager
-        .primary_work_area()
-        .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
-    let (win_opt, cfg) = {
+fn sync_ruler_if_open(shared: &Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
+    let work_area = primary_work_area_or_default();
+    let (win_opt, rstate, cfg) = {
         let s = shared.borrow();
         {
             let mut rs = s.ruler_state.borrow_mut();
             rs.config = s.config.ruler.clone();
             rs.dark_mode = s.config.dark_mode;
         }
-        (s.ruler_win.clone(), s.config.ruler.clone())
+        (
+            s.ruler_win.clone(),
+            Rc::clone(&s.ruler_state),
+            s.config.ruler.clone(),
+        )
     };
     if let Some(w) = win_opt {
-        if let Some((nx, ny)) = sync_active_ruler_window(&w, &cfg, work_area) {
-            let mut s = shared.borrow_mut();
-            s.config.ruler.pos_x = Some(nx);
-            s.config.ruler.pos_y = Some(ny);
-            s.ruler_state.borrow_mut().config.pos_x = Some(nx);
-            s.ruler_state.borrow_mut().config.pos_y = Some(ny);
-            s.save_config();
-        }
+        apply_ruler_window_sync(shared, settings_hwnd, &w, &rstate, &cfg, work_area);
     }
 }
 
@@ -594,15 +703,17 @@ fn spawn_image_pin(
         s.next_pin_id += 1;
         id
     };
-    let close_shared = Rc::clone(&shared);
+    let close_shared = Rc::downgrade(&shared);
     if let Ok(pin_win) = PinWindowDelegate::spawn(
         image,
         screen_x,
         screen_y,
         Box::new(move || {
-            if let Ok(mut st) = close_shared.try_borrow_mut() {
-                st.closed_pin_ids.push(pin_id);
-                st.hook_flags.arm_right_click_cooldown(300);
+            if let Some(rc) = close_shared.upgrade() {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    st.closed_pin_ids.push(pin_id);
+                    st.hook_flags.arm_right_click_cooldown(300);
+                }
             }
             schedule_gc(settings_hwnd);
         }),
@@ -635,7 +746,7 @@ fn launch_long_screenshot(
         (s.bg_tx.clone(), Arc::clone(&s.hook_flags))
     };
     let hwnd_raw = settings_hwnd.0 as isize;
-    let close_shared = Rc::clone(&shared);
+    let close_shared = Rc::downgrade(&shared);
 
     match LongScreenshotDelegate::spawn(
         capture_rect,
@@ -692,9 +803,11 @@ fn launch_long_screenshot(
             }
         },
         Box::new(move || {
-            if let Ok(mut s) = close_shared.try_borrow_mut() {
-                s.gc_long_screenshot = true;
-                s.hook_flags.arm_right_click_cooldown(350);
+            if let Some(rc) = close_shared.upgrade() {
+                if let Ok(mut s) = rc.try_borrow_mut() {
+                    s.gc_long_screenshot = true;
+                    s.hook_flags.arm_right_click_cooldown(350);
+                }
             }
             schedule_gc(settings_hwnd);
         }),
@@ -729,8 +842,8 @@ fn launch_long_preview(
     };
     drop(prev_preview);
     let hwnd_raw = settings_hwnd.0 as isize;
-    let action_shared = Rc::clone(&shared);
-    let close_shared = Rc::clone(&shared);
+    let action_shared = Rc::downgrade(&shared);
+    let close_shared = Rc::downgrade(&shared);
 
     match LongPreviewDelegate::spawn(
         image,
@@ -738,76 +851,83 @@ fn launch_long_preview(
         screen_x,
         screen_y,
         work_area,
-        Box::new(move |act| match act {
-            LongPreviewAction::Copied(img) => {
-                let (w, h) = (img.width, img.height);
-                maybe_auto_hang_image(&action_shared, settings_hwnd, img.clone());
-                record_history_async(
-                    bg_tx.clone(),
-                    hwnd_raw,
-                    hist_dir.clone(),
-                    HistoryKind::LongScreenshot,
-                    img,
-                    Some((screen_x, screen_y)),
-                );
-                show_toast(&action_shared, settings_hwnd, format!("长截图已复制 ({w}×{h})"));
-            }
-            LongPreviewAction::SavePng(img) => {
-                maybe_auto_hang_image(&action_shared, settings_hwnd, img.clone());
-                let tx = bg_tx.clone();
-                let hd = hist_dir.clone();
-                thread::spawn(move || {
-                    if let Ok((entry, thumb)) = HistoryStore::write_entry_to_disk(
-                        &hd,
+        Box::new(move |act| {
+            let Some(action_shared) = action_shared.upgrade() else {
+                return;
+            };
+            match act {
+                LongPreviewAction::Copied(img) => {
+                    let (w, h) = (img.width, img.height);
+                    maybe_auto_hang_image(&action_shared, settings_hwnd, img.clone());
+                    record_history_async(
+                        bg_tx.clone(),
+                        hwnd_raw,
+                        hist_dir.clone(),
                         HistoryKind::LongScreenshot,
-                        &img,
+                        img,
                         Some((screen_x, screen_y)),
-                    ) {
-                        send_bg_completion(
-                            &tx,
-                            hwnd_raw,
-                            BgCompletion::HistoryRecorded { entry, thumb },
-                        );
-                    }
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let path = std::env::var_os("USERPROFILE")
-                        .map(|p| PathBuf::from(p).join("Pictures").join("Aitiy-RS"))
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join(format!("Aitiy_Long_{ts}.png"));
-                    let msg = match img.save_png(&path) {
-                        Ok(()) => format!(
-                            "长截图已保存: {}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                        Err(e) => format!("长截图保存失败: {e}"),
-                    };
-                    send_bg_completion(&tx, hwnd_raw, BgCompletion::Toast(msg));
-                });
-            }
-            LongPreviewAction::Pinned {
-                image,
-                screen_x,
-                screen_y,
-            } => {
-                maybe_auto_hang_image(&action_shared, settings_hwnd, image.clone());
-                {
-                    let mut s = action_shared.borrow_mut();
-                    s.pending_tasks.push_back(AsyncUiTask::SpawnPin {
-                        image,
-                        screen_x,
-                        screen_y,
-                        record_history: true,
+                    );
+                    show_toast(&action_shared, settings_hwnd, format!("长截图已复制 ({w}×{h})"));
+                }
+                LongPreviewAction::SavePng(img) => {
+                    maybe_auto_hang_image(&action_shared, settings_hwnd, img.clone());
+                    let tx = bg_tx.clone();
+                    let hd = hist_dir.clone();
+                    thread::spawn(move || {
+                        if let Ok((entry, thumb)) = HistoryStore::write_entry_to_disk(
+                            &hd,
+                            HistoryKind::LongScreenshot,
+                            &img,
+                            Some((screen_x, screen_y)),
+                        ) {
+                            send_bg_completion(
+                                &tx,
+                                hwnd_raw,
+                                BgCompletion::HistoryRecorded { entry, thumb },
+                            );
+                        }
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let path = std::env::var_os("USERPROFILE")
+                            .map(|p| PathBuf::from(p).join("Pictures").join("Aitiy-RS"))
+                            .unwrap_or_else(|| PathBuf::from("."))
+                            .join(format!("Aitiy_Long_{ts}.png"));
+                        let msg = match img.save_png(&path) {
+                            Ok(()) => format!(
+                                "长截图已保存: {}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                            Err(e) => format!("长截图保存失败: {e}"),
+                        };
+                        send_bg_completion(&tx, hwnd_raw, BgCompletion::Toast(msg));
                     });
                 }
-                post_app_msg(settings_hwnd, WM_AITIY_DRAIN_TASKS);
+                LongPreviewAction::Pinned {
+                    image,
+                    screen_x,
+                    screen_y,
+                } => {
+                    maybe_auto_hang_image(&action_shared, settings_hwnd, image.clone());
+                    {
+                        let mut s = action_shared.borrow_mut();
+                        s.pending_tasks.push_back(AsyncUiTask::SpawnPin {
+                            image,
+                            screen_x,
+                            screen_y,
+                            record_history: true,
+                        });
+                    }
+                    post_app_msg(settings_hwnd, WM_AITIY_DRAIN_TASKS);
+                }
             }
         }),
         Box::new(move || {
-            if let Ok(mut s) = close_shared.try_borrow_mut() {
-                s.gc_long_preview = true;
+            if let Some(rc) = close_shared.upgrade() {
+                if let Ok(mut s) = rc.try_borrow_mut() {
+                    s.gc_long_preview = true;
+                }
             }
             schedule_gc(settings_hwnd);
         }),
@@ -851,7 +971,7 @@ fn launch_screenshot(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
         }
     };
 
-    let finish_shared = Rc::clone(&shared);
+    let finish_shared = Rc::downgrade(&shared);
     let bg_tx = shared.borrow().bg_tx.clone();
     let hwnd_raw = settings_hwnd.0 as isize;
     let uia_notify_hwnd = Arc::new(AtomicIsize::new(0));
@@ -863,6 +983,9 @@ fn launch_screenshot(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
         initial_cursor_phys,
         Arc::clone(&uia_notify_hwnd),
         Box::new(move |res| {
+            let Some(finish_shared) = finish_shared.upgrade() else {
+                return;
+            };
             let mut pin_req: Option<(ScreenshotImage, i32, i32)> = None;
             let mut toast_msg: Option<String> = None;
             if let Ok(mut s) = finish_shared.try_borrow_mut() {
@@ -1081,8 +1204,8 @@ fn spawn_qr_popup(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND, text
         shared,
         settings_hwnd,
         img,
-        (cursor.x - 100.0).max(20.0) as i32,
-        (cursor.y - 100.0).max(20.0) as i32,
+        (cursor.x - 100.0).round() as i32,
+        (cursor.y - 100.0).round() as i32,
         true,
     );
 }
@@ -1406,7 +1529,11 @@ impl WindowDelegate for KeyEchoOverlayDelegate {
         if timer_id != TIMER_KEY_ECHO {
             return false;
         }
-        let alive = self.shared.borrow_mut().key_echo.tick(Instant::now());
+        let (alive, needs_repaint) = self
+            .shared
+            .borrow_mut()
+            .key_echo
+            .tick_with_change(Instant::now());
         if !alive {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_KEY_ECHO);
@@ -1418,7 +1545,50 @@ impl WindowDelegate for KeyEchoOverlayDelegate {
             post_app_msg(sh, WM_AITIY_DRAIN_TASKS);
             return false;
         }
-        true
+        needs_repaint
+    }
+}
+
+/// Logical size of the cursor-centered FindMouse spotlight window (~0.8 MB VRAM vs 32-64 MB full-screen).
+const FIND_MOUSE_BOX_LOGICAL: u32 = 320;
+
+/// Moves and sizes the local FindMouse spotlight window for the destination monitor's DPI
+/// so its center tracks `cursor` accurately even across mixed-DPI multi-monitor setups.
+fn reposition_find_mouse_win(win: &Win32Window, cursor: Point) {
+    let hwnd = win.hwnd();
+    if hwnd.0.is_null() {
+        return;
+    }
+    let scale = unsafe {
+        let hmon = MonitorFromPoint(
+            POINT {
+                x: cursor.x.round() as i32,
+                y: cursor.y.round() as i32,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x > 0 {
+            dpi_x as f32 / 96.0
+        } else {
+            let dpi = GetDpiForWindow(hwnd);
+            if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
+        }
+    };
+    let side = (FIND_MOUSE_BOX_LOGICAL as f32 * scale).round().max(1.0) as i32;
+    let x = cursor.x.round() as i32 - side / 2;
+    let y = cursor.y.round() as i32 - side / 2;
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            side,
+            side,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -1428,23 +1598,17 @@ struct FindMouseOverlayDelegate {
 }
 
 impl WindowDelegate for FindMouseOverlayDelegate {
-    fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, _size: Size, dpi_scale: f32) {
+    fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, size: Size, _dpi_scale: f32) {
         canvas.clear(Color::TRANSPARENT);
 
         let now = Instant::now();
-        let (origin, progress_opt) = {
-            let mut s = self.shared.borrow_mut();
-            (s.virtual_rect.origin(), s.find_mouse.progress(now))
-        };
+        let progress_opt = self.shared.borrow_mut().find_mouse.progress(now);
 
-        let Some((cursor, p)) = progress_opt else {
+        let Some((_cursor, p)) = progress_opt else {
             return;
         };
 
-        let center = Point::new(
-            (cursor.x - origin.x) / dpi_scale,
-            (cursor.y - origin.y) / dpi_scale,
-        );
+        let center = Point::new(size.width * 0.5, size.height * 0.5);
 
         let ease = 1.0 - (1.0 - p).powi(3);
         let fade = if p < 0.7 {
@@ -1498,6 +1662,28 @@ impl WindowDelegate for FindMouseOverlayDelegate {
         EventResponse::IGNORED
     }
 
+    fn on_dpi_changed(&mut self, _hwnd: HWND, dpi_scale: f32, suggested: RECT) -> Option<RECT> {
+        let side = (FIND_MOUSE_BOX_LOGICAL as f32 * dpi_scale).round().max(1.0) as i32;
+        if let Ok(mut s) = self.shared.try_borrow_mut() {
+            if let Some((cursor, _)) = s.find_mouse.progress(Instant::now()) {
+                let left = cursor.x.round() as i32 - side / 2;
+                let top = cursor.y.round() as i32 - side / 2;
+                return Some(RECT {
+                    left,
+                    top,
+                    right: left + side,
+                    bottom: top + side,
+                });
+            }
+        }
+        Some(RECT {
+            left: suggested.left,
+            top: suggested.top,
+            right: suggested.left + side,
+            bottom: suggested.top + side,
+        })
+    }
+
     fn on_timer(&mut self, hwnd: HWND, timer_id: usize) -> bool {
         if timer_id != TIMER_FIND_MOUSE {
             return false;
@@ -1514,6 +1700,7 @@ impl WindowDelegate for FindMouseOverlayDelegate {
             }
             let sh = *self.settings_hwnd.borrow();
             if let Ok(mut s) = self.shared.try_borrow_mut() {
+                s.hook_flags.find_mouse_active.store(false, Ordering::Release);
                 s.pending_tasks.push_back(AsyncUiTask::HideFindMouse);
             }
             post_app_msg(sh, WM_AITIY_DRAIN_TASKS);
@@ -2475,7 +2662,12 @@ struct SettingsWindowDelegate {
     drawer_open: bool,
     gesture_tab: GestureTabState,
     last_caret_phase: bool,
-    last_idle_trim: Instant,
+    caret_timer_armed: bool,
+    last_title_mon_summary: String,
+    idle_trimmed: bool,
+    last_hover_sig: u64,
+    cached_history_key: Option<(u64, u64, HistoryCategory, bool)>,
+    cached_history_items: Vec<UnifiedItem>,
     history_category: HistoryCategory,
     history_only_pinned: bool,
     history_page: usize,
@@ -2532,7 +2724,12 @@ impl SettingsWindowDelegate {
             drawer_open: false,
             gesture_tab: GestureTabState::new(),
             last_caret_phase: false,
-            last_idle_trim: Instant::now(),
+            caret_timer_armed: false,
+            last_title_mon_summary: String::new(),
+            idle_trimmed: false,
+            last_hover_sig: 0,
+            cached_history_key: None,
+            cached_history_items: Vec::new(),
             history_category: HistoryCategory::All,
             history_only_pinned: false,
             history_page: 0,
@@ -2749,6 +2946,42 @@ impl SettingsWindowDelegate {
         }
     }
 
+    /// Arms the 530 ms caret-blink timer ONLY while the Gesture Editor text input is actively focused,
+    /// keeping Control Center at 0 Hz timer wakeups during normal idle display.
+    fn sync_caret_timer(&mut self, hwnd: HWND) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let want = unsafe { IsWindowVisible(hwnd).as_bool() }
+            && self.right_tab == RightTab::Gestures
+            && self.gesture_tab.needs_caret_blink();
+        if want != self.caret_timer_armed {
+            self.caret_timer_armed = want;
+            unsafe {
+                if want {
+                    let _ = SetTimer(Some(hwnd), TIMER_RACK_EDGE, 530, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_RACK_EDGE);
+                }
+            }
+        }
+    }
+
+    /// Restores and brings the Control Center window to foreground while re-arming
+    /// the edge-reveal timer and hardware monitor sampler gate.
+    fn show_settings_window(&mut self, hwnd: HWND) {
+        self.idle_trimmed = false;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        self.sync_caret_timer(hwnd);
+        let s = self.shared.borrow();
+        s.sync_rack_edge_timer(hwnd);
+        s.sync_monitor_sampler_gate(hwnd);
+    }
+
     fn toggle_rack_and_sync(&self, hwnd: HWND) {
         let (ctrl, win_opt) = {
             let s = self.shared.borrow();
@@ -2763,8 +2996,9 @@ impl SettingsWindowDelegate {
             let mut s = self.shared.borrow_mut();
             if s.config.rack.enabled != now_enabled {
                 s.config.rack.enabled = now_enabled;
-                s.save_config();
+                s.mark_config_dirty(hwnd);
             }
+            s.sync_rack_edge_timer(hwnd);
             drop(s);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2793,6 +3027,7 @@ impl SettingsWindowDelegate {
         let mut need_find_paint = false;
         let mut need_keyecho_show = false;
         let mut need_settings_paint = false;
+        let mut need_rack_expand = false;
 
         while let Ok(msg) = self.hook_rx.try_recv() {
             let mut s = self.shared.borrow_mut();
@@ -2801,20 +3036,24 @@ impl SettingsWindowDelegate {
                     s.gesture_start_pt = Some(pt);
                     s.recognizer.begin(pt);
                 }
+                HookInputMessage::FindMouseTriggered(pt) => {
+                    if s.config.find_mouse_enabled && !s.recognizer.is_active() {
+                        s.find_mouse.trigger(pt, Instant::now());
+                        s.hook_flags.find_mouse_active.store(true, Ordering::Release);
+                        s.last_status = "晃动触发查找鼠标聚光灯".into();
+                        need_find_show = true;
+                    }
+                }
                 HookInputMessage::MouseMove(pt) => {
                     let now = Instant::now();
-                    if s.config.find_mouse_enabled && !s.recognizer.is_active() {
-                        if s.find_mouse.on_mouse_move(pt, now) {
-                            s.last_status = "晃动触发查找鼠标聚光灯".into();
-                            need_find_show = true;
-                        } else if s.find_mouse.is_active() {
-                            need_find_paint = true;
-                        }
+                    if s.config.find_mouse_enabled && !s.recognizer.is_active() && s.find_mouse.is_active() {
+                        let _ = s.find_mouse.on_mouse_move(pt, now);
+                        need_find_paint = true;
                     }
                     if s.recognizer.is_active() {
                         let was_triggered = s.recognizer.is_triggered();
-                        let cfg = s.config.gesture.clone();
-                        if s.recognizer.push_point(pt, &cfg) {
+                        let state = &mut *s;
+                        if state.recognizer.push_point(pt, &state.config.gesture) {
                             if !was_triggered {
                                 gesture_op = GestureOverlayOp::Show;
                             } else if gesture_op != GestureOverlayOp::Show {
@@ -2876,6 +3115,33 @@ impl SettingsWindowDelegate {
                     }
                     need_settings_paint = true;
                 }
+                HookInputMessage::RackEdgeReveal => {
+                    need_rack_expand = true;
+                }
+            }
+        }
+
+        if need_rack_expand {
+            let target = {
+                let s = self.shared.borrow();
+                let busy = s.screenshot_active
+                    || s.active_long_screenshot.is_some()
+                    || s.active_long_preview.is_some();
+                if !s.config.paused
+                    && s.config.rack.enabled
+                    && s.config.rack.display_mode == 0
+                    && !busy
+                {
+                    s.rack_win.clone().map(|w| (Rc::clone(&s.rack_ctrl), w))
+                } else {
+                    None
+                }
+            };
+            if let Some((ctrl, win)) = target {
+                let mut rc = ctrl.borrow_mut();
+                if !rc.expanded {
+                    rc.expand_now(&win);
+                }
             }
         }
 
@@ -2898,11 +3164,7 @@ impl SettingsWindowDelegate {
                     if self.right_tab == RightTab::History {
                         self.right_tab = RightTab::Gestures;
                     }
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    self.show_settings_window(hwnd);
                 }
                 ActionId::TogglePaused => {
                     let mut s = self.shared.borrow_mut();
@@ -2911,6 +3173,7 @@ impl SettingsWindowDelegate {
                         s.abort_active_gesture(hwnd);
                     }
                     s.sync_hook_flags();
+                    s.sync_rack_edge_timer(hwnd);
                     s.update_tray_tooltip();
                     s.save_config();
                 }
@@ -2927,7 +3190,8 @@ impl SettingsWindowDelegate {
                     s.config.monitor.enabled = !s.config.monitor.enabled;
                     let cfg = s.config.monitor.clone();
                     s.monitor_state.borrow_mut().config = cfg.clone();
-                    s.save_config();
+                    s.mark_config_dirty(hwnd);
+                    s.sync_monitor_sampler_gate(hwnd);
                     if let Some(ref mwin) = s.monitor_win {
                         sync_monitor_window(mwin, &cfg);
                     }
@@ -2942,11 +3206,7 @@ impl SettingsWindowDelegate {
                     self.right_tab = RightTab::History;
                     self.history_category = HistoryCategory::All;
                     self.history_page = 0;
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    self.show_settings_window(hwnd);
                 }
                 ActionId::LaunchCommand { command } => {
                     let target = command.trim();
@@ -2963,10 +3223,26 @@ impl SettingsWindowDelegate {
             }
         }
         if need_find_show {
+            if let Some((cursor, _)) = self
+                .shared
+                .borrow_mut()
+                .find_mouse
+                .progress(Instant::now())
+            {
+                reposition_find_mouse_win(&self.find_mouse_win, cursor);
+            }
             self.find_mouse_win.show();
             self.find_mouse_win.set_timer(TIMER_FIND_MOUSE, 16);
             self.find_mouse_win.paint_now();
         } else if need_find_paint {
+            if let Some((cursor, _)) = self
+                .shared
+                .borrow_mut()
+                .find_mouse
+                .progress(Instant::now())
+            {
+                reposition_find_mouse_win(&self.find_mouse_win, cursor);
+            }
             self.find_mouse_win.paint_now();
         }
         if need_keyecho_show {
@@ -2980,6 +3256,21 @@ impl SettingsWindowDelegate {
             }
         }
     }
+}
+
+/// Formats the Control Center title-bar hardware mini-pill string (shared between paint and dirty-check).
+fn format_title_mon_pill(sn: &HardwareSnapshot) -> String {
+    let ram_s = if sn.ram_total_bytes > 0 {
+        format_gb_pair(sn.ram_used_bytes, sn.ram_total_bytes)
+    } else {
+        "--".into()
+    };
+    format!(
+        "内存 {} · CPU {} · GPU {}",
+        ram_s,
+        format_temp_short(sn.cpu_temp_c),
+        format_temp_short(sn.gpu_temp_c),
+    )
 }
 
 struct SettingsRects {
@@ -3167,21 +3458,9 @@ impl WindowDelegate for SettingsWindowDelegate {
         let (mon_summary, mon_cpu_col) = {
             let ms = state.monitor_state.borrow();
             let sn = &ms.latest;
-            let ram_s = if sn.ram_total_bytes > 0 {
-                format_gb_pair(sn.ram_used_bytes, sn.ram_total_bytes)
-            } else {
-                "--".into()
-            };
-            (
-                format!(
-                    "内存 {} · CPU {} · GPU {}",
-                    ram_s,
-                    format_temp_short(sn.cpu_temp_c),
-                    format_temp_short(sn.gpu_temp_c),
-                ),
-                temp_color(sn.cpu_temp_c),
-            )
+            (format_title_mon_pill(sn), temp_color(sn.cpu_temp_c))
         };
+        self.last_title_mon_summary.clone_from(&mon_summary);
         canvas.fill_rounded_rect(
             r.title_mon_pill,
             CornerRadius::uniform(13.0),
@@ -3575,13 +3854,26 @@ impl WindowDelegate for SettingsWindowDelegate {
                 text_muted,
             );
         } else {
-            let items = collect_unified_items(
-                &state.history,
-                &state.clipboard_history,
+            let h_key = (
+                state.history.revision(),
+                state.clipboard_history.revision(),
                 self.history_category,
                 self.history_only_pinned,
             );
-            let hlayout = build_unified_layout(r.right_card, &items, self.history_page);
+            if self.cached_history_key != Some(h_key) {
+                self.cached_history_items = collect_unified_items(
+                    &state.history,
+                    &state.clipboard_history,
+                    self.history_category,
+                    self.history_only_pinned,
+                );
+                self.cached_history_key = Some(h_key);
+            }
+            let hlayout = build_unified_layout(
+                r.right_card,
+                &self.cached_history_items,
+                self.history_page,
+            );
             let st = &mut *state;
             paint_unified_history(
                 canvas,
@@ -3994,6 +4286,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                 {
                     let mut s = self.shared.borrow_mut();
                     s.find_mouse.trigger(pt, Instant::now());
+                    s.hook_flags.find_mouse_active.store(true, Ordering::Release);
                     s.last_status = "已触发查找鼠标聚光灯".into();
                 }
                 self.find_mouse_win.show();
@@ -4024,21 +4317,29 @@ impl WindowDelegate for SettingsWindowDelegate {
                 } else {
                     gc_shared_windows(&self.shared);
                     let bind = format!("0.0.0.0:{DEFAULT_PORT}");
-                    match RemoteScreenServer::start(&bind, move || {
-                        Win32ScreenCapture
-                            .capture_rect_bgra(vr)
-                            .ok()
-                            .map(|(w, h, bgra)| ScreenshotImage::new(w, h, bgra))
+                    let cap_session = Arc::new(Mutex::new((
+                        ReusableScreenCapture::new(),
+                        Vec::<u8>::new(),
+                    )));
+                    match RemoteScreenServer::start_prescaled(&bind, move || {
+                        let Ok(mut guard) = cap_session.lock() else {
+                            return None;
+                        };
+                        let (ref mut cap, ref mut buf) = *guard;
+                        let (w, h) = cap.capture_rect_bgra(vr, buf).ok()?;
+                        Some(aitiy_remote_screen::downscale_bgra_half_slice(w, h, buf))
                     }) {
                         Ok(srv) => {
                             let local = format!("127.0.0.1:{DEFAULT_PORT}");
-                            let viewer_shared = Rc::clone(&self.shared);
+                            let viewer_shared = Rc::downgrade(&self.shared);
                             let hwnd = *self.self_hwnd.borrow();
                             let viewer = RemoteViewerDelegate::spawn(
                                 &local,
                                 Box::new(move || {
-                                    if let Ok(mut st) = viewer_shared.try_borrow_mut() {
-                                        st.gc_remote_viewer = true;
+                                    if let Some(rc) = viewer_shared.upgrade() {
+                                        if let Ok(mut st) = rc.try_borrow_mut() {
+                                            st.gc_remote_viewer = true;
+                                        }
                                     }
                                     schedule_gc(hwnd);
                                 }),
@@ -4392,22 +4693,30 @@ impl WindowDelegate for SettingsWindowDelegate {
                     s.config.monitor.opacity = (s.config.monitor.opacity + delta).clamp(0.55, 0.98);
                     let cfg = s.config.monitor.clone();
                     s.monitor_state.borrow_mut().config = cfg.clone();
-                    s.save_config();
+                    let hwnd = *self.self_hwnd.borrow();
+                    s.mark_config_dirty(hwnd);
                     if let Some(ref mwin) = s.monitor_win {
-                        sync_monitor_window(mwin, &cfg);
+                        mwin.invalidate();
                     }
                     return EventResponse::HANDLED;
                 }
             } else if self.right_tab == RightTab::Ruler {
-                let rr = build_ruler_tab_rects(r.right_card);
-                if rr.btn_opacity.contains(w.position) {
-                    let delta = if w.delta_y > 0.0 { 0.05 } else { -0.05 };
-                    {
-                        let mut s = self.shared.borrow_mut();
-                        s.config.ruler.opacity = (s.config.ruler.opacity + delta).clamp(0.55, 0.98);
-                        s.save_config();
+                let hwnd = *self.self_hwnd.borrow();
+                let handled = {
+                    let mut s = self.shared.borrow_mut();
+                    let ok = handle_ruler_settings_wheel(
+                        r.right_card,
+                        w.position,
+                        w.delta_y,
+                        &mut s.config.ruler,
+                    );
+                    if ok {
+                        s.mark_config_dirty(hwnd);
                     }
-                    sync_ruler_if_open(&self.shared);
+                    ok
+                };
+                if handled {
+                    sync_ruler_if_open(&self.shared, hwnd);
                     return EventResponse::HANDLED;
                 }
             }
@@ -4425,6 +4734,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                 handle_gestures_tab_event(event, r.right_card, &mut s.config.gesture, &mut self.gesture_tab)
             };
             let hwnd = *self.self_hwnd.borrow();
+            self.sync_caret_timer(hwnd);
             match outcome {
                 GestureTabOutcome::None => {}
                 GestureTabOutcome::Repaint => return EventResponse::HANDLED,
@@ -4442,39 +4752,45 @@ impl WindowDelegate for SettingsWindowDelegate {
 
         // Right-card tab switching, Custom Gestures, Rack/Monitor settings, & unified History interaction
         if let Event::Mouse(m) = event {
-            let is_hot = |p: Point| {
-                r.tab_gestures.contains(p)
-                    || r.tab_history.contains(p)
-                    || r.tab_rack.contains(p)
-                    || r.tab_monitor.contains(p)
-                    || r.tab_ruler.contains(p)
-                    || r.title_repo_pill.contains(p)
-                    || r.title_mon_pill.contains(p)
-                    || r.btn_drawer_toggle.contains(p)
-                    || r.sw_rows.iter().any(|x| x.contains(p))
+            let hot_id = |p: Point| -> u64 {
+                if r.tab_gestures.contains(p) {
+                    return 1;
+                }
+                if r.tab_history.contains(p) {
+                    return 2;
+                }
+                if r.tab_rack.contains(p) {
+                    return 3;
+                }
+                if r.tab_monitor.contains(p) {
+                    return 4;
+                }
+                if r.tab_ruler.contains(p) {
+                    return 5;
+                }
+                if r.title_repo_pill.contains(p) {
+                    return 6;
+                }
+                if r.title_mon_pill.contains(p) {
+                    return 7;
+                }
+                if r.btn_drawer_toggle.contains(p) {
+                    return 8;
+                }
+                for (i, x) in r.sw_rows.iter().enumerate() {
+                    if x.contains(p) {
+                        return 20 + i as u64;
+                    }
+                }
+                0
             };
             if matches!(m.kind, MouseEventKind::Move) {
-                let prev = self.cursor_pos;
                 self.cursor_pos = Some(m.position);
-                let was_hot = prev.is_some_and(is_hot);
-                let now_hot = is_hot(m.position);
-                let was_right = prev.is_some_and(|p| r.right_card.contains(p));
+                let h_id = hot_id(m.position);
+                let now_hot = h_id != 0;
                 let now_right = r.right_card.contains(m.position);
 
-                if matches!(
-                    self.right_tab,
-                    RightTab::Gestures
-                        | RightTab::History
-                        | RightTab::Rack
-                        | RightTab::Monitor
-                        | RightTab::Ruler
-                ) && (was_right || now_right)
-                {
-                    repaint = true;
-                }
-                if was_hot || now_hot {
-                    repaint = true;
-                }
+                let mut right_sig: u64 = 0;
                 if now_hot {
                     ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Pointer));
                 } else if self.right_tab == RightTab::Gestures && now_right {
@@ -4483,65 +4799,120 @@ impl WindowDelegate for SettingsWindowDelegate {
                         cursor_for_gestures_tab(r.right_card, &s.config.gesture, &self.gesture_tab, m.position)
                     };
                     ctx.push_command(WindowCommand::SetCursor(cur));
+                    right_sig = (((m.position.x as i32 / 8) as u64) << 16)
+                        ^ ((m.position.y as i32 / 8) as u64)
+                        ^ 0x1000_0000;
                 } else if self.right_tab == RightTab::Monitor && now_right {
                     let mr = build_monitor_tab_rects(r.right_card);
-                    let hit = mr.btn_toggle.contains(m.position)
-                        || mr.btn_layout.contains(m.position)
-                        || mr.opts.iter().any(|x| x.contains(m.position));
-                    ctx.push_command(WindowCommand::SetCursor(if hit {
+                    let id = if mr.btn_toggle.contains(m.position) {
+                        1
+                    } else if mr.btn_layout.contains(m.position) {
+                        2
+                    } else {
+                        mr.opts
+                            .iter()
+                            .position(|x| x.contains(m.position))
+                            .map(|i| 10 + i as u64)
+                            .unwrap_or(0)
+                    };
+                    right_sig = id;
+                    ctx.push_command(WindowCommand::SetCursor(if id != 0 {
                         zui_core::CursorIcon::Pointer
                     } else {
                         zui_core::CursorIcon::Default
                     }));
                 } else if self.right_tab == RightTab::Rack && now_right {
                     let rr = build_rack_tab_rects(r.right_card);
-                    let hit = rr.btn_toggle.contains(m.position)
-                        || rr.btn_clear.contains(m.position)
-                        || rr.toggles.iter().any(|x| x.contains(m.position))
-                        || rr.themes.iter().any(|x| x.contains(m.position))
-                        || rr.sizes.iter().any(|x| x.contains(m.position))
-                        || rr.modes.iter().any(|x| x.contains(m.position));
-                    ctx.push_command(WindowCommand::SetCursor(if hit {
+                    let id = if rr.btn_toggle.contains(m.position) {
+                        1
+                    } else if rr.btn_clear.contains(m.position) {
+                        2
+                    } else if let Some(i) = rr.toggles.iter().position(|x| x.contains(m.position)) {
+                        10 + i as u64
+                    } else if let Some(i) = rr.themes.iter().position(|x| x.contains(m.position)) {
+                        20 + i as u64
+                    } else if let Some(i) = rr.sizes.iter().position(|x| x.contains(m.position)) {
+                        30 + i as u64
+                    } else if let Some(i) = rr.modes.iter().position(|x| x.contains(m.position)) {
+                        40 + i as u64
+                    } else {
+                        0
+                    };
+                    right_sig = id;
+                    ctx.push_command(WindowCommand::SetCursor(if id != 0 {
                         zui_core::CursorIcon::Pointer
                     } else {
                         zui_core::CursorIcon::Default
                     }));
                 } else if self.right_tab == RightTab::Ruler && now_right {
-                    let rr = build_ruler_tab_rects(r.right_card);
-                    let hit = rr.btn_toggle.contains(m.position)
-                        || rr.btn_reset_pos.contains(m.position)
-                        || rr.orient_cards.iter().any(|x| x.contains(m.position))
-                        || rr.zero_cards.iter().any(|x| x.contains(m.position))
-                        || rr.custom_steps.iter().any(|x| x.contains(m.position))
-                        || rr.len_pills.iter().any(|x| x.contains(m.position))
-                        || rr.btn_opacity.contains(m.position);
-                    ctx.push_command(WindowCommand::SetCursor(if hit {
+                    let id = ruler_settings_hover_id(r.right_card, m.position) as u64;
+                    right_sig = id;
+                    ctx.push_command(WindowCommand::SetCursor(if id != 0 {
                         zui_core::CursorIcon::Pointer
                     } else {
                         zui_core::CursorIcon::Default
                     }));
                 } else if self.right_tab == RightTab::History && now_right {
-                    let items = {
+                    {
                         let s = self.shared.borrow();
-                        collect_unified_items(
-                            &s.history,
-                            &s.clipboard_history,
+                        let h_key = (
+                            s.history.revision(),
+                            s.clipboard_history.revision(),
                             self.history_category,
                             self.history_only_pinned,
-                        )
+                        );
+                        if self.cached_history_key != Some(h_key) {
+                            self.cached_history_items = collect_unified_items(
+                                &s.history,
+                                &s.clipboard_history,
+                                self.history_category,
+                                self.history_only_pinned,
+                            );
+                            self.cached_history_key = Some(h_key);
+                        }
+                    }
+                    let hlayout = build_unified_layout(
+                        r.right_card,
+                        &self.cached_history_items,
+                        self.history_page,
+                    );
+                    let hit = hit_test_unified_history(&hlayout, m.position);
+                    let src_sig = |src: HistoryItemSource| -> u64 {
+                        match src {
+                            HistoryItemSource::Capture(id) => (id & 0x0FFF_FFFF) | 0x1000_0000,
+                            HistoryItemSource::Clipboard(id) => (id & 0x0FFF_FFFF) | 0x2000_0000,
+                        }
                     };
-                    let hlayout = build_unified_layout(r.right_card, &items, self.history_page);
-                    ctx.push_command(WindowCommand::SetCursor(
-                        if hit_test_unified_history(&hlayout, m.position).is_some() {
-                            zui_core::CursorIcon::Pointer
-                        } else {
-                            zui_core::CursorIcon::Default
-                        },
-                    ));
-                } else if was_hot {
+                    right_sig = match hit {
+                        None => 0,
+                        Some(HistoryClickAction::SwitchCategory(c)) => 100 + c as u64,
+                        Some(HistoryClickAction::TogglePinnedFilter) => 200,
+                        Some(HistoryClickAction::PrevPage) => 201,
+                        Some(HistoryClickAction::NextPage) => 202,
+                        Some(HistoryClickAction::ClearCurrent) => 203,
+                        Some(HistoryClickAction::Copy(s)) => (1u64 << 32) | src_sig(s),
+                        Some(HistoryClickAction::PinToScreen(s)) => (2u64 << 32) | src_sig(s),
+                        Some(HistoryClickAction::ToggleStar(s)) => (3u64 << 32) | src_sig(s),
+                        Some(HistoryClickAction::ShowQr(s)) => (4u64 << 32) | src_sig(s),
+                        Some(HistoryClickAction::HangOnRack(s)) => (5u64 << 32) | src_sig(s),
+                        Some(HistoryClickAction::Delete(s)) => (6u64 << 32) | src_sig(s),
+                    };
+                    ctx.push_command(WindowCommand::SetCursor(if hit.is_some() {
+                        zui_core::CursorIcon::Pointer
+                    } else {
+                        zui_core::CursorIcon::Default
+                    }));
+                } else {
                     ctx.push_command(WindowCommand::SetCursor(zui_core::CursorIcon::Default));
                 }
+
+                let combined_sig = (h_id << 40) | (right_sig & 0x00FF_FFFF_FFFF);
+                if combined_sig != self.last_hover_sig {
+                    self.last_hover_sig = combined_sig;
+                    repaint = true;
+                }
             } else if matches!(m.kind, MouseEventKind::Leave) {
+                self.last_hover_sig = 0;
                 if self.cursor_pos.take().is_some() {
                     repaint = true;
                 }
@@ -4672,100 +5043,43 @@ impl WindowDelegate for SettingsWindowDelegate {
                     return EventResponse::HANDLED;
                 }
                 if self.right_tab == RightTab::Ruler && r.right_card.contains(m.position) {
-                    let rr = build_ruler_tab_rects(r.right_card);
                     let hwnd = *self.self_hwnd.borrow();
-                    if rr.btn_toggle.contains(m.position) {
-                        let next = !self.shared.borrow().config.ruler.enabled;
-                        set_ruler_enabled(&self.shared, hwnd, next);
-                        return EventResponse::HANDLED;
-                    }
-                    if rr.btn_reset_pos.contains(m.position) {
-                        {
-                            let mut s = self.shared.borrow_mut();
-                            s.config.ruler.pos_x = None;
-                            s.config.ruler.pos_y = None;
-                            s.save_config();
-                        }
-                        if self.shared.borrow().config.ruler.enabled {
-                            sync_ruler_if_open(&self.shared);
-                        }
-                        show_toast(&self.shared, hwnd, "标尺位置已重置为屏幕居中");
-                        return EventResponse::HANDLED;
-                    }
-                    let mut changed = false;
-                    {
+                    let wa = primary_work_area_or_default();
+                    let outcome = {
                         let mut s = self.shared.borrow_mut();
-                        if rr.orient_cards[0].contains(m.position) {
-                            s.config.ruler.orientation = RulerOrientation::Horizontal;
-                            changed = true;
-                        } else if rr.orient_cards[1].contains(m.position) {
-                            s.config.ruler.orientation = RulerOrientation::Vertical;
-                            changed = true;
-                        } else if rr.zero_cards[0].contains(m.position) {
-                            s.config.ruler.zero_origin = RulerZeroOrigin::Start;
-                            changed = true;
-                        } else if rr.zero_cards[1].contains(m.position) {
-                            s.config.ruler.zero_origin = RulerZeroOrigin::Center;
-                            changed = true;
-                        } else if rr.zero_cards[2].contains(m.position) {
-                            s.config.ruler.zero_origin = RulerZeroOrigin::End;
-                            changed = true;
-                        } else if rr.zero_cards[3].contains(m.position) {
-                            let cur = s
-                                .config
-                                .ruler
-                                .zero_origin
-                                .resolved_px(s.config.ruler.length_px as i32);
-                            s.config.ruler.zero_origin = RulerZeroOrigin::Custom(cur);
-                            changed = true;
-                        } else if rr.btn_opacity.contains(m.position) {
-                            let cur = s.config.ruler.opacity;
-                            s.config.ruler.opacity = if cur < 0.80 {
-                                0.90
-                            } else if cur < 0.94 {
-                                0.96
-                            } else {
-                                0.72
-                            };
-                            changed = true;
-                        } else {
-                            let step_deltas = [-50i32, -10, -1, 1, 10, 50];
-                            for (i, d) in step_deltas.iter().enumerate() {
-                                if rr.custom_steps[i].contains(m.position) {
-                                    let len = s.config.ruler.length_px as i32;
-                                    let cur = s.config.ruler.zero_origin.resolved_px(len);
-                                    let next = (cur + *d).clamp(0, len);
-                                    s.config.ruler.zero_origin = RulerZeroOrigin::Custom(next);
-                                    changed = true;
-                                    break;
-                                }
-                            }
-                            if !changed {
-                                let wa = Win32WindowManager
-                                    .primary_work_area()
-                                    .unwrap_or_else(|_| Rect::new(0.0, 0.0, 1920.0, 1040.0));
-                                let full_len = match s.config.ruler.orientation {
-                                    RulerOrientation::Horizontal => wa.width as u32,
-                                    RulerOrientation::Vertical => wa.height as u32,
-                                };
-                                let presets = [480u32, 720, 1080, full_len];
-                                for (i, target_len) in presets.iter().enumerate() {
-                                    if rr.len_pills[i].contains(m.position) {
-                                        s.config.ruler.length_px =
-                                            (*target_len).clamp(RULER_MIN_LEN_PX, RULER_MAX_LEN_PX);
-                                        changed = true;
-                                        break;
-                                    }
-                                }
-                            }
+                        let res = handle_ruler_settings_click(
+                            r.right_card,
+                            m.position,
+                            &mut s.config.ruler,
+                            wa,
+                        );
+                        if matches!(
+                            res,
+                            RulerSettingsClickOutcome::ResetPosition
+                                | RulerSettingsClickOutcome::ConfigChanged
+                        ) {
+                            s.mark_config_dirty(hwnd);
                         }
-                        if changed {
-                            s.save_config();
+                        res
+                    };
+                    match outcome {
+                        RulerSettingsClickOutcome::None => {}
+                        RulerSettingsClickOutcome::ToggleEnabled => {
+                            let next = !self.shared.borrow().config.ruler.enabled;
+                            set_ruler_enabled(&self.shared, hwnd, next);
+                            return EventResponse::HANDLED;
                         }
-                    }
-                    if changed {
-                        sync_ruler_if_open(&self.shared);
-                        return EventResponse::HANDLED;
+                        RulerSettingsClickOutcome::ResetPosition => {
+                            if self.shared.borrow().config.ruler.enabled {
+                                sync_ruler_if_open(&self.shared, hwnd);
+                            }
+                            show_toast(&self.shared, hwnd, "标尺位置已重置为屏幕居中");
+                            return EventResponse::HANDLED;
+                        }
+                        RulerSettingsClickOutcome::ConfigChanged => {
+                            sync_ruler_if_open(&self.shared, hwnd);
+                            return EventResponse::HANDLED;
+                        }
                     }
                 }
                 if self.right_tab == RightTab::Monitor && r.right_card.contains(m.position) {
@@ -5299,19 +5613,40 @@ impl WindowDelegate for SettingsWindowDelegate {
             s.history.clear_thumbnails();
             s.clipboard_history.clear_thumbnails();
         }
-        // Schedule post-hide GC so working-set trim runs AFTER WM_CLOSE finishes SW_HIDE + surface.trim()
+        // Schedule post-hide GC, arm one-shot 30s idle trim, and park sampler + caret timer.
         let hwnd = *self.self_hwnd.borrow();
+        self.idle_trimmed = false;
+        self.caret_timer_armed = false;
+        self.cached_history_key = None;
+        self.cached_history_items.clear();
+        {
+            let s = self.shared.borrow();
+            let (lock, cvar) = &*s.monitor_wake;
+            if let Ok(mut active) = lock.lock() {
+                *active = s.config.monitor.enabled;
+                cvar.notify_all();
+            }
+        }
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_IDLE_TRIM, 30_000, None);
+            let _ = KillTimer(Some(hwnd), TIMER_RACK_EDGE);
+        }
         schedule_gc(hwnd);
         true
     }
 
     fn on_timer(&mut self, hwnd: HWND, timer_id: usize) -> bool {
-        if timer_id != TIMER_RACK_EDGE {
+        if timer_id == TIMER_CONFIG_SAVE {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_CONFIG_SAVE);
+            }
+            self.shared.borrow_mut().flush_config_if_dirty();
             return false;
         }
-        let mut need_repaint = false;
-        if self.last_idle_trim.elapsed() >= Duration::from_secs(30) {
-            self.last_idle_trim = Instant::now();
+        if timer_id == TIMER_IDLE_TRIM {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_IDLE_TRIM);
+            }
             let evicted_ocr = evict_ppocr_if_idle(Duration::from_secs(30));
             let idle_for_trim = {
                 let s = self.shared.borrow();
@@ -5320,51 +5655,42 @@ impl WindowDelegate for SettingsWindowDelegate {
                     && s.active_long_preview.is_none()
             };
             let settings_hidden = unsafe { !IsWindowVisible(hwnd).as_bool() };
-            if idle_for_trim && (evicted_ocr || settings_hidden) {
-                trim_shared_gpu_memory();
-                trim_process_working_set();
-            }
-        }
-        if self.right_tab == RightTab::Gestures && self.gesture_tab.needs_caret_blink() {
-            if let Some(ref ed) = self.gesture_tab.editor {
-                let phase = (ed.caret_epoch.elapsed().as_millis() / 530) % 2 == 0;
-                if phase != self.last_caret_phase {
-                    self.last_caret_phase = phase;
-                    need_repaint = true;
-                }
-            }
-        }
-        let check = {
-            let s = self.shared.borrow();
-            if s.config.paused
-                || !s.config.rack.enabled
-                || s.config.rack.display_mode != 0
-                || s.screenshot_active
-                || s.active_long_screenshot.is_some()
-                || s.active_long_preview.is_some()
-            {
-                None
-            } else {
-                s.rack_win
-                    .clone()
-                    .map(|w| (Rc::clone(&s.rack_ctrl), w))
-            }
-        };
-        if let Some((ctrl, win)) = check {
-            let mut pt = POINT::default();
-            unsafe {
-                let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                if ctrl_down && GetCursorPos(&mut pt).is_ok() {
-                    let mut rc = ctrl.borrow_mut();
-                    let wa = rc.work_area;
-                    if !rc.expanded
-                        && pt.y <= wa.y as i32 + 4
-                        && pt.x >= wa.x as i32
-                        && pt.x <= wa.right() as i32
-                    {
-                        rc.expand_now(&win);
+            if idle_for_trim && (evicted_ocr || (settings_hidden && !self.idle_trimmed)) {
+                {
+                    let s = self.shared.borrow();
+                    let mut rc = s.rack_ctrl.borrow_mut();
+                    if !rc.expanded {
+                        rc.store.clear_thumbnails();
                     }
                 }
+                trim_shared_gpu_memory();
+                trim_process_working_set();
+                if settings_hidden {
+                    self.idle_trimmed = true;
+                }
+            }
+            return false;
+        }
+        if timer_id != TIMER_RACK_EDGE {
+            return false;
+        }
+        let settings_hidden = unsafe { !IsWindowVisible(hwnd).as_bool() };
+        let caret_active = !settings_hidden
+            && self.right_tab == RightTab::Gestures
+            && self.gesture_tab.needs_caret_blink();
+        if !caret_active {
+            self.caret_timer_armed = false;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_RACK_EDGE);
+            }
+            return false;
+        }
+        let mut need_repaint = false;
+        if let Some(ref ed) = self.gesture_tab.editor {
+            let phase = (ed.caret_epoch.elapsed().as_millis() / 530) % 2 == 0;
+            if phase != self.last_caret_phase {
+                self.last_caret_phase = phase;
+                need_repaint = true;
             }
         }
         need_repaint
@@ -5462,18 +5788,26 @@ impl WindowDelegate for SettingsWindowDelegate {
                         );
                     }
                     BgCompletion::HistoryRecorded { entry, thumb } => {
-                        self.shared
-                            .borrow_mut()
-                            .history
-                            .insert_recorded(entry, thumb);
-                        need_repaint = true;
+                        let visible_hist = unsafe { IsWindowVisible(hwnd).as_bool() }
+                            && self.right_tab == RightTab::History;
+                        let mut s = self.shared.borrow_mut();
+                        s.history.insert_recorded(entry, thumb);
+                        if !visible_hist {
+                            s.history.clear_thumbnails();
+                        } else {
+                            need_repaint = true;
+                        }
                     }
                     BgCompletion::ClipboardImageRecorded { entry, thumb } => {
-                        self.shared
-                            .borrow_mut()
-                            .clipboard_history
-                            .insert_recorded_image(entry, thumb);
-                        need_repaint = true;
+                        let visible_hist = unsafe { IsWindowVisible(hwnd).as_bool() }
+                            && self.right_tab == RightTab::History;
+                        let mut s = self.shared.borrow_mut();
+                        s.clipboard_history.insert_recorded_image(entry, thumb);
+                        if !visible_hist {
+                            s.clipboard_history.clear_thumbnails();
+                        } else {
+                            need_repaint = true;
+                        }
                     }
                     BgCompletion::RackImageReady {
                         item,
@@ -5485,7 +5819,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                             let mut s = self.shared.borrow_mut();
                             if force_enable && !s.config.rack.enabled {
                                 s.config.rack.enabled = true;
-                                s.save_config();
+                                s.mark_config_dirty(hwnd);
+                                s.sync_rack_edge_timer(hwnd);
                             }
                             (Rc::clone(&s.rack_ctrl), s.rack_win.clone())
                         };
@@ -5506,6 +5841,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                         need_repaint = true;
                     }
                     BgCompletion::HardwareSample(snap) => {
+                        let new_summary = format_title_mon_pill(&snap);
                         let (mstate, mwin_opt, mon_enabled) = {
                             let s = self.shared.borrow();
                             (
@@ -5520,8 +5856,13 @@ impl WindowDelegate for SettingsWindowDelegate {
                                 mwin.invalidate();
                             }
                         }
-                        // Repaint Control Center so the titlebar live hardware pill & Monitor tab stay fresh
-                        need_repaint = true;
+                        if unsafe { IsWindowVisible(hwnd).as_bool() }
+                            && (self.right_tab == RightTab::Monitor
+                                || new_summary != self.last_title_mon_summary)
+                        {
+                            self.last_title_mon_summary = new_summary;
+                            need_repaint = true;
+                        }
                     }
                     BgCompletion::OcrDownloadFinished { ready, toast } => {
                         {
@@ -5610,27 +5951,15 @@ impl WindowDelegate for SettingsWindowDelegate {
                         self.right_tab = RightTab::History;
                         self.history_category = HistoryCategory::All;
                         self.history_page = 0;
-                        unsafe {
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
-                            let _ = SetForegroundWindow(hwnd);
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
+                        self.show_settings_window(hwnd);
                     }
                     AsyncUiTask::OpenMonitorTab => {
                         self.right_tab = RightTab::Monitor;
-                        unsafe {
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
-                            let _ = SetForegroundWindow(hwnd);
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
+                        self.show_settings_window(hwnd);
                     }
                     AsyncUiTask::OpenRulerTab => {
                         self.right_tab = RightTab::Ruler;
-                        unsafe {
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
-                            let _ = SetForegroundWindow(hwnd);
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
+                        self.show_settings_window(hwnd);
                     }
                     AsyncUiTask::SpawnPin {
                         image,
@@ -5686,11 +6015,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                     self.right_tab = RightTab::History;
                     self.history_category = HistoryCategory::Clipboard;
                     self.history_page = 0;
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    self.show_settings_window(hwnd);
                     return true;
                 }
                 HOTKEY_RACK => {
@@ -5702,7 +6027,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                     s.config.monitor.enabled = !s.config.monitor.enabled;
                     let cfg = s.config.monitor.clone();
                     s.monitor_state.borrow_mut().config = cfg.clone();
-                    s.save_config();
+                    s.mark_config_dirty(hwnd);
+                    s.sync_monitor_sampler_gate(hwnd);
                     if let Some(ref mwin) = s.monitor_win {
                         sync_monitor_window(mwin, &cfg);
                     }
@@ -5728,11 +6054,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                 if self.right_tab == RightTab::History {
                     self.right_tab = RightTab::Gestures;
                 }
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+                self.show_settings_window(hwnd);
                 true
             }
             WM_RBUTTONUP => {
@@ -5756,11 +6078,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                             if self.right_tab == RightTab::History {
                                 self.right_tab = RightTab::Gestures;
                             }
-                            unsafe {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                                let _ = SetForegroundWindow(hwnd);
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
+                            self.show_settings_window(hwnd);
                         }
                         TrayCommand::ToggleRack => {
                             self.toggle_rack_and_sync(hwnd);
@@ -5770,7 +6088,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                             s.config.monitor.enabled = !s.config.monitor.enabled;
                             let cfg = s.config.monitor.clone();
                             s.monitor_state.borrow_mut().config = cfg.clone();
-                            s.save_config();
+                            s.mark_config_dirty(hwnd);
+                            s.sync_monitor_sampler_gate(hwnd);
                             if let Some(ref mwin) = s.monitor_win {
                                 sync_monitor_window(mwin, &cfg);
                             }
@@ -5786,21 +6105,13 @@ impl WindowDelegate for SettingsWindowDelegate {
                             self.right_tab = RightTab::History;
                             self.history_category = HistoryCategory::All;
                             self.history_page = 0;
-                            unsafe {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                                let _ = SetForegroundWindow(hwnd);
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
+                            self.show_settings_window(hwnd);
                         }
                         TrayCommand::OpenClipboard => {
                             self.right_tab = RightTab::History;
                             self.history_category = HistoryCategory::Clipboard;
                             self.history_page = 0;
-                            unsafe {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                                let _ = SetForegroundWindow(hwnd);
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
+                            self.show_settings_window(hwnd);
                         }
                         TrayCommand::Screenshot => {
                             launch_screenshot(Rc::clone(&self.shared), hwnd);
@@ -5812,6 +6123,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                                 s.abort_active_gesture(hwnd);
                             }
                             s.sync_hook_flags();
+                            s.sync_rack_edge_timer(hwnd);
                             s.update_tray_tooltip();
                             s.save_config();
                             unsafe {
@@ -5906,6 +6218,7 @@ fn main() {
         gc_selection: false,
         gc_remote_viewer: false,
         gc_ruler: false,
+        config_dirty: false,
         pending_tasks: VecDeque::new(),
         pins: Vec::new(),
         closed_pin_ids: Vec::new(),
@@ -5917,6 +6230,7 @@ fn main() {
         rack_win: None,
         monitor_state: Rc::clone(&monitor_state),
         monitor_win: None,
+        monitor_wake: Arc::new((Mutex::new(true), Condvar::new())),
         ruler_state: Rc::clone(&ruler_state),
         ruler_win: None,
         ocr_store: OcrModelStore::default(),
@@ -5993,10 +6307,10 @@ fn main() {
             WindowConfig {
                 title: "Aitiy FindMouse".into(),
                 class_name: "AitiyRS.FindMouse".into(),
-                x: Some(virtual_rect.x as i32),
-                y: Some(virtual_rect.y as i32),
-                width: virtual_rect.width as u32,
-                height: virtual_rect.height as u32,
+                x: Some(0),
+                y: Some(0),
+                width: FIND_MOUSE_BOX_LOGICAL,
+                height: FIND_MOUSE_BOX_LOGICAL,
                 borderless: true,
                 transparent: true,
                 topmost: true,
@@ -6004,7 +6318,7 @@ fn main() {
                 no_activate: true,
                 tool_window: true,
                 initially_visible: false,
-                physical_bounds: true,
+                physical_bounds: false,
             },
             Box::new(FindMouseOverlayDelegate {
                 shared: Rc::clone(&shared),
@@ -6062,19 +6376,60 @@ fn main() {
                         }
                         post_app_msg(settings_hwnd_for_rack, WM_AITIY_DRAIN_TASKS);
                     }
-                    RackHostAction::PinImage {
-                        image,
+                    RackHostAction::PinFromDisk {
+                        full_path,
+                        thumb_path,
                         screen_x,
                         screen_y,
                     } => {
-                        spawn_image_pin(
-                            rack_action_shared,
-                            settings_hwnd_for_rack,
-                            image,
-                            screen_x,
-                            screen_y,
-                            true,
-                        );
+                        let tx = rack_action_shared.borrow().bg_tx.clone();
+                        let shwnd = settings_hwnd_for_rack.0 as isize;
+                        thread::spawn(move || {
+                            let img = full_path
+                                .and_then(|p| ScreenshotImage::load_png(&p).ok())
+                                .or_else(|| {
+                                    thumb_path.and_then(|p| ScreenshotImage::load_png(&p).ok())
+                                });
+                            if let Some(image) = img {
+                                send_bg_completion(
+                                    &tx,
+                                    shwnd,
+                                    BgCompletion::Pin {
+                                        image,
+                                        screen_x,
+                                        screen_y,
+                                        record_history: true,
+                                    },
+                                );
+                            }
+                        });
+                    }
+                    RackHostAction::SaveImageCopy {
+                        full_path,
+                        thumb_path,
+                        dst,
+                    } => {
+                        let tx = rack_action_shared.borrow().bg_tx.clone();
+                        let shwnd = settings_hwnd_for_rack.0 as isize;
+                        thread::spawn(move || {
+                            if let Some(parent) = dst.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let src = full_path
+                                .filter(|p| p.is_file())
+                                .or_else(|| thumb_path.filter(|p| p.is_file()));
+                            let msg = match src {
+                                Some(src_path) => match std::fs::copy(&src_path, &dst) {
+                                    Ok(_) => format!(
+                                        "已保存: {}",
+                                        dst.file_name().unwrap_or_default().to_string_lossy()
+                                    ),
+                                    Err(e) => format!("保存失败: {e}"),
+                                },
+                                None => "图片无法读取".into(),
+                            };
+                            send_bg_completion(&tx, shwnd, BgCompletion::Toast(msg));
+                        });
                     }
                     RackHostAction::Toast(msg) => {
                         show_toast(&rack_action_shared, settings_hwnd_for_rack, msg);
@@ -6083,7 +6438,8 @@ fn main() {
                         {
                             let mut s = rack_action_shared.borrow_mut();
                             s.config.rack = cfg;
-                            s.save_config();
+                            s.mark_config_dirty(settings_hwnd_for_rack);
+                            s.sync_rack_edge_timer(settings_hwnd_for_rack);
                             let tall = s.rack_ctrl.borrow().tall_canvas;
                             s.pending_tasks
                                 .push_back(AsyncUiTask::ResizeRackHeight(tall));
@@ -6143,7 +6499,8 @@ fn main() {
                             let mut s = mon_action_shared.borrow_mut();
                             s.config.monitor = cfg.clone();
                             s.monitor_state.borrow_mut().config = cfg;
-                            s.save_config();
+                            s.mark_config_dirty(settings_hwnd_for_mon);
+                            s.sync_monitor_sampler_gate(settings_hwnd_for_mon);
                             s.pending_tasks.push_back(AsyncUiTask::SyncMonitorWindow);
                         }
                         post_app_msg(settings_hwnd_for_mon, WM_AITIY_DRAIN_TASKS);
@@ -6169,37 +6526,72 @@ fn main() {
         }
     }
 
-    // Background 1 Hz hardware telemetry sampler (zero UI blocking, instant clean stop on exit)
+    // On-demand 1 Hz hardware telemetry sampler: parks on Condvar with 0 wakeups/sec
+    // whenever both the Hardware Monitor overlay and Control Center are hidden.
     let monitor_stop = Arc::new(AtomicBool::new(false));
+    let monitor_wake = Arc::clone(&shared.borrow().monitor_wake);
+    shared.borrow().sync_monitor_sampler_gate(settings_win.hwnd());
     {
         let stop_flag = Arc::clone(&monitor_stop);
+        let wake_pair = Arc::clone(&monitor_wake);
         let mon_tx = bg_tx.clone();
         let settings_raw = settings_win.hwnd().0 as isize;
         thread::spawn(move || {
-            let mut sampler = SystemMonitorSampler::new();
-            // Send first reading quickly after 250ms so UI populates immediately
-            thread::sleep(Duration::from_millis(250));
-            if !stop_flag.load(Ordering::Acquire) {
-                let snap = sampler.sample();
-                send_bg_completion(&mon_tx, settings_raw, BgCompletion::HardwareSample(snap));
-            }
-            while !stop_flag.load(Ordering::Acquire) {
-                for _ in 0..10 {
-                    if stop_flag.load(Ordering::Acquire) {
-                        return;
+            // Lazy-initialized and dropped after 30s of idle parking so NVML / ADL / PDH / DXGI
+            // handles & driver DLLs do not stay resident when Hardware Monitor & Settings are hidden.
+            let mut sampler: Option<SystemMonitorSampler> = None;
+            let (lock, cvar) = &*wake_pair;
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut active = match lock.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                while !*active && !stop_flag.load(Ordering::Acquire) {
+                    if sampler.is_some() {
+                        let (guard, timeout) = match cvar.wait_timeout(active, Duration::from_secs(30)) {
+                            Ok(res) => res,
+                            Err(e) => e.into_inner(),
+                        };
+                        active = guard;
+                        if timeout.timed_out() && !*active && !stop_flag.load(Ordering::Acquire) {
+                            drop(active);
+                            sampler = None;
+                            trim_process_working_set();
+                            active = match lock.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                    } else {
+                        active = match cvar.wait(active) {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
                     }
-                    thread::sleep(Duration::from_millis(100));
                 }
                 if stop_flag.load(Ordering::Acquire) {
                     return;
                 }
-                let snap = sampler.sample();
+                drop(active);
+
+                let snap = sampler.get_or_insert_with(SystemMonitorSampler::new).sample();
                 send_bg_completion(&mon_tx, settings_raw, BgCompletion::HardwareSample(snap));
+
+                let active = match lock.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                if !stop_flag.load(Ordering::Acquire) && *active {
+                    let _ = cvar.wait_timeout(active, Duration::from_secs(1));
+                }
             }
         });
     }
 
-    settings_win.set_timer(TIMER_RACK_EDGE, 75);
+    shared.borrow().sync_rack_edge_timer(settings_win.hwnd());
     schedule_gc(settings_win.hwnd());
 
     unsafe {
@@ -6267,7 +6659,11 @@ fn main() {
     run_win32_message_loop();
 
     monitor_stop.store(true, Ordering::Release);
+    monitor_wake.1.notify_all();
     settings_win.kill_timer(TIMER_RACK_EDGE);
+    settings_win.kill_timer(TIMER_CONFIG_SAVE);
+    settings_win.kill_timer(TIMER_IDLE_TRIM);
+    shared.borrow_mut().flush_config_if_dirty();
     remove_clipboard_listener(settings_win.hwnd());
     unsafe {
         let _ = UnregisterHotKey(Some(settings_win.hwnd()), HOTKEY_SCREENSHOT);

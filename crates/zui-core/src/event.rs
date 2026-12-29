@@ -82,6 +82,12 @@ pub enum WindowCommand {
     Close,
     SetCursor(CursorIcon),
     ResizePhysical(u32, u32),
+    SetBoundsPhysical {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

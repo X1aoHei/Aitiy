@@ -365,6 +365,20 @@ impl ScreenshotOverlayDelegate {
         }
     }
 
+    /// Cancels active text input; if re-editing an existing text annotation, restores it untouched.
+    fn cancel_active_text(&mut self) {
+        if let Some(edit) = self.editing_text.take() {
+            if let Some((pos, text, color, style)) = edit.original {
+                self.annotations.push(Annotation::Text {
+                    pos,
+                    text,
+                    color,
+                    style,
+                });
+            }
+        }
+    }
+
     fn crop_and_bake_with_phys_rect(&mut self, sel: Rect) -> Option<(ScreenshotImage, Rect)> {
         self.commit_active_text();
         let x0 = (sel.x * self.last_dpi)
@@ -1157,8 +1171,8 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                         unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
                     match k.vk_code {
                         0x1B => {
-                            // Esc cancels ONLY the active text input box
-                            self.editing_text = None;
+                            // Esc cancels ONLY the active text input box (restoring original if re-editing)
+                            self.cancel_active_text();
                             return EventResponse::HANDLED;
                         }
                         0x0D => {
@@ -1501,7 +1515,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             match m.kind {
                 MouseEventKind::Up(MouseButton::Right) => {
                     if self.editing_text.is_some() {
-                        self.editing_text = None;
+                        self.cancel_active_text();
                         return EventResponse::HANDLED;
                     }
                     self.finish_with(ScreenshotResult::Cancelled, ctx);
@@ -1564,7 +1578,8 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                                     {
                                         self.stroke_color = col;
                                         self.text_style = st;
-                                        self.editing_text = Some(ActiveTextEdit::from_existing(pos, text));
+                                        self.editing_text =
+                                            Some(ActiveTextEdit::from_existing(pos, text, col, st));
                                     } else {
                                         self.editing_text = Some(ActiveTextEdit::new(m.position));
                                     }
@@ -1754,7 +1769,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
         }
         if msg == WM_AITIY_SCREENSHOT_ESC {
             if self.editing_text.is_some() {
-                self.editing_text = None;
+                self.cancel_active_text();
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }

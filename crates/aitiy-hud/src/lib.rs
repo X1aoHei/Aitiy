@@ -49,7 +49,15 @@ impl KeyEchoState {
 
     /// Prune expired entries. Returns `true` if any visible entries remain.
     pub fn tick(&mut self, now: Instant) -> bool {
+        self.tick_with_change(now).0
+    }
+
+    /// Prune expired entries and report `(alive, needs_repaint)`.
+    /// During the static `hold_duration` where all entries have `alpha == 1.0`,
+    /// `needs_repaint` is `false` so the HUD skips redundant D2D repaints.
+    pub fn tick_with_change(&mut self, now: Instant) -> (bool, bool) {
         let total = self.hold_duration + self.fade_duration;
+        let prev_len = self.entries.len();
         while let Some(front) = self.entries.front() {
             if now.duration_since(front.updated_at) >= total {
                 self.entries.pop_front();
@@ -57,7 +65,12 @@ impl KeyEchoState {
                 break;
             }
         }
-        !self.entries.is_empty()
+        let alive = !self.entries.is_empty();
+        let any_fading = self
+            .entries
+            .iter()
+            .any(|e| now.duration_since(e.updated_at) > self.hold_duration);
+        (alive, self.entries.len() != prev_len || any_fading)
     }
 
     /// Returns visible entries as `(display_text, opacity_0_to_1)`.

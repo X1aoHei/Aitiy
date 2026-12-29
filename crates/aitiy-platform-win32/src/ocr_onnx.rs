@@ -3,7 +3,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aitiy_config::OcrEngineMode;
@@ -27,7 +27,7 @@ use crate::ocr_winrt::Win32OcrEngine;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PPOCR_IDLE_EVICT_SECS: u64 = 30;
 
-static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+static ORT_ENV: Mutex<Option<Arc<Environment>>> = Mutex::new(None);
 static PPOCR_CACHE: Mutex<Option<CachedPpOcr>> = Mutex::new(None);
 static PPOCR_REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -60,22 +60,32 @@ pub fn find_onnxruntime_dll(store: &OcrModelStore) -> Option<PathBuf> {
     None
 }
 
-fn ensure_ort_initialized(store: &OcrModelStore) -> Result<&'static Environment, OcrError> {
-    let res = ORT_ENV.get_or_init(|| {
-        let Some(dll_path) = find_onnxruntime_dll(store) else {
-            return Err(
-                "未找到 onnxruntime.dll（Windows 11 自带，Win10 可将其放入模型目录）".into(),
-            );
-        };
-        let env = ort::init_from(&dll_path)
-            .map_err(|e| format!("加载 onnxruntime.dll ({}) 失败: {e}", dll_path.display()))?
-            .with_name("aitiy-ocr")
-            .build()
-            .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))?;
-        info!(dll = %dll_path.display(), "Initialized ONNX Runtime dynamically (API 17)");
-        Ok(env)
-    });
-    res.as_ref().map_err(|e| OcrError::Unavailable(e.clone()))
+fn ensure_ort_initialized(store: &OcrModelStore) -> Result<Arc<Environment>, OcrError> {
+    let mut guard = ORT_ENV
+        .lock()
+        .map_err(|_| OcrError::Unavailable("ORT 环境锁异常".into()))?;
+    if let Some(ref env) = *guard {
+        return Ok(Arc::clone(env));
+    }
+    let Some(dll_path) = find_onnxruntime_dll(store) else {
+        return Err(OcrError::Unavailable(
+            "未找到 onnxruntime.dll（Windows 11 自带，Win10 可将其放入模型目录）".into(),
+        ));
+    };
+    let env = ort::init_from(&dll_path)
+        .map_err(|e| {
+            OcrError::Unavailable(format!(
+                "加载 onnxruntime.dll ({}) 失败: {e}",
+                dll_path.display()
+            ))
+        })?
+        .with_name("aitiy-ocr")
+        .build()
+        .map_err(|e| OcrError::Unavailable(format!("初始化 ONNX Runtime 环境失败: {e}")))?;
+    info!(dll = %dll_path.display(), "Initialized ONNX Runtime dynamically (API 17)");
+    let arc = Arc::new(env);
+    *guard = Some(Arc::clone(&arc));
+    Ok(arc)
 }
 
 fn load_rec_charset(rec: &Session, model_dir: &Path) -> Result<Vec<String>, OcrError> {
@@ -145,7 +155,7 @@ fn ensure_sessions_loaded<'a>(
             .unwrap_or(2);
 
         let build_low_ram = |path: PathBuf, tag: &str| -> Result<Session, OcrError> {
-            Session::builder(env)
+            Session::builder(&env)
                 .map_err(|e| OcrError::Failed(format!("ORT {tag} builder failed: {e}")))?
                 .with_intra_threads(threads)
                 .map_err(|e| OcrError::Failed(format!("ORT {tag} threads failed: {e}")))?
@@ -216,31 +226,33 @@ fn arm_ppocr_idle_reaper() {
         let idle_limit = Duration::from_secs(PPOCR_IDLE_EVICT_SECS);
         loop {
             std::thread::sleep(Duration::from_secs(10));
-            let remaining = if let Ok(g) = PPOCR_CACHE.lock() {
+            let mut evicted = false;
+            let should_exit = if let Ok(mut g) = PPOCR_CACHE.lock() {
                 match g.as_ref() {
-                    Some(c) => {
-                        let elapsed = c.last_used.elapsed();
-                        if elapsed >= idle_limit {
-                            Some(Duration::ZERO)
-                        } else {
-                            Some(idle_limit - elapsed)
-                        }
+                    None => {
+                        PPOCR_REAPER_RUNNING.store(false, Ordering::Release);
+                        true
                     }
-                    None => None,
+                    Some(c) if c.last_used.elapsed() >= idle_limit => {
+                        *g = None;
+                        evicted = true;
+                        PPOCR_REAPER_RUNNING.store(false, Ordering::Release);
+                        true
+                    }
+                    Some(_) => false,
                 }
             } else {
-                None
+                PPOCR_REAPER_RUNNING.store(false, Ordering::Release);
+                true
             };
-            match remaining {
-                None => break,
-                Some(rem) if rem.is_zero() => {
-                    evict_ppocr_if_idle(idle_limit);
-                    break;
-                }
-                Some(_) => continue,
+            if evicted {
+                info!("Evicted idle PP-OCRv4 ONNX sessions to reclaim RAM");
+                trim_process_working_set();
+            }
+            if should_exit {
+                break;
             }
         }
-        PPOCR_REAPER_RUNNING.store(false, Ordering::Release);
     });
 }
 
@@ -654,14 +666,19 @@ impl OcrEngine for PaddleOnnxOcrEngine {
         // Slice very tall screenshots with overlap so DBNet never downscales text into blur
         let tiles = slice_tall_with_overlap(image, 1400, 120);
         let mut tile_results = Vec::with_capacity(tiles.len());
-        for (_, tile) in tiles {
-            tile_results.push(Self::recognize_tile(cached, &tile)?);
-        }
-
-        let lines = merge_tiled_lines(&tile_results);
+        let infer_res: Result<(), OcrError> = (|| {
+            for (_, tile) in tiles {
+                tile_results.push(Self::recognize_tile(cached, &tile)?);
+            }
+            Ok(())
+        })();
         cached.last_used = Instant::now();
         drop(guard);
+        // Always arm the idle reaper once sessions are loaded, even if inference errored.
         arm_ppocr_idle_reaper();
+        infer_res?;
+
+        let lines = merge_tiled_lines(&tile_results);
         let text = lines.join("\n");
         Ok(OcrResult {
             text,

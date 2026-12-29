@@ -45,7 +45,7 @@ pub struct BuiltinActionMeta {
     pub action: fn() -> ActionId,
 }
 
-pub const BUILTIN_ACTIONS: [BuiltinActionMeta; 24] = [
+pub const BUILTIN_ACTIONS: [BuiltinActionMeta; 25] = [
     BuiltinActionMeta { label: "后退", action: || ActionId::BrowserBack },
     BuiltinActionMeta { label: "前进", action: || ActionId::BrowserForward },
     BuiltinActionMeta { label: "刷新页面", action: || ActionId::RefreshPage },
@@ -67,6 +67,7 @@ pub const BUILTIN_ACTIONS: [BuiltinActionMeta; 24] = [
     BuiltinActionMeta { label: "屏幕截图", action: || ActionId::Screenshot },
     BuiltinActionMeta { label: "悬浮晾衣架", action: || ActionId::ToggleRack },
     BuiltinActionMeta { label: "硬件监控", action: || ActionId::ToggleMonitor },
+    BuiltinActionMeta { label: "屏幕标尺", action: || ActionId::ToggleRuler },
     BuiltinActionMeta { label: "历史记录", action: || ActionId::OpenHistory },
     BuiltinActionMeta { label: "显示桌面", action: || ActionId::ShowDesktop },
     BuiltinActionMeta { label: "静音切换", action: || ActionId::VolumeMute },

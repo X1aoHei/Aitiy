@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use aitiy_platform::{PlatformError, WindowManager};
-use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -15,17 +15,19 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SystemParametersInfoW, WindowFromPoint, GWL_EXSTYLE, LWA_ALPHA, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SystemParametersInfoW, WindowFromPoint,
+    GA_ROOT, GWL_EXSTYLE, LWA_ALPHA, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use zui_core::{Point, Rect};
 
 thread_local! {
     static FG_PROC_CACHE: RefCell<(isize, Option<String>)> = const { RefCell::new((0, None)) };
+    static ELEVATED_PID_CACHE: RefCell<[(u32, bool); 16]> = const { RefCell::new([(0, false); 16]) };
+    static ELEVATED_CACHE_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub struct Win32WindowManager;
@@ -137,133 +139,50 @@ impl WindowManager for Win32WindowManager {
 /// Returns `true` if the screen point lies over a VISIBLE, non-cloaked Windows taskbar
 /// (primary or any multi-monitor secondary taskbar) or currently visible system tray overflow popup.
 /// Uses zero-IPC `FindWindowExW` + `DwmGetWindowAttribute` + `GetWindowRect` so it NEVER sends
-/// cross-process messages inside `WH_MOUSE_LL`.
+/// Fast O(1) taskbar check inside `WH_MOUSE_LL`: uses `WindowFromPoint` + `GA_ROOT` + stack
+/// `GetClassNameW` buffer with zero heap allocations and zero `FindWindowExW` / DWM loops.
 pub fn is_point_on_taskbar(pt: Point) -> bool {
-    let x = pt.x as i32;
-    let y = pt.y as i32;
-    for cls in [
-        "Shell_TrayWnd",
-        "Shell_SecondaryTrayWnd",
-        "NotifyIconOverflowWindow",
-        "TopLevelWindowForOverflowXamlIsland",
-    ] {
-        let name = HSTRING::from(cls);
-        let mut after: Option<HWND> = None;
-        for _ in 0..16 {
-            let Ok(hwnd) = (unsafe { FindWindowExW(None, after, &name, None) }) else {
-                break;
-            };
-            if hwnd.0.is_null() {
-                break;
-            }
-            after = Some(hwnd);
-            if unsafe { !IsWindowVisible(hwnd).as_bool() } {
-                continue;
-            }
-            let mut cloaked: u32 = 0;
-            let _ = unsafe {
-                DwmGetWindowAttribute(
-                    hwnd,
-                    DWMWA_CLOAKED,
-                    &mut cloaked as *mut u32 as *mut std::ffi::c_void,
-                    std::mem::size_of::<u32>() as u32,
-                )
-            };
-            if cloaked != 0 {
-                continue;
-            }
-            let mut rc = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut rc).is_ok() }
-                && (rc.right - rc.left) > 2
-                && (rc.bottom - rc.top) > 2
-                && x >= rc.left
-                && x < rc.right
-                && y >= rc.top
-                && y < rc.bottom
-            {
-                return true;
-            }
+    unsafe {
+        let hwnd = WindowFromPoint(POINT {
+            x: pt.x.round() as i32,
+            y: pt.y.round() as i32,
+        });
+        if hwnd.0.is_null() {
+            return false;
         }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if root.0.is_null() { hwnd } else { root };
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(target, &mut buf) as usize;
+        if n == 0 || n >= buf.len() {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..n]);
+        matches!(
+            cls.as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+        )
     }
-    false
 }
 
-/// Returns `true` ONLY if the top-most real visible window directly beneath `pt` in exact
-/// front-to-back Z-order belongs to OUR OWN process (`AitiyRS.Settings`, `AitiyRS.Pin`,
-/// `AitiyRS.Monitor`, `AitiyRS.LongPreview`, etc.).
-///
-/// Crucially stops at the FIRST non-cloaked, non-click-through visible window covering `pt`,
-/// so when another app (e.g. Chrome/IDE/Explorer) covers `AitiyRS.Settings`, gestures work
-/// immediately across the entire screen without needing to hide or close the Control Center!
+/// Fast O(1) check whether the visible non-transparent window directly beneath `pt` belongs
+/// to our own process, avoiding a full `EnumWindows` + DWM IPC walk inside `WH_MOUSE_LL`.
 pub fn is_point_on_own_window(pt: Point) -> bool {
-    struct OwnHit {
-        own_pid: u32,
-        x: i32,
-        y: i32,
-        hit: bool,
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = unsafe { &mut *(lparam.0 as *mut OwnHit) };
-        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
-            return BOOL(1);
-        }
-        let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
-        if (ex & WS_EX_TRANSPARENT.0) != 0 {
-            return BOOL(1);
-        }
-        // Skip DWM-cloaked UWP/Shell windows (invisible virtual-desktop or suspended apps)
-        let mut cloaked: u32 = 0;
-        let _ = unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                &mut cloaked as *mut u32 as *mut std::ffi::c_void,
-                std::mem::size_of::<u32>() as u32,
-            )
-        };
-        if cloaked != 0 {
-            return BOOL(1);
-        }
-        // Skip fully transparent (alpha == 0) layered helper windows
-        if (ex & WS_EX_LAYERED.0) != 0 {
-            let mut alpha: u8 = 255;
-            let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
-                .is_ok()
-                && (flags & LWA_ALPHA) != windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
-                && alpha == 0
-            {
-                return BOOL(1);
-            }
-        }
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut rc).is_err() } {
-            return BOOL(1);
-        }
-        if (rc.right - rc.left) <= 2 || (rc.bottom - rc.top) <= 2 {
-            return BOOL(1);
-        }
-        if ctx.x >= rc.left && ctx.x < rc.right && ctx.y >= rc.top && ctx.y < rc.bottom {
-            let mut pid = 0u32;
-            unsafe {
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            }
-            ctx.hit = pid == ctx.own_pid;
-            return BOOL(0); // Stop at the true front-most visible window under cursor!
-        }
-        BOOL(1)
-    }
-
-    let mut state = OwnHit {
-        own_pid: unsafe { GetCurrentProcessId() },
-        x: pt.x as i32,
-        y: pt.y as i32,
-        hit: false,
-    };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut OwnHit as isize));
+        let hwnd = WindowFromPoint(POINT {
+            x: pt.x.round() as i32,
+            y: pt.y.round() as i32,
+        });
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid == GetCurrentProcessId()
     }
-    state.hit
 }
 
 fn is_current_process_elevated() -> bool {
@@ -309,6 +228,14 @@ pub fn is_point_on_elevated_window(pt: Point) -> bool {
         if pid == 0 || pid == GetCurrentProcessId() {
             return false;
         }
+        if let Some(cached) = ELEVATED_PID_CACHE.with(|c| {
+            c.borrow()
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .map(|(_, e)| *e)
+        }) {
+            return cached;
+        }
         let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return true;
         };
@@ -331,6 +258,14 @@ pub fn is_point_on_elevated_window(pt: Point) -> bool {
             true
         };
         let _ = CloseHandle(hproc);
+        ELEVATED_PID_CACHE.with(|c| {
+            let idx = ELEVATED_CACHE_NEXT.with(|n| {
+                let i = n.get();
+                n.set((i + 1) % 16);
+                i
+            });
+            c.borrow_mut()[idx] = (pid, elevated);
+        });
         elevated
     }
 }

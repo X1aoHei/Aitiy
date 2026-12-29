@@ -22,8 +22,8 @@ const CMD_OPEN_HISTORY: usize = 1005;
 const CMD_OPEN_CLIPBOARD: usize = 1006;
 const CMD_TOGGLE_RACK: usize = 1007;
 const CMD_TOGGLE_MONITOR: usize = 1008;
-const CMD_TOGGLE_RULER: usize = 1010;
 const CMD_OPEN_REPO: usize = 1009;
+const CMD_TOGGLE_RULER: usize = 1010;
 const CMD_SCREENSHOT: usize = 1004;
 const CMD_TOGGLE_PAUSE: usize = 1002;
 const CMD_EXIT: usize = 1003;
@@ -52,8 +52,18 @@ pub enum MonitorMenuCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulerZeroMenuMode {
+    Start,
+    Center,
+    End,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RulerMenuCommand {
     ToggleOrientation,
+    ToggleUnit,
+    ToggleZeroLeadPadding,
     SetZeroStart,
     SetZeroCenter,
     SetZeroEnd,
@@ -472,7 +482,9 @@ pub fn show_rack_context_menu(
 pub fn show_ruler_context_menu(
     hwnd: HWND,
     is_horizontal: bool,
-    zero_mode: u8, // 0=Start, 1=Center, 2=End, 3=Custom
+    is_cm: bool,
+    zero_lead_padding: bool,
+    zero_mode: RulerZeroMenuMode,
 ) -> Option<RulerMenuCommand> {
     const RULER_ORIENT: usize = 5001;
     const RULER_ZERO_START: usize = 5002;
@@ -482,6 +494,8 @@ pub fn show_ruler_context_menu(
     const RULER_RESET_LEN: usize = 5006;
     const RULER_SETTINGS: usize = 5007;
     const RULER_CLOSE: usize = 5008;
+    const RULER_UNIT: usize = 5009;
+    const RULER_LEAD_PAD: usize = 5010;
 
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
@@ -491,6 +505,11 @@ pub fn show_ruler_context_menu(
             "切换为竖向标尺 (R / Space)"
         } else {
             "切换为横向标尺 (R / Space)"
+        });
+        let s_unit = HSTRING::from(if is_cm {
+            "切换单位：像素 (px) (U)"
+        } else {
+            "切换单位：厘米 (cm) (U)"
         });
         let s_z0 = HSTRING::from(if is_horizontal {
             "零刻度：左端 (0)"
@@ -504,15 +523,17 @@ pub fn show_ruler_context_menu(
             "零刻度：底端"
         });
         let s_zh = HSTRING::from("将此处设为 0 刻度 (或双击标尺)");
+        let s_pad = HSTRING::from("0 刻度前端留白 (留空无刻度)");
         let s_reset = HSTRING::from("重置默认长度 (720 px)");
         let s_cfg = HSTRING::from("打开屏幕标尺设置");
         let s_close = HSTRING::from("关闭屏幕标尺 (Esc)");
 
         let _ = AppendMenuW(hmenu, MF_STRING, RULER_ORIENT, &s_orient);
+        let _ = AppendMenuW(hmenu, MF_STRING, RULER_UNIT, &s_unit);
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(
             hmenu,
-            if zero_mode == 0 {
+            if zero_mode == RulerZeroMenuMode::Start {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING
@@ -522,7 +543,7 @@ pub fn show_ruler_context_menu(
         );
         let _ = AppendMenuW(
             hmenu,
-            if zero_mode == 1 {
+            if zero_mode == RulerZeroMenuMode::Center {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING
@@ -532,7 +553,7 @@ pub fn show_ruler_context_menu(
         );
         let _ = AppendMenuW(
             hmenu,
-            if zero_mode == 2 {
+            if zero_mode == RulerZeroMenuMode::End {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING
@@ -541,6 +562,16 @@ pub fn show_ruler_context_menu(
             &s_ze,
         );
         let _ = AppendMenuW(hmenu, MF_STRING, RULER_ZERO_HERE, &s_zh);
+        let _ = AppendMenuW(
+            hmenu,
+            if zero_lead_padding {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+            RULER_LEAD_PAD,
+            &s_pad,
+        );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(hmenu, MF_STRING, RULER_RESET_LEN, &s_reset);
         let _ = AppendMenuW(hmenu, MF_STRING, RULER_SETTINGS, &s_cfg);
@@ -564,6 +595,8 @@ pub fn show_ruler_context_menu(
 
         match cmd.0 as usize {
             RULER_ORIENT => Some(RulerMenuCommand::ToggleOrientation),
+            RULER_UNIT => Some(RulerMenuCommand::ToggleUnit),
+            RULER_LEAD_PAD => Some(RulerMenuCommand::ToggleZeroLeadPadding),
             RULER_ZERO_START => Some(RulerMenuCommand::SetZeroStart),
             RULER_ZERO_CENTER => Some(RulerMenuCommand::SetZeroCenter),
             RULER_ZERO_END => Some(RulerMenuCommand::SetZeroEnd),

@@ -198,21 +198,65 @@ impl LongStitcher {
 
     pub fn append(&mut self, next: &ScreenshotImage) -> StitchOutcome {
         match self.direction {
-            ScrollDirection::Vertical => self.append_vertical(next),
-            ScrollDirection::Horizontal => self.append_horizontal(next),
+            ScrollDirection::Vertical => match self.append_vertical_core(next) {
+                Ok((delta, next_sig)) => {
+                    self.prev_frame = next.clone();
+                    self.prev_sig = next_sig;
+                    self.frame_count += 1;
+                    StitchOutcome::Appended(delta)
+                }
+                Err(outcome) => outcome,
+            },
+            ScrollDirection::Horizontal => match self.append_horizontal_core(next) {
+                Ok((delta, next_sig)) => {
+                    self.prev_frame = next.clone();
+                    self.prev_sig = next_sig;
+                    self.frame_count += 1;
+                    StitchOutcome::Appended(delta)
+                }
+                Err(outcome) => outcome,
+            },
         }
     }
 
-    fn append_vertical(&mut self, next: &ScreenshotImage) -> StitchOutcome {
+    /// Zero-clone variant of [`append`]: swaps `self.prev_frame` with `next` on a successful
+    /// stitch so the caller can reuse `next.bgra`'s allocation for the following capture tick.
+    pub fn append_owned(&mut self, next: &mut ScreenshotImage) -> StitchOutcome {
+        match self.direction {
+            ScrollDirection::Vertical => match self.append_vertical_core(next) {
+                Ok((delta, next_sig)) => {
+                    std::mem::swap(&mut self.prev_frame, next);
+                    self.prev_sig = next_sig;
+                    self.frame_count += 1;
+                    StitchOutcome::Appended(delta)
+                }
+                Err(outcome) => outcome,
+            },
+            ScrollDirection::Horizontal => match self.append_horizontal_core(next) {
+                Ok((delta, next_sig)) => {
+                    std::mem::swap(&mut self.prev_frame, next);
+                    self.prev_sig = next_sig;
+                    self.frame_count += 1;
+                    StitchOutcome::Appended(delta)
+                }
+                Err(outcome) => outcome,
+            },
+        }
+    }
+
+    fn append_vertical_core(
+        &mut self,
+        next: &ScreenshotImage,
+    ) -> Result<(u32, LineSignatures), StitchOutcome> {
         if next.width != self.prev_frame.width
             || next.height != self.prev_frame.height
             || next.height < 24
             || next.width < 16
         {
-            return StitchOutcome::NoOverlap;
+            return Err(StitchOutcome::NoOverlap);
         }
         if self.canvas.height >= MAX_STITCH_DIM || self.canvas.bgra.len() >= MAX_STITCH_BYTES {
-            return StitchOutcome::LimitReached;
+            return Err(StitchOutcome::LimitReached);
         }
 
         let w = next.width as usize;
@@ -222,7 +266,7 @@ impl LongStitcher {
         let Some((active_start, active_end, static_tail)) =
             detect_active_band(&self.prev_sig, &next_sig)
         else {
-            return StitchOutcome::NoChange;
+            return Err(StitchOutcome::NoChange);
         };
 
         let Some(delta) = find_best_displacement(
@@ -232,7 +276,7 @@ impl LongStitcher {
             active_end,
             |d, a_start, a_end| verify_vertical_rgb(&self.prev_frame, next, d, a_start, a_end),
         ) else {
-            return StitchOutcome::NoOverlap;
+            return Err(StitchOutcome::NoOverlap);
         };
 
         let row_bytes = w * 4;
@@ -247,7 +291,7 @@ impl LongStitcher {
         let body_h = (self.canvas.height as usize).saturating_sub(prev_pinned);
         let seam_in_next = (h.saturating_sub(prev_pinned)).saturating_sub(delta);
         if active_end <= seam_in_next {
-            return StitchOutcome::NoChange;
+            return Err(StitchOutcome::NoChange);
         }
         let new_body_rows = active_end - seam_in_next;
 
@@ -256,11 +300,11 @@ impl LongStitcher {
         let max_rows_by_dim = (MAX_STITCH_DIM as usize).saturating_sub(body_h);
         let avail_rows = max_rows_by_mem.min(max_rows_by_dim);
         if avail_rows <= static_tail {
-            return StitchOutcome::LimitReached;
+            return Err(StitchOutcome::LimitReached);
         }
         let append_rows = new_body_rows.min(avail_rows - static_tail);
         if append_rows == 0 {
-            return StitchOutcome::LimitReached;
+            return Err(StitchOutcome::LimitReached);
         }
 
         // Remove old pinned footer tail
@@ -287,22 +331,22 @@ impl LongStitcher {
 
         self.canvas.height = (body_h + append_rows + static_tail) as u32;
         self.pinned_tail = static_tail;
-        self.prev_frame = next.clone();
-        self.prev_sig = next_sig;
-        self.frame_count += 1;
-        StitchOutcome::Appended(delta as u32)
+        Ok((delta as u32, next_sig))
     }
 
-    fn append_horizontal(&mut self, next: &ScreenshotImage) -> StitchOutcome {
+    fn append_horizontal_core(
+        &mut self,
+        next: &ScreenshotImage,
+    ) -> Result<(u32, LineSignatures), StitchOutcome> {
         if next.width != self.prev_frame.width
             || next.height != self.prev_frame.height
             || next.width < 24
             || next.height < 16
         {
-            return StitchOutcome::NoOverlap;
+            return Err(StitchOutcome::NoOverlap);
         }
         if self.canvas.width >= MAX_STITCH_DIM || self.canvas.bgra.len() >= MAX_STITCH_BYTES {
-            return StitchOutcome::LimitReached;
+            return Err(StitchOutcome::LimitReached);
         }
 
         let w = next.width as usize;
@@ -312,7 +356,7 @@ impl LongStitcher {
         let Some((active_start, active_end, static_tail)) =
             detect_active_band(&self.prev_sig, &next_sig)
         else {
-            return StitchOutcome::NoChange;
+            return Err(StitchOutcome::NoChange);
         };
 
         let Some(delta) = find_best_displacement(
@@ -322,7 +366,7 @@ impl LongStitcher {
             active_end,
             |d, a_start, a_end| verify_horizontal_rgb(&self.prev_frame, next, d, a_start, a_end),
         ) else {
-            return StitchOutcome::NoOverlap;
+            return Err(StitchOutcome::NoOverlap);
         };
 
         let prev_pinned = if self.frame_count == 1 && self.pinned_tail == 0 {
@@ -334,7 +378,7 @@ impl LongStitcher {
         let body_w = (self.canvas.width as usize).saturating_sub(prev_pinned);
         let seam_in_next = (w.saturating_sub(prev_pinned)).saturating_sub(delta);
         if active_end <= seam_in_next {
-            return StitchOutcome::NoChange;
+            return Err(StitchOutcome::NoChange);
         }
         let new_body_cols = active_end - seam_in_next;
 
@@ -344,11 +388,11 @@ impl LongStitcher {
         let max_cols_by_dim = (MAX_STITCH_DIM as usize).saturating_sub(body_w);
         let avail_cols = max_cols_by_mem.min(max_cols_by_dim);
         if avail_cols <= static_tail {
-            return StitchOutcome::LimitReached;
+            return Err(StitchOutcome::LimitReached);
         }
         let append_cols = new_body_cols.min(avail_cols - static_tail);
         if append_cols == 0 {
-            return StitchOutcome::LimitReached;
+            return Err(StitchOutcome::LimitReached);
         }
 
         let old_cw = self.canvas.width as usize;
@@ -375,10 +419,7 @@ impl LongStitcher {
         self.canvas.bgra = merged;
         self.canvas.width = new_w as u32;
         self.pinned_tail = static_tail;
-        self.prev_frame = next.clone();
-        self.prev_sig = next_sig;
-        self.frame_count += 1;
-        StitchOutcome::Appended(delta as u32)
+        Ok((delta as u32, next_sig))
     }
 }
 

@@ -61,7 +61,7 @@ pub struct RackStore {
     base_dir: PathBuf,
     next_id: u64,
     items: Vec<RackItem>,
-    thumbs: HashMap<u64, ScreenshotImage>,
+    thumbs: HashMap<u64, Option<ScreenshotImage>>,
 }
 
 impl RackStore {
@@ -81,16 +81,16 @@ impl RackStore {
             .unwrap_or_default();
 
         let orig_len = parsed.items.len();
-        let mut thumbs = HashMap::new();
+        let thumbs = HashMap::new();
         let mut valid_items = Vec::with_capacity(parsed.items.len());
         for item in parsed.items {
             if item.kind == RackCardKind::Image {
-                let loaded = item
+                let thumb_ok = item
                     .thumb_file
                     .as_ref()
-                    .and_then(|tf| ScreenshotImage::load_png(&base_dir.join("thumbs").join(tf)).ok());
-                if let Some(img) = loaded {
-                    thumbs.insert(item.id, img);
+                    .is_some_and(|tf| base_dir.join("thumbs").join(tf).is_file());
+                if thumb_ok {
+                    // Lazy-load thumbnails on demand instead of eagerly decoding up to 48 PNGs (~14.7 MB) at startup.
                     valid_items.push(item);
                 } else {
                     if let Some(ref f) = item.full_file {
@@ -157,7 +157,26 @@ impl RackStore {
     }
 
     pub fn thumb(&self, id: u64) -> Option<&ScreenshotImage> {
-        self.thumbs.get(&id)
+        self.thumbs.get(&id).and_then(|o| o.as_ref())
+    }
+
+    /// Lazily decodes and caches the thumbnail PNG for `id` on first visible paint.
+    pub fn ensure_thumb(&mut self, id: u64) -> Option<&ScreenshotImage> {
+        if !self.thumbs.contains_key(&id) {
+            let loaded = self
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .and_then(|i| i.thumb_file.as_ref())
+                .and_then(|tf| ScreenshotImage::load_png(&self.base_dir.join("thumbs").join(tf)).ok());
+            self.thumbs.insert(id, loaded);
+        }
+        self.thumbs.get(&id).and_then(|o| o.as_ref())
+    }
+
+    /// Releases all decoded BGRA thumbnails from RAM while keeping on-disk files intact.
+    pub fn clear_thumbnails(&mut self) {
+        self.thumbs.clear();
     }
 
     pub fn full_path(&self, item: &RackItem) -> Option<PathBuf> {
@@ -173,7 +192,12 @@ impl RackStore {
                 return Some(img);
             }
         }
-        self.thumbs.get(&id).cloned()
+        if let Some(cached) = self.thumbs.get(&id).and_then(|o| o.clone()) {
+            return Some(cached);
+        }
+        item.thumb_file
+            .as_ref()
+            .and_then(|tf| ScreenshotImage::load_png(&self.base_dir.join("thumbs").join(tf)).ok())
     }
 
     /// Writes full PNG + crisp thumbnail on any thread and returns `(RackItem, thumb)`.
@@ -242,7 +266,7 @@ impl RackStore {
         }
         let id = item.id;
         self.next_id = self.next_id.max(id + 1);
-        self.thumbs.insert(id, thumb);
+        self.thumbs.insert(id, Some(thumb));
         self.items.push(item);
         self.enforce_limit();
         self.save_index();
@@ -525,7 +549,7 @@ mod tests {
         let mut reloaded = RackStore::load_or_new(dir.clone());
         assert_eq!(reloaded.items().len(), 3);
         assert_eq!(reloaded.items()[1].caption, "登录页设计稿");
-        assert!(reloaded.thumb(img_id).is_some());
+        assert!(reloaded.ensure_thumb(img_id).is_some());
 
         // Batch remove left of index 1 -> removes index 0
         assert_eq!(reloaded.remove_left_of(1), 1);

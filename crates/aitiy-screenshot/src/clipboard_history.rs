@@ -94,7 +94,8 @@ fn next_clip_id() -> (u64, u64) {
 pub struct ClipboardHistoryStore {
     base_dir: PathBuf,
     entries: Vec<ClipboardEntry>,
-    thumbs: HashMap<u64, ScreenshotImage>,
+    thumbs: HashMap<u64, Option<ScreenshotImage>>,
+    revision: std::cell::Cell<u64>,
 }
 
 impl ClipboardHistoryStore {
@@ -124,6 +125,7 @@ impl ClipboardHistoryStore {
             base_dir,
             entries,
             thumbs: HashMap::new(),
+            revision: std::cell::Cell::new(1),
         };
         store.sort_pinned_first();
         store
@@ -135,6 +137,10 @@ impl ClipboardHistoryStore {
 
     pub fn entries(&self) -> &[ClipboardEntry] {
         &self.entries
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.get()
     }
 
     pub fn len(&self) -> usize {
@@ -216,6 +222,7 @@ impl ClipboardHistoryStore {
         let full_path = base_dir.join(&file_name);
         image.save_png(&full_path)?;
         let thumb = image.make_thumbnail(CLIP_THUMB_W, CLIP_THUMB_H);
+        let _ = thumb.save_png(&base_dir.join(format!("thumb_{file_name}")));
         let hash = quick_frame_hash(&image.bgra);
         let entry = ClipboardEntry {
             id,
@@ -251,9 +258,10 @@ impl ClipboardHistoryStore {
                 } => *hash == new_hash && (*width, *height) == new_dims,
                 _ => false,
             }) {
-                // Remove newly written duplicate PNG and bump existing entry to top
+                // Remove newly written duplicate PNG and thumbnail, then bump existing entry to top
                 if let ClipboardEntryKind::Image { file_name, .. } = &entry.kind {
                     let _ = fs::remove_file(self.base_dir.join(file_name));
+                    let _ = fs::remove_file(self.base_dir.join(format!("thumb_{file_name}")));
                 }
                 let mut existing = self.entries.remove(pos);
                 existing.created_at_secs = entry.created_at_secs;
@@ -266,7 +274,7 @@ impl ClipboardHistoryStore {
 
         let id = entry.id;
         self.entries.insert(0, entry);
-        self.thumbs.insert(id, thumb);
+        self.thumbs.insert(id, Some(thumb));
         self.sort_pinned_first();
         self.prune_overflow();
         self.save_index();
@@ -278,11 +286,18 @@ impl ClipboardHistoryStore {
                 ClipboardEntryKind::Image { file_name, .. } => file_name.clone(),
                 ClipboardEntryKind::Text { .. } => return None,
             };
-            let loaded = ScreenshotImage::load_png(&self.base_dir.join(file_name)).ok()?;
-            let thumb = loaded.make_thumbnail(CLIP_THUMB_W, CLIP_THUMB_H);
+            let thumb_path = self.base_dir.join(format!("thumb_{file_name}"));
+            let thumb = ScreenshotImage::load_png(&thumb_path).ok().or_else(|| {
+                let shrunk = ScreenshotImage::load_png(&self.base_dir.join(&file_name))
+                    .ok()
+                    .map(|loaded| loaded.make_thumbnail(CLIP_THUMB_W, CLIP_THUMB_H))?;
+                let _ = shrunk.save_png(&thumb_path);
+                Some(shrunk)
+            });
+            // Negative-cache decode failures so missing/corrupt PNGs are never retried every repaint.
             self.thumbs.insert(id, thumb);
         }
-        self.thumbs.get(&id)
+        self.thumbs.get(&id).and_then(|o| o.as_ref())
     }
 
     pub fn toggle_pin(&mut self, id: u64) -> bool {
@@ -301,7 +316,8 @@ impl ClipboardHistoryStore {
             let removed = self.entries.remove(pos);
             self.thumbs.remove(&id);
             if let ClipboardEntryKind::Image { file_name, .. } = removed.kind {
-                let _ = fs::remove_file(self.base_dir.join(file_name));
+                let _ = fs::remove_file(self.base_dir.join(&file_name));
+                let _ = fs::remove_file(self.base_dir.join(format!("thumb_{file_name}")));
             }
             self.save_index();
             true
@@ -319,7 +335,8 @@ impl ClipboardHistoryStore {
             } else {
                 self.thumbs.remove(&e.id);
                 if let ClipboardEntryKind::Image { file_name, .. } = e.kind {
-                    let _ = fs::remove_file(self.base_dir.join(file_name));
+                    let _ = fs::remove_file(self.base_dir.join(&file_name));
+                    let _ = fs::remove_file(self.base_dir.join(format!("thumb_{file_name}")));
                 }
             }
         }
@@ -348,7 +365,8 @@ impl ClipboardHistoryStore {
                 let old = self.entries.remove(pos);
                 self.thumbs.remove(&old.id);
                 if let ClipboardEntryKind::Image { file_name, .. } = old.kind {
-                    let _ = fs::remove_file(self.base_dir.join(file_name));
+                    let _ = fs::remove_file(self.base_dir.join(&file_name));
+                    let _ = fs::remove_file(self.base_dir.join(format!("thumb_{file_name}")));
                 }
             } else {
                 break;
@@ -357,9 +375,14 @@ impl ClipboardHistoryStore {
     }
 
     fn save_index(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
         let _ = fs::create_dir_all(&self.base_dir);
         if let Ok(json) = serde_json::to_string_pretty(&self.entries) {
-            let _ = fs::write(self.base_dir.join("index.json"), json);
+            let tmp = self.base_dir.join("index.json.tmp");
+            let dst = self.base_dir.join("index.json");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
         }
     }
 }

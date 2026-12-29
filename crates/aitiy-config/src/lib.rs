@@ -516,6 +516,39 @@ impl RulerZeroOrigin {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulerUnit {
+    /// Physical centimeters (1 cm = 10 mm, calibrated via monitor raw DPI).
+    #[default]
+    Cm,
+    /// 1:1 physical screen pixels.
+    Px,
+}
+
+impl RulerUnit {
+    pub fn toggle(self) -> Self {
+        match self {
+            RulerUnit::Cm => RulerUnit::Px,
+            RulerUnit::Px => RulerUnit::Cm,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            RulerUnit::Cm => "cm",
+            RulerUnit::Px => "px",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            RulerUnit::Cm => "厘米 (cm)",
+            RulerUnit::Px => "像素 (px)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RulerConfig {
@@ -523,6 +556,12 @@ pub struct RulerConfig {
     pub enabled: bool,
     pub orientation: RulerOrientation,
     pub zero_origin: RulerZeroOrigin,
+    /// Measurement unit shown on the ruler (default: centimeters).
+    pub unit: RulerUnit,
+    /// Fine-tune multiplier for physical cm conversion (default 1.0, clamped 0.50..=2.00).
+    pub cm_scale_factor: f32,
+    /// Whether to leave a blank tick-free margin before the 0-tick (like a physical ruler).
+    pub zero_lead_padding: bool,
     /// Ruler length in physical pixels (default 720, clamped 260..=3840).
     pub length_px: u32,
     /// Translucent glass opacity in 0.55..=0.98.
@@ -537,6 +576,9 @@ impl Default for RulerConfig {
             enabled: false,
             orientation: RulerOrientation::Horizontal,
             zero_origin: RulerZeroOrigin::Start,
+            unit: RulerUnit::Cm,
+            cm_scale_factor: 1.0,
+            zero_lead_padding: false,
             length_px: 720,
             opacity: 0.90,
             pos_x: None,
@@ -718,13 +760,50 @@ mod tests {
         assert!(!legacy.ruler.enabled);
         assert_eq!(legacy.ruler.orientation, RulerOrientation::Horizontal);
         assert_eq!(legacy.ruler.zero_origin, RulerZeroOrigin::Start);
+        assert_eq!(legacy.ruler.unit, RulerUnit::Cm);
+        assert!((legacy.ruler.cm_scale_factor - 1.0).abs() < 1e-6);
+        assert!(!legacy.ruler.zero_lead_padding);
         assert_eq!(legacy.ruler.length_px, 720);
+        assert_eq!(RulerUnit::Cm.toggle(), RulerUnit::Px);
+        assert_eq!(RulerUnit::Px.toggle(), RulerUnit::Cm);
         assert_eq!(RulerZeroOrigin::Start.resolved_px(720), 0);
         assert_eq!(RulerZeroOrigin::Center.resolved_px(720), 360);
         assert_eq!(RulerZeroOrigin::End.resolved_px(720), 720);
         assert_eq!(RulerZeroOrigin::Custom(180).resolved_px(720), 180);
         assert_eq!(RulerZeroOrigin::Custom(9999).resolved_px(720), 720);
         assert_eq!(RulerZeroOrigin::Custom(-50).resolved_px(720), 0);
+
+        assert_eq!(RulerOrientation::Horizontal.toggle(), RulerOrientation::Vertical);
+        assert_eq!(RulerOrientation::Vertical.toggle(), RulerOrientation::Horizontal);
+        assert_eq!(RulerZeroOrigin::Start.cycle_preset(), RulerZeroOrigin::Center);
+        assert_eq!(RulerZeroOrigin::Center.cycle_preset(), RulerZeroOrigin::End);
+        assert_eq!(RulerZeroOrigin::End.cycle_preset(), RulerZeroOrigin::Start);
+        assert_eq!(RulerZeroOrigin::Custom(120).cycle_preset(), RulerZeroOrigin::Start);
+
+        let mut ruler_cfg = AppConfig::default();
+        ruler_cfg.ruler = RulerConfig {
+            enabled: true,
+            orientation: RulerOrientation::Vertical,
+            zero_origin: RulerZeroOrigin::Custom(123),
+            unit: RulerUnit::Px,
+            cm_scale_factor: 1.04,
+            zero_lead_padding: true,
+            length_px: 1080,
+            opacity: 0.78,
+            pos_x: Some(-320),
+            pos_y: Some(140),
+        };
+        let raw_ruler = serde_json::to_string(&ruler_cfg).unwrap();
+        let parsed_ruler: AppConfig = serde_json::from_str(&raw_ruler).unwrap();
+        assert!(parsed_ruler.ruler.enabled);
+        assert_eq!(parsed_ruler.ruler.orientation, RulerOrientation::Vertical);
+        assert_eq!(parsed_ruler.ruler.zero_origin, RulerZeroOrigin::Custom(123));
+        assert_eq!(parsed_ruler.ruler.unit, RulerUnit::Px);
+        assert!((parsed_ruler.ruler.cm_scale_factor - 1.04).abs() < 1e-4);
+        assert!(parsed_ruler.ruler.zero_lead_padding);
+        assert_eq!(parsed_ruler.ruler.length_px, 1080);
+        assert_eq!(parsed_ruler.ruler.pos_x, Some(-320));
+        assert_eq!(parsed_ruler.ruler.pos_y, Some(140));
 
         for mode in OcrEngineMode::ALL {
             let mut c = AppConfig::default();

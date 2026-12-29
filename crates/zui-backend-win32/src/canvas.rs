@@ -4,9 +4,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_QUADRATIC_BEZIER_SEGMENT,
     D2D1_ROUNDED_RECT,
 };
@@ -21,16 +22,20 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
-use zui_core::{Color, CornerRadius, Point, Rect};
+use zui_core::{Color, CornerRadius, Point, Rect, Size};
+use std::cell::Cell;
+
 use zui_render::{CanvasBackend, FontWeight, TextAlign, TextMetrics, TextStyle};
 
-use crate::graphics::{CachedBitmap, NativeGraphicsDevice, TextFormatKey};
+use crate::graphics::{CachedBitmap, NativeGraphicsDevice};
 
 pub struct D2DCanvas<'a> {
     ctx: &'a ID2D1DeviceContext,
     device: &'a NativeGraphicsDevice,
     brush: Option<&'a ID2D1SolidColorBrush>,
+    last_brush_color: Cell<Option<Color>>,
     cached_bitmaps: &'a mut Vec<CachedBitmap>,
+    static_layer: &'a mut Option<(u64, ID2D1Bitmap1)>,
 }
 
 impl<'a> D2DCanvas<'a> {
@@ -39,19 +44,128 @@ impl<'a> D2DCanvas<'a> {
         device: &'a NativeGraphicsDevice,
         brush: Option<&'a ID2D1SolidColorBrush>,
         cached_bitmaps: &'a mut Vec<CachedBitmap>,
+        static_layer: &'a mut Option<(u64, ID2D1Bitmap1)>,
     ) -> Self {
         Self {
             ctx,
             device,
             brush,
+            last_brush_color: Cell::new(None),
             cached_bitmaps,
+            static_layer,
+        }
+    }
+
+    /// Renders a static visual layer into a GPU-resident offscreen `ID2D1Bitmap1` keyed by
+    /// `cache_key` and blits it in 1 draw call on subsequent frames (ideal for 4K ruler ticks).
+    pub fn draw_cached_layer<F>(
+        &mut self,
+        cache_key: u64,
+        logical_size: Size,
+        dpi_scale: f32,
+        mut draw: F,
+    ) where
+        F: FnMut(&mut D2DCanvas<'_>),
+    {
+        let hit = self
+            .static_layer
+            .as_ref()
+            .is_some_and(|(k, _)| *k == cache_key);
+        if !hit {
+            let phys_w = (logical_size.width * dpi_scale).round().max(1.0) as u32;
+            let phys_h = (logical_size.height * dpi_scale).round().max(1.0) as u32;
+            let dpi = 96.0 * dpi_scale;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let prev_target = unsafe { self.ctx.GetTarget().ok() };
+            let created = unsafe {
+                self.ctx.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: phys_w,
+                        height: phys_h,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+            };
+            match created {
+                Ok(bmp) => {
+                    // Direct2D strictly forbids calling `SetTarget` between `BeginDraw()` and
+                    // `EndDraw()` (`D2DERR_WRONG_STATE`). Close the current main-target batch,
+                    // render the static layer into `bmp`, then restore the main target & batch.
+                    let offscreen_ok = unsafe {
+                        let _ = self.ctx.EndDraw(None, None);
+                        self.ctx.SetTarget(&bmp);
+                        self.ctx.BeginDraw();
+                        self.ctx.Clear(Some(&D2D1_COLOR_F {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }));
+                        let mut dummy_layer: Option<(u64, ID2D1Bitmap1)> = None;
+                        {
+                            let mut inner = D2DCanvas::new(
+                                self.ctx,
+                                self.device,
+                                self.brush,
+                                self.cached_bitmaps,
+                                &mut dummy_layer,
+                            );
+                            draw(&mut inner);
+                        }
+                        let res = self.ctx.EndDraw(None, None).is_ok();
+                        if let Some(ref prev) = prev_target {
+                            self.ctx.SetTarget(prev);
+                        }
+                        self.ctx.BeginDraw();
+                        res
+                    };
+                    self.last_brush_color.set(None);
+                    if offscreen_ok {
+                        *self.static_layer = Some((cache_key, bmp));
+                    } else {
+                        draw(self);
+                        return;
+                    }
+                }
+                Err(_) => {
+                    draw(self);
+                    return;
+                }
+            }
+        }
+        if let Some((_, ref bmp)) = *self.static_layer {
+            let dst = to_d2d_rect(Rect::new(0.0, 0.0, logical_size.width, logical_size.height));
+            unsafe {
+                self.ctx.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                    None,
+                );
+            }
         }
     }
 
     fn brush_with(&self, color: Color) -> Option<&ID2D1SolidColorBrush> {
         let brush = self.brush?;
-        unsafe {
-            brush.SetColor(&to_d2d_color(color));
+        if self.last_brush_color.get() != Some(color) {
+            unsafe {
+                brush.SetColor(&to_d2d_color(color));
+            }
+            self.last_brush_color.set(Some(color));
         }
         Some(brush)
     }
@@ -106,16 +220,15 @@ impl<'a> D2DCanvas<'a> {
             TextAlign::Center => 1,
             TextAlign::Trailing => 2,
         };
-        let key = TextFormatKey {
-            family: resolved_family.to_string(),
-            size_bits: style.font_size.to_bits(),
-            weight: dwrite_weight.0 as u16,
-            italic: style.italic,
-            align: align_id,
-            top_aligned: style.top_aligned,
-        };
 
-        self.device.get_or_create_text_format(key, |dwrite| {
+        self.device.get_or_create_text_format(
+            resolved_family,
+            style.font_size.to_bits(),
+            dwrite_weight.0 as u16,
+            style.italic,
+            align_id,
+            style.top_aligned,
+            |dwrite| {
             let family = HSTRING::from(resolved_family);
             let locale = HSTRING::from("zh-CN");
             let font_style = if style.italic {
@@ -366,8 +479,10 @@ impl CanvasBackend for D2DCanvas<'_> {
             }
         }
 
-        // 3. Cache miss: upload new GPU bitmap (capped at 12 slots with FIFO eviction to bound VRAM)
+        // 3. Cache miss: upload new GPU bitmap (LRU bounded by both 64 slots AND 64 MB VRAM budget)
         if hit_idx.is_none() {
+            const MAX_CACHED_BITMAP_SLOTS: usize = 64;
+            const MAX_CACHED_BITMAP_BYTES: usize = 64 * 1024 * 1024;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -389,8 +504,19 @@ impl CanvasBackend for D2DCanvas<'_> {
                     img_width * 4,
                     &props,
                 ) {
-                    if self.cached_bitmaps.len() >= 8 {
-                        self.cached_bitmaps.remove(0);
+                    let mut total_bytes: usize = self
+                        .cached_bitmaps
+                        .iter()
+                        .map(|c| (c.width as usize) * (c.height as usize) * 4)
+                        .sum();
+                    while !self.cached_bitmaps.is_empty()
+                        && (self.cached_bitmaps.len() >= MAX_CACHED_BITMAP_SLOTS
+                            || total_bytes.saturating_add(expected) > MAX_CACHED_BITMAP_BYTES)
+                    {
+                        let evicted = self.cached_bitmaps.remove(0);
+                        total_bytes = total_bytes.saturating_sub(
+                            (evicted.width as usize) * (evicted.height as usize) * 4,
+                        );
                     }
                     self.cached_bitmaps.push(CachedBitmap {
                         ptr,
@@ -407,7 +533,14 @@ impl CanvasBackend for D2DCanvas<'_> {
             }
         }
 
-        if let Some(idx) = hit_idx {
+        if let Some(mut idx) = hit_idx {
+            // Promote to MRU (end of Vec) so grids with >8 thumbnails retain 100% cache hits.
+            let last = self.cached_bitmaps.len() - 1;
+            if idx != last {
+                let entry = self.cached_bitmaps.remove(idx);
+                self.cached_bitmaps.push(entry);
+                idx = last;
+            }
             let d2d_dst = to_d2d_rect(dst);
             unsafe {
                 self.ctx.DrawBitmap(
@@ -426,7 +559,35 @@ impl CanvasBackend for D2DCanvas<'_> {
         let Some(fmt) = self.get_text_format(style) else {
             return;
         };
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        if text.is_empty() {
+            return;
+        }
+        // Stack-allocated UTF-16 buffer for short strings (covers all ruler ticks, badges & UI labels
+        // with zero heap allocation), falling back to Vec<u16> for longer paragraphs.
+        let mut stack_buf = [0u16; 64];
+        let heap_buf: Vec<u16>;
+        let wide: &[u16] = if text.len() <= 64 {
+            let mut n = 0usize;
+            let mut fits = true;
+            for u in text.encode_utf16() {
+                if n < stack_buf.len() {
+                    stack_buf[n] = u;
+                    n += 1;
+                } else {
+                    fits = false;
+                    break;
+                }
+            }
+            if fits {
+                &stack_buf[..n]
+            } else {
+                heap_buf = text.encode_utf16().collect();
+                &heap_buf
+            }
+        } else {
+            heap_buf = text.encode_utf16().collect();
+            &heap_buf
+        };
         if wide.is_empty() {
             return;
         }
@@ -481,7 +642,7 @@ impl CanvasBackend for D2DCanvas<'_> {
                                         },
                                         &layout,
                                         brush,
-                                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                                        opts,
                                     );
                                 }
                             }

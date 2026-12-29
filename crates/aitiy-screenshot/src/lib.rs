@@ -149,10 +149,20 @@ impl ScreenshotImage {
         let mut reader = decoder.read_info()?;
         let mut raw = vec![0u8; reader.output_buffer_size()];
         let info = reader.next_frame(&mut raw)?;
-        let bytes = &raw[..info.buffer_size()];
         let w = info.width;
         let h = info.height;
-        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        let expected_rgba = (w as usize) * (h as usize) * 4;
+        if info.color_type == png::ColorType::Rgba && info.buffer_size() >= expected_rgba {
+            // Fast in-place RGBA -> BGRA conversion: halves peak RAM (saves 16-48 MB per decode).
+            raw.truncate(expected_rgba);
+            for px in raw.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            return Ok(Self::new(w, h, raw));
+        }
+
+        let bytes = &raw[..info.buffer_size()];
+        let mut bgra = vec![0u8; expected_rgba];
 
         match info.color_type {
             png::ColorType::Rgba => {
