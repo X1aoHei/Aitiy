@@ -533,6 +533,107 @@
       color: var(--accent);
     }
 
+    /* Live SVG Operation Demo Animations (60 FPS pure CSS/SVG) */
+    @keyframes dashMarch {
+      to { stroke-dashoffset: -18; }
+    }
+    @keyframes gestureDraw {
+      0%, 10% { stroke-dashoffset: 160; opacity: 0.2; }
+      45%, 78% { stroke-dashoffset: 0; opacity: 1; }
+      92%, 100% { stroke-dashoffset: 0; opacity: 0.15; }
+    }
+    @keyframes gestureBadgePop {
+      0%, 42% { opacity: 0.45; transform: scale(0.96); }
+      52%, 82% { opacity: 1; transform: scale(1); }
+      95%, 100% { opacity: 0.45; transform: scale(0.96); }
+    }
+    @keyframes rulerSlideHero {
+      0%, 100% { transform: translateX(-180px); }
+      50% { transform: translateX(170px); }
+    }
+    @keyframes rulerSlideCard {
+      0%, 100% { transform: translateX(-125px); }
+      50% { transform: translateX(105px); }
+    }
+    @keyframes rackSway {
+      0%, 100% { transform: rotate(-2deg); }
+      50% { transform: rotate(2.2deg); }
+    }
+    @keyframes dragToPin {
+      0%, 18% { transform: translateY(0px); opacity: 1; }
+      55%, 78% { transform: translateY(84px); opacity: 0.92; }
+      88% { transform: translateY(96px); opacity: 0; }
+      90% { transform: translateY(0px); opacity: 0; }
+      100% { transform: translateY(0px); opacity: 1; }
+    }
+    @keyframes pinGlow {
+      0%, 52% { stroke-opacity: 0.4; filter: none; }
+      66%, 86% { stroke-opacity: 1; filter: drop-shadow(0 0 8px rgba(74, 222, 128, 0.7)); }
+      100% { stroke-opacity: 0.4; filter: none; }
+    }
+    @keyframes spotlightOuter {
+      0% { r: 16; opacity: 0.95; }
+      72% { r: 46; opacity: 0.45; }
+      100% { r: 52; opacity: 0; }
+    }
+    @keyframes spotlightInner {
+      0% { r: 34; opacity: 0.95; }
+      72% { r: 15; opacity: 0.85; }
+      100% { r: 14; opacity: 0; }
+    }
+    @keyframes keyEchoCycle {
+      0%, 8% { opacity: 0; transform: translateY(8px) scale(0.94); }
+      16%, 68% { opacity: 1; transform: translateY(0) scale(1); }
+      88%, 100% { opacity: 0; transform: translateY(-4px) scale(0.98); }
+    }
+    @keyframes stepHighlight {
+      0%, 100% { opacity: 0.35; }
+      50% { opacity: 1; }
+    }
+    @keyframes annotDraw {
+      0%, 15% { stroke-dashoffset: 240; opacity: 0; }
+      35%, 80% { stroke-dashoffset: 0; opacity: 1; }
+      95%, 100% { stroke-dashoffset: 0; opacity: 0.2; }
+    }
+    @keyframes pulseBreath {
+      0%, 100% { opacity: 0.55; }
+      50% { opacity: 1; }
+    }
+    @keyframes cardFloat {
+      0%, 100% { transform: translateY(0px); }
+      50% { transform: translateY(-4px); }
+    }
+    @keyframes barBreath {
+      0%, 100% { transform: scaleX(0.92); }
+      50% { transform: scaleX(1.06); }
+    }
+
+    .anim-march { animation: dashMarch 0.9s linear infinite; }
+    .anim-gesture { stroke-dasharray: 160; animation: gestureDraw 3.2s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
+    .anim-gesture-badge { transform-box: fill-box; transform-origin: center; animation: gestureBadgePop 3.2s ease-in-out infinite; }
+    .anim-ruler-hero { animation: rulerSlideHero 5.2s ease-in-out infinite; }
+    .anim-ruler-card { animation: rulerSlideCard 4.6s ease-in-out infinite; }
+    .anim-sway { transform-box: fill-box; transform-origin: 50% 0%; animation: rackSway 3.8s ease-in-out infinite; }
+    .anim-sway-delay { transform-box: fill-box; transform-origin: 50% 0%; animation: rackSway 4.3s ease-in-out 0.7s infinite; }
+    .anim-drag-pin { animation: dragToPin 3.6s cubic-bezier(0.45, 0, 0.25, 1) infinite; }
+    .anim-pin-glow { animation: pinGlow 3.6s ease-in-out infinite; }
+    .anim-keyecho { transform-box: fill-box; transform-origin: center; animation: keyEchoCycle 2.8s ease-in-out infinite; }
+    .anim-spot-outer { animation: spotlightOuter 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+    .anim-spot-inner { animation: spotlightInner 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+    .anim-annot { stroke-dasharray: 240; animation: annotDraw 3.6s ease-in-out infinite; }
+    .anim-pulse { animation: pulseBreath 2s ease-in-out infinite; }
+    .anim-float { animation: cardFloat 3.2s ease-in-out infinite; }
+    .anim-bar { transform-box: fill-box; transform-origin: left center; animation: barBreath 4s ease-in-out infinite; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .anim-march, .anim-gesture, .anim-gesture-badge, .anim-ruler-hero,
+      .anim-ruler-card, .anim-sway, .anim-sway-delay, .anim-drag-pin,
+      .anim-pin-glow, .anim-keyecho, .anim-spot-outer, .anim-spot-inner,
+      .anim-annot, .anim-pulse, .anim-float, .anim-bar {
+        animation: none !important;
+      }
+    }
+
     @media (max-width: 920px) {
       .feature-grid {
         grid-template-columns: 1fr;
@@ -746,15 +847,15 @@
                 <rect x="24" y="60" width="180" height="110" rx="8" fill="#172542"/>
                 <rect x="220" y="60" width="212" height="110" rx="8" fill="#172542"/>
                 <!-- Smart Selection Box -->
-                <rect x="20" y="56" width="416" height="122" rx="4" fill="#38BDF8" fill-opacity="0.06" stroke="#38BDF8" stroke-width="2" stroke-dasharray="6 3"/>
+                <rect class="anim-march" x="20" y="56" width="416" height="122" rx="4" fill="#38BDF8" fill-opacity="0.06" stroke="#38BDF8" stroke-width="2" stroke-dasharray="6 3"/>
                 <rect x="20" y="32" width="122" height="20" rx="5" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.6"/>
                 <text x="81" y="46" fill="#38BDF8" font-family="Consolas,monospace" font-size="11" text-anchor="middle">832 × 244 px</text>
                 <!-- Annotations inside selection -->
-                <rect x="38" y="72" width="144" height="72" rx="6" fill="none" stroke="#EF4444" stroke-width="2.6"/>
-                <circle cx="42" cy="76" r="11" fill="#EF4444"/>
+                <rect class="anim-annot" x="38" y="72" width="144" height="72" rx="6" fill="none" stroke="#EF4444" stroke-width="2.6"/>
+                <circle class="anim-pulse" cx="42" cy="76" r="11" fill="#EF4444"/>
                 <text x="42" y="80" fill="#FFFFFF" font-size="11" font-weight="700" text-anchor="middle">1</text>
-                <path d="M192 108 L266 108" stroke="#FACC15" stroke-width="3" stroke-linecap="round"/>
-                <path d="M256 100 L268 108 L256 116" fill="none" stroke="#FACC15" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+                <path class="anim-annot" d="M192 108 L266 108" stroke="#FACC15" stroke-width="3" stroke-linecap="round"/>
+                <path class="anim-annot" d="M256 100 L268 108 L256 116" fill="none" stroke="#FACC15" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
                 <rect x="278" y="86" width="136" height="44" rx="8" fill="#0F172A" fill-opacity="0.88" stroke="#22C55E" stroke-width="1.5"/>
                 <text x="346" y="112" fill="#86EFAC" font-size="13" font-weight="700" text-anchor="middle">OCR / 贴图 / 标注</text>
                 <!-- Floating Toolbar -->
@@ -782,16 +883,19 @@
                 <text x="18" y="54" fill="#94A3B8" font-size="11">内存 RAM</text>
                 <text x="250" y="54" fill="#38BDF8" font-family="Consolas,monospace" font-size="11" text-anchor="end">12.4 / 32.0 GB</text>
                 <rect x="18" y="61" width="232" height="7" rx="3.5" fill="#1E293B"/>
-                <rect x="18" y="61" width="96" height="7" rx="3.5" fill="url(#cyanGlow)"/>
+                <rect class="anim-bar" x="18" y="61" width="96" height="7" rx="3.5" fill="url(#cyanGlow)"/>
 
                 <text x="18" y="88" fill="#94A3B8" font-size="11">显存 VRAM</text>
                 <text x="250" y="88" fill="#A855F7" font-family="Consolas,monospace" font-size="11" text-anchor="end">3.2 / 12.0 GB</text>
                 <rect x="18" y="95" width="232" height="7" rx="3.5" fill="#1E293B"/>
-                <rect x="18" y="95" width="68" height="7" rx="3.5" fill="#A855F7"/>
+                <rect class="anim-bar" x="18" y="95" width="68" height="7" rx="3.5" fill="#A855F7"/>
 
                 <!-- Sparkline -->
                 <path d="M18 148 L48 140 L78 144 L108 130 L138 136 L168 122 L198 128 L228 118 L250 124 L250 156 L18 156 Z" fill="url(#sparkFill)"/>
-                <path d="M18 148 L48 140 L78 144 L108 130 L138 136 L168 122 L198 128 L228 118 L250 124" fill="none" stroke="#38BDF8" stroke-width="2"/>
+                <path id="heroSparkPath" d="M18 148 L48 140 L78 144 L108 130 L138 136 L168 122 L198 128 L228 118 L250 124" fill="none" stroke="#38BDF8" stroke-width="2"/>
+                <circle r="4" fill="#38BDF8" stroke="#FFFFFF" stroke-width="1.5">
+                  <animateMotion dur="3.4s" repeatCount="indefinite" path="M18 148 L48 140 L78 144 L108 130 L138 136 L168 122 L198 128 L228 118 L250 124"/>
+                </circle>
 
                 <!-- Footer Temps & Net -->
                 <text x="18" y="178" fill="#FACC15" font-family="Consolas,monospace" font-size="11.5" font-weight="600">CPU 48°C · GPU 44°C</text>
@@ -802,11 +906,16 @@
               <g transform="translate(868, 152)" filter="url(#softShadow)">
                 <rect width="196" height="196" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#334155"/>
                 <text x="98" y="28" fill="#E2E8F0" font-size="12.5" font-weight="700" text-anchor="middle">全局鼠标手势</text>
-                <path d="M62 56 L62 128 L142 128" fill="none" stroke="#38BDF8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+                <path class="anim-gesture" d="M62 56 L62 128 L142 128" fill="none" stroke="#38BDF8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
                 <circle cx="62" cy="56" r="5" fill="#FFFFFF"/>
-                <polygon points="150,128 136,120 136,136" fill="#38BDF8"/>
-                <rect x="26" y="148" width="144" height="30" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5"/>
-                <text x="98" y="167" fill="#38BDF8" font-size="12" font-weight="700" text-anchor="middle">↓ → 关闭标签页</text>
+                <circle r="4.5" fill="#FACC15">
+                  <animateMotion dur="3.2s" repeatCount="indefinite" path="M62 56 L62 128 L142 128"/>
+                </circle>
+                <polygon class="anim-gesture-badge" points="150,128 136,120 136,136" fill="#38BDF8"/>
+                <g class="anim-gesture-badge">
+                  <rect x="26" y="148" width="144" height="30" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.6"/>
+                  <text x="98" y="167" fill="#38BDF8" font-size="12" font-weight="700" text-anchor="middle">↓ → 关闭标签页</text>
+                </g>
               </g>
 
               <!-- Bottom: 1:1 Physical Screen Ruler (cm/px + Zero Lead Padding) -->
@@ -852,10 +961,12 @@
                   <text x="760" y="38">9</text>
                   <text x="840" y="38">10 cm</text>
                 </g>
-                <!-- Live Measurement Line -->
-                <line x1="472" y1="2" x2="472" y2="80" stroke="#FACC15" stroke-width="1.8"/>
-                <rect x="480" y="46" width="112" height="24" rx="7" fill="#1E293B" stroke="#FACC15" stroke-opacity="0.7"/>
-                <text x="536" y="62" fill="#FACC15" font-family="Consolas,monospace" font-size="12" font-weight="700" text-anchor="middle">5.40 cm</text>
+                <!-- Live Measurement Line (Animated Scan) -->
+                <g class="anim-ruler-hero">
+                  <line x1="472" y1="2" x2="472" y2="80" stroke="#FACC15" stroke-width="1.8"/>
+                  <rect x="480" y="46" width="112" height="24" rx="7" fill="#1E293B" stroke="#FACC15" stroke-opacity="0.75"/>
+                  <text id="heroRulerReadout" x="536" y="62" fill="#FACC15" font-family="Consolas,monospace" font-size="12" font-weight="700" text-anchor="middle">5.40 cm</text>
+                </g>
                 <!-- Ruler Inline Controls -->
                 <rect x="744" y="46" width="46" height="24" rx="7" fill="#0284C7"/>
                 <text x="767" y="62" fill="#FFFFFF" font-family="Consolas,monospace" font-size="11" font-weight="700" text-anchor="middle">cm</text>
@@ -889,9 +1000,9 @@
                 <!-- Step 1 -->
                 <rect x="16" y="20" width="148" height="176" rx="10" fill="#131F38" stroke="#263656"/>
                 <text x="90" y="42" fill="#38BDF8" font-size="11.5" font-weight="700" text-anchor="middle">① 智能探测窗口</text>
-                <rect x="30" y="56" width="120" height="84" rx="6" fill="#0B1324" stroke="#38BDF8" stroke-width="1.8" stroke-dasharray="5 3"/>
+                <rect class="anim-march" x="30" y="56" width="120" height="84" rx="6" fill="#0B1324" stroke="#38BDF8" stroke-width="1.8" stroke-dasharray="5 3"/>
                 <rect x="42" y="68" width="96" height="24" rx="4" fill="#1E293B"/>
-                <rect x="42" y="100" width="60" height="28" rx="4" fill="#1E293B" stroke="#FACC15" stroke-width="1.4"/>
+                <rect class="anim-pulse" x="42" y="100" width="60" height="28" rx="4" fill="#1E293B" stroke="#FACC15" stroke-width="1.6"/>
                 <text x="90" y="160" fill="#94A3B8" font-size="10.5" text-anchor="middle">滚轮 / Tab 切换</text>
                 <text x="90" y="176" fill="#94A3B8" font-size="10.5" text-anchor="middle">父子控件层级</text>
 
@@ -902,10 +1013,10 @@
                 <rect x="186" y="20" width="148" height="176" rx="10" fill="#131F38" stroke="#263656"/>
                 <text x="260" y="42" fill="#FACC15" font-size="11.5" font-weight="700" text-anchor="middle">② 8 种标注与长图</text>
                 <rect x="200" y="56" width="120" height="84" rx="6" fill="#0B1324" stroke="#334155"/>
-                <rect x="212" y="68" width="52" height="36" rx="4" fill="none" stroke="#EF4444" stroke-width="2"/>
-                <circle cx="214" cy="70" r="8" fill="#EF4444"/>
+                <rect class="anim-annot" x="212" y="68" width="52" height="36" rx="4" fill="none" stroke="#EF4444" stroke-width="2"/>
+                <circle class="anim-pulse" cx="214" cy="70" r="8" fill="#EF4444"/>
                 <text x="214" y="73.5" fill="#FFF" font-size="9" font-weight="700" text-anchor="middle">1</text>
-                <path d="M270 86 L306 86" stroke="#FACC15" stroke-width="2.4" stroke-linecap="round"/>
+                <path class="anim-annot" d="M270 86 L306 86" stroke="#FACC15" stroke-width="2.4" stroke-linecap="round"/>
                 <rect x="212" y="112" width="96" height="16" rx="4" fill="#1E293B"/>
                 <text x="260" y="123.5" fill="#86EFAC" font-size="9.5" text-anchor="middle">文字 / 马赛克 / 橡皮</text>
                 <text x="260" y="160" fill="#94A3B8" font-size="10.5" text-anchor="middle">支持纵/横向滚动拼接</text>
@@ -917,10 +1028,12 @@
                 <!-- Step 3 -->
                 <rect x="356" y="20" width="148" height="176" rx="10" fill="#131F38" stroke="#263656"/>
                 <text x="430" y="42" fill="#4ADE80" font-size="11.5" font-weight="700" text-anchor="middle">③ 贴图 / OCR / 二维码</text>
-                <rect x="374" y="58" width="112" height="78" rx="8" fill="#0F172A" stroke="#4ADE80" stroke-width="1.8"/>
-                <text x="430" y="84" fill="#E2E8F0" font-size="11" font-weight="600" text-anchor="middle">置顶悬浮贴图</text>
-                <text x="430" y="102" fill="#94A3B8" font-size="9.5" text-anchor="middle">滚轮缩放 · Ctrl+滚轮透明</text>
-                <text x="430" y="120" fill="#38BDF8" font-size="9.5" text-anchor="middle">右键快速关闭</text>
+                <g class="anim-float">
+                  <rect x="374" y="58" width="112" height="78" rx="8" fill="#0F172A" stroke="#4ADE80" stroke-width="1.8"/>
+                  <text x="430" y="84" fill="#E2E8F0" font-size="11" font-weight="600" text-anchor="middle">置顶悬浮贴图</text>
+                  <text x="430" y="102" fill="#94A3B8" font-size="9.5" text-anchor="middle">滚轮缩放 · Ctrl+滚轮透明</text>
+                  <text x="430" y="120" fill="#38BDF8" font-size="9.5" text-anchor="middle">右键快速关闭</text>
+                </g>
                 <text x="430" y="160" fill="#94A3B8" font-size="10.5" text-anchor="middle">离线 PP-OCRv4 识别</text>
                 <text x="430" y="176" fill="#94A3B8" font-size="10.5" text-anchor="middle">用完 30s 自动释放内存</text>
               </svg>
@@ -972,12 +1085,14 @@
                     <text x="354" y="33">4</text>
                     <text x="434" y="33">5 cm</text>
                   </g>
-                  <!-- Active Measure -->
-                  <line x1="250" y1="2" x2="250" y2="62" stroke="#FACC15" stroke-width="1.8"/>
-                  <rect x="258" y="37" width="76" height="20" rx="6" fill="#0B1324" stroke="#FACC15"/>
-                  <text x="296" y="51" fill="#FACC15" font-family="Consolas,monospace" font-size="11" font-weight="700" text-anchor="middle">2.70 cm</text>
+                  <!-- Active Measure (Animated Live Scan) -->
+                  <g class="anim-ruler-card">
+                    <line x1="250" y1="2" x2="250" y2="62" stroke="#FACC15" stroke-width="1.8"/>
+                    <rect x="258" y="37" width="76" height="20" rx="6" fill="#0B1324" stroke="#FACC15"/>
+                    <text id="cardRulerReadout" x="296" y="51" fill="#FACC15" font-family="Consolas,monospace" font-size="11" font-weight="700" text-anchor="middle">2.70 cm</text>
+                  </g>
                   <!-- Drag handle on right edge -->
-                  <rect x="458" y="18" width="6" height="28" rx="3" fill="#38BDF8"/>
+                  <rect class="anim-pulse" x="458" y="18" width="6" height="28" rx="3" fill="#38BDF8"/>
                 </g>
 
                 <!-- Callout Annotations -->
@@ -1025,32 +1140,40 @@
                 <rect x="18" y="12" width="484" height="6" rx="3" fill="#38BDF8" opacity="0.45"/>
                 <text x="260" y="34" fill="#38BDF8" font-size="11" font-weight="600" text-anchor="middle">按住 Ctrl 将鼠标移到屏幕顶部边缘（或 Ctrl+Alt+R）即可拉出</text>
 
-                <!-- Rope and Cards -->
+                <!-- Rope and Cards (Gentle Sway + Live Drag-to-Pin Demo) -->
                 <path d="M40 60 Q260 82 480 60" fill="none" stroke="#94A3B8" stroke-width="2.2"/>
-                <g transform="translate(54, 66) rotate(-3)">
-                  <rect x="38" y="-7" width="12" height="12" rx="3" fill="#CBD5E1"/>
-                  <rect width="88" height="62" rx="8" fill="#1E293B" stroke="#38BDF8"/>
-                  <text x="44" y="36" fill="#E2E8F0" font-size="11" font-weight="600" text-anchor="middle">截图卡片</text>
-                  <text x="44" y="52" fill="#38BDF8" font-size="9.5" text-anchor="middle">单击复制</text>
+                <g transform="translate(54, 66)">
+                  <g class="anim-sway">
+                    <rect x="38" y="-7" width="12" height="12" rx="3" fill="#CBD5E1"/>
+                    <rect width="88" height="62" rx="8" fill="#1E293B" stroke="#38BDF8"/>
+                    <text x="44" y="36" fill="#E2E8F0" font-size="11" font-weight="600" text-anchor="middle">截图卡片</text>
+                    <text x="44" y="52" fill="#38BDF8" font-size="9.5" text-anchor="middle">单击复制</text>
+                  </g>
                 </g>
-                <g transform="translate(172, 72) rotate(2)">
-                  <rect x="38" y="-7" width="12" height="12" rx="3" fill="#CBD5E1"/>
-                  <rect width="88" height="62" rx="8" fill="#FEF3C7" stroke="#F59E0B"/>
-                  <text x="44" y="32" fill="#78350F" font-size="11" font-weight="700" text-anchor="middle">彩色便利贴</text>
-                  <text x="44" y="49" fill="#92400E" font-size="9.5" text-anchor="middle">双击编辑</text>
+                <g transform="translate(172, 72)">
+                  <g class="anim-sway-delay">
+                    <rect x="38" y="-7" width="12" height="12" rx="3" fill="#CBD5E1"/>
+                    <rect width="88" height="62" rx="8" fill="#FEF3C7" stroke="#F59E0B"/>
+                    <text x="44" y="32" fill="#78350F" font-size="11" font-weight="700" text-anchor="middle">彩色便利贴</text>
+                    <text x="44" y="49" fill="#92400E" font-size="9.5" text-anchor="middle">双击编辑</text>
+                  </g>
                 </g>
-                <g transform="translate(290, 70) rotate(-1.5)">
-                  <rect x="38" y="-7" width="12" height="12" rx="3" fill="#CBD5E1"/>
-                  <rect width="88" height="62" rx="8" fill="#1E293B" stroke="#4ADE80"/>
-                  <text x="44" y="34" fill="#86EFAC" font-size="11" font-weight="600" text-anchor="middle">横向拖拽</text>
-                  <text x="44" y="50" fill="#94A3B8" font-size="9.5" text-anchor="middle">智能让位排序</text>
+                <g transform="translate(290, 70)">
+                  <g class="anim-sway">
+                    <rect x="38" y="-7" width="12" height="12" rx="3" fill="#CBD5E1"/>
+                    <rect width="88" height="62" rx="8" fill="#1E293B" stroke="#4ADE80"/>
+                    <text x="44" y="34" fill="#86EFAC" font-size="11" font-weight="600" text-anchor="middle">横向拖拽</text>
+                    <text x="44" y="50" fill="#94A3B8" font-size="9.5" text-anchor="middle">智能让位排序</text>
+                  </g>
                 </g>
-                <!-- Drag down arrow -->
-                <path d="M438 96 V154" stroke="#FACC15" stroke-width="2.2" stroke-dasharray="4 3"/>
+                <!-- Drag down arrow & animated card dropping into floating pin -->
+                <path class="anim-march" d="M438 96 V154" stroke="#FACC15" stroke-width="2.2" stroke-dasharray="4 3"/>
                 <polygon points="438,162 432,150 444,150" fill="#FACC15"/>
-                <rect x="394" y="64" width="88" height="32" rx="8" fill="#1E293B" stroke="#FACC15"/>
-                <text x="438" y="84" fill="#FACC15" font-size="10.5" font-weight="600" text-anchor="middle">向下拖出</text>
-                <rect x="382" y="168" width="112" height="34" rx="8" fill="#0F172A" stroke="#4ADE80" stroke-width="1.5"/>
+                <g class="anim-drag-pin">
+                  <rect x="394" y="64" width="88" height="32" rx="8" fill="#1E293B" stroke="#FACC15" stroke-width="1.4"/>
+                  <text x="438" y="84" fill="#FACC15" font-size="10.5" font-weight="600" text-anchor="middle">向下拖出</text>
+                </g>
+                <rect class="anim-pin-glow" x="382" y="168" width="112" height="34" rx="8" fill="#0F172A" stroke="#4ADE80" stroke-width="1.6"/>
                 <text x="438" y="189" fill="#4ADE80" font-size="11" font-weight="700" text-anchor="middle">直接变悬浮贴图</text>
 
                 <!-- Theme Dots -->
@@ -1098,12 +1221,16 @@
                 <text x="24" y="104" fill="#4ADE80" font-size="11.5" font-weight="700">形态 B · 精致仪表卡（60 秒趋势折线）</text>
                 <rect x="24" y="114" width="248" height="90" rx="12" fill="#131F38" stroke="#263656"/>
                 <path d="M38 176 L68 164 L98 170 L128 148 L158 156 L188 138 L218 146 L254 134" fill="none" stroke="#38BDF8" stroke-width="2.2"/>
+                <circle r="4" fill="#38BDF8" stroke="#FFFFFF" stroke-width="1.4">
+                  <animateMotion dur="3.2s" repeatCount="indefinite" path="M38 176 L68 164 L98 170 L128 148 L158 156 L188 138 L218 146 L254 134"/>
+                </circle>
                 <text x="38" y="134" fill="#E2E8F0" font-size="11" font-weight="600">NVML / ADL / DXGI / PDH</text>
                 <text x="38" y="194" fill="#94A3B8" font-size="10">滚轮调透明度 · 右键切鼠标穿透 / 截屏不入画</text>
 
                 <!-- Smart Idle Box -->
                 <rect x="288" y="114" width="208" height="90" rx="12" fill="#131F38" stroke="#22C55E" stroke-opacity="0.45"/>
-                <text x="392" y="138" fill="#4ADE80" font-size="12" font-weight="700" text-anchor="middle">智能懒加载与自动卸载</text>
+                <circle class="anim-pulse" cx="312" cy="134" r="4.5" fill="#4ADE80"/>
+                <text x="396" y="138" fill="#4ADE80" font-size="12" font-weight="700" text-anchor="middle">智能懒加载与自动卸载</text>
                 <text x="392" y="159" fill="#94A3B8" font-size="10.5" text-anchor="middle">隐藏悬浮窗与控制中心后</text>
                 <text x="392" y="176" fill="#94A3B8" font-size="10.5" text-anchor="middle">30 秒自动释放驱动与句柄</text>
                 <text x="392" y="194" fill="#38BDF8" font-size="10.5" font-weight="600" text-anchor="middle">后台 0 采样 · 0 唤醒</text>
@@ -1128,29 +1255,36 @@
             <div class="feature-svg-wrap">
               <svg viewBox="0 0 520 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="全局鼠标手势与按键回显图解">
                 <rect width="520" height="220" rx="10" fill="#0B1324"/>
-                <!-- Gesture -->
+                <!-- Gesture (Live Animated Drawing) -->
                 <rect x="18" y="20" width="154" height="180" rx="12" fill="#131F38" stroke="#263656"/>
                 <text x="95" y="42" fill="#38BDF8" font-size="11.5" font-weight="700" text-anchor="middle">按住右键画手势</text>
-                <path d="M56 70 V126 H128" fill="none" stroke="#38BDF8" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+                <path class="anim-gesture" d="M56 70 V126 H128" fill="none" stroke="#38BDF8" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
                 <circle cx="56" cy="70" r="4.5" fill="#FFF"/>
-                <polygon points="136,126 123,119 123,133" fill="#38BDF8"/>
-                <rect x="34" y="148" width="122" height="32" rx="8" fill="#0B1324" stroke="#38BDF8" stroke-opacity="0.5"/>
-                <text x="95" y="168" fill="#E2E8F0" font-size="11" text-anchor="middle">↓ → 关闭标签页</text>
+                <circle r="4" fill="#FACC15">
+                  <animateMotion dur="3.2s" repeatCount="indefinite" path="M56 70 V126 H128"/>
+                </circle>
+                <polygon class="anim-gesture-badge" points="136,126 123,119 123,133" fill="#38BDF8"/>
+                <g class="anim-gesture-badge">
+                  <rect x="34" y="148" width="122" height="32" rx="8" fill="#0B1324" stroke="#38BDF8" stroke-opacity="0.6"/>
+                  <text x="95" y="168" fill="#E2E8F0" font-size="11" text-anchor="middle">↓ → 关闭标签页</text>
+                </g>
 
-                <!-- KeyEcho -->
+                <!-- KeyEcho (Live Pop-Hold-Fade Cycle) -->
                 <rect x="184" y="20" width="154" height="180" rx="12" fill="#131F38" stroke="#263656"/>
                 <text x="261" y="42" fill="#FACC15" font-size="11.5" font-weight="700" text-anchor="middle">录屏演示按键回显</text>
-                <rect x="200" y="76" width="122" height="36" rx="10" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
-                <text x="261" y="99" fill="#FFFFFF" font-family="Consolas,monospace" font-size="13" font-weight="700" text-anchor="middle">Ctrl + C ×2</text>
+                <g class="anim-keyecho">
+                  <rect x="200" y="76" width="122" height="36" rx="10" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
+                  <text x="261" y="99" fill="#FFFFFF" font-family="Consolas,monospace" font-size="13" font-weight="700" text-anchor="middle">Ctrl + C ×2</text>
+                </g>
                 <text x="261" y="142" fill="#94A3B8" font-size="10.5" text-anchor="middle">连按自动合并计数</text>
                 <text x="261" y="160" fill="#94A3B8" font-size="10.5" text-anchor="middle">支持下中 / 左下 / 右下</text>
                 <text x="261" y="178" fill="#4ADE80" font-size="10.5" text-anchor="middle">静态停留期 0 重绘</text>
 
-                <!-- FindMouse -->
+                <!-- FindMouse (Live Ripple Spotlight) -->
                 <rect x="350" y="20" width="152" height="180" rx="12" fill="#131F38" stroke="#263656"/>
                 <text x="426" y="42" fill="#4ADE80" font-size="11.5" font-weight="700" text-anchor="middle">晃动鼠标聚光灯</text>
-                <circle cx="426" cy="108" r="40" fill="#38BDF8" fill-opacity="0.12" stroke="#38BDF8" stroke-width="2.2"/>
-                <circle cx="426" cy="108" r="22" fill="none" stroke="#FFFFFF" stroke-width="2"/>
+                <circle class="anim-spot-outer" cx="426" cy="108" r="40" fill="#38BDF8" fill-opacity="0.12" stroke="#38BDF8" stroke-width="2.2"/>
+                <circle class="anim-spot-inner" cx="426" cy="108" r="22" fill="none" stroke="#FFFFFF" stroke-width="2"/>
                 <path d="M426 94 V102 M426 114 V122 M412 108 H420 M432 108 H440" stroke="#FACC15" stroke-width="2" stroke-linecap="round"/>
                 <text x="426" y="174" fill="#94A3B8" font-size="10.5" text-anchor="middle">320×320 局部窗口跟随</text>
                 <text x="426" y="190" fill="#38BDF8" font-size="10" text-anchor="middle">仅占 ~0.8 MB 显存</text>
@@ -1189,7 +1323,7 @@
                 <text x="216" y="62.5" fill="#FACC15" font-size="9.5" text-anchor="middle">★ 置顶</text>
 
                 <!-- Cards inside history -->
-                <rect x="32" y="78" width="124" height="52" rx="8" fill="#0B1324" stroke="#38BDF8" stroke-opacity="0.5"/>
+                <rect class="anim-pulse" x="32" y="78" width="124" height="52" rx="8" fill="#0B1324" stroke="#38BDF8" stroke-opacity="0.65"/>
                 <text x="42" y="96" fill="#E2E8F0" font-size="10.5" font-weight="600">截图 · 1920×1080</text>
                 <text x="42" y="116" fill="#38BDF8" font-size="9.5">复制 · 贴图 · 上绳</text>
 
@@ -1203,7 +1337,7 @@
 
                 <!-- Right Side: Selection Toolbar + Lua + Remote Screen -->
                 <g transform="translate(320, 18)">
-                  <rect width="182" height="54" rx="10" fill="#131F38" stroke="#38BDF8" stroke-opacity="0.45"/>
+                  <rect class="anim-pulse" width="182" height="54" rx="10" fill="#131F38" stroke="#38BDF8" stroke-opacity="0.55"/>
                   <text x="14" y="22" fill="#38BDF8" font-size="11" font-weight="700">划词快捷条 Ctrl+Alt+S</text>
                   <text x="14" y="40" fill="#94A3B8" font-size="10">复制 · 搜索 · 二维码 · Base64</text>
 
@@ -1212,6 +1346,7 @@
                   <text x="14" y="105" fill="#94A3B8" font-size="10">内置自动化脚本，禁用危险系统调用</text>
 
                   <rect y="130" width="182" height="54" rx="10" fill="#131F38" stroke="#4ADE80" stroke-opacity="0.45"/>
+                  <circle class="anim-pulse" cx="166" cy="148" r="4" fill="#4ADE80"/>
                   <text x="14" y="152" fill="#4ADE80" font-size="11" font-weight="700">局域网远程屏幕预览</text>
                   <text x="14" y="170" fill="#94A3B8" font-size="10">原地 2× 降采样压缩 · 静态帧降频</text>
                 </g>
@@ -1344,6 +1479,28 @@
         root.setAttribute("data-theme", next);
         try { localStorage.setItem("aitiy_poster_theme", next); } catch (e) {}
       });
+
+      // Sync real-time cm readout text with the animated ruler hairlines
+      if (!window.matchMedia || !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        var heroTxt = document.getElementById("heroRulerReadout");
+        var cardTxt = document.getElementById("cardRulerReadout");
+        var t0 = performance.now();
+        function tickRuler(now) {
+          var elapsed = (now - t0) / 1000;
+          if (heroTxt) {
+            var p1 = 0.5 - 0.5 * Math.cos((elapsed / 5.2) * Math.PI * 2);
+            var cm1 = 3.15 + p1 * 4.38;
+            heroTxt.textContent = cm1.toFixed(2) + " cm";
+          }
+          if (cardTxt) {
+            var p2 = 0.5 - 0.5 * Math.cos((elapsed / 4.6) * Math.PI * 2);
+            var cm2 = 1.14 + p2 * 2.88;
+            cardTxt.textContent = cm2.toFixed(2) + " cm";
+          }
+          requestAnimationFrame(tickRuler);
+        }
+        requestAnimationFrame(tickRuler);
+      }
     })();
   </script>
 </body>
