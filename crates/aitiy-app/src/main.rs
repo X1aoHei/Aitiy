@@ -35,9 +35,9 @@ use aitiy_platform_win32::{
     add_clipboard_listener, clipboard_sequence_number, copy_bgra_to_clipboard,
     download_ppocr_models, enumerate_visible_windows, evict_ppocr_if_idle, focus_window_at_point,
     format_gb_pair, format_net_speed, get_clipboard_bgra, get_clipboard_text, is_autostart_enabled,
-    recognize_with_mode, remove_clipboard_listener, replay_right_click_at, set_autostart_enabled,
-    set_clipboard_text, shell_open, show_tray_context_menu, trim_process_working_set,
-    DedicatedHookThread, HardwareSnapshot, HookInputMessage, HookSharedFlags,
+    pick_folder_dialog, recognize_with_mode, remove_clipboard_listener, replay_right_click_at,
+    set_autostart_enabled, set_clipboard_text, shell_open, show_tray_context_menu,
+    trim_process_working_set, DedicatedHookThread, HardwareSnapshot, HookInputMessage, HookSharedFlags,
     ReusableScreenCapture, SingleInstanceGuard, SystemMonitorSampler, TrayCommand,
     Win32ActionExecutor, Win32ScreenCapture, Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY,
     WM_CLIPBOARDUPDATE,
@@ -172,6 +172,7 @@ enum BgCompletion {
         ready: bool,
         toast: String,
     },
+    DataDirSize(u64),
 }
 
 fn post_app_msg(settings_hwnd: HWND, msg: u32) {
@@ -2664,6 +2665,7 @@ struct SettingsWindowDelegate {
     last_caret_phase: bool,
     caret_timer_armed: bool,
     last_title_mon_summary: String,
+    data_dir_size_bytes: Option<u64>,
     idle_trimmed: bool,
     last_hover_sig: u64,
     cached_history_key: Option<(u64, u64, HistoryCategory, bool)>,
@@ -2726,6 +2728,7 @@ impl SettingsWindowDelegate {
             last_caret_phase: false,
             caret_timer_armed: false,
             last_title_mon_summary: String::new(),
+            data_dir_size_bytes: None,
             idle_trimmed: false,
             last_hover_sig: 0,
             cached_history_key: None,
@@ -2896,11 +2899,24 @@ impl SettingsWindowDelegate {
         ];
         let btn_ocr_model = Rect::new(dx + dw - 14.0 - 96.0, 374.0, 96.0, 26.0);
 
-        let tool_h = 54.0;
-        let tool_gap = 12.0;
-        let btn_test_find = Rect::new(dx, 458.0, dw, tool_h);
-        let btn_remote_host = Rect::new(dx, 458.0 + tool_h + tool_gap, dw, tool_h);
-        let btn_lua_demo = Rect::new(dx, 458.0 + (tool_h + tool_gap) * 2.0, dw, tool_h);
+        let tool_h = 48.0;
+        let tool_gap = 10.0;
+        let btn_test_find = Rect::new(dx, 448.0, dw, tool_h);
+        let btn_remote_host = Rect::new(dx, 448.0 + tool_h + tool_gap, dw, tool_h);
+        let btn_lua_demo = Rect::new(dx, 448.0 + (tool_h + tool_gap) * 2.0, dw, tool_h);
+
+        // Section 4: Compact single-row Data Storage Directory card (click path = open; 2 icon buttons = pick / reset)
+        let data_dir_card = Rect::new(dx, 648.0, dw, 48.0);
+        let icon_sz = 28.0;
+        let icon_y = data_dir_card.y + (data_dir_card.height - icon_sz) * 0.5;
+        let btn_dir_reset = Rect::new(data_dir_card.right() - 10.0 - icon_sz, icon_y, icon_sz, icon_sz);
+        let btn_dir_pick = Rect::new(btn_dir_reset.x - 6.0 - icon_sz, icon_y, icon_sz, icon_sz);
+        let btn_dir_open = Rect::new(
+            data_dir_card.x + 8.0,
+            data_dir_card.y + 6.0,
+            (btn_dir_pick.x - data_dir_card.x - 16.0).max(60.0),
+            data_dir_card.height - 12.0,
+        );
 
         let tab_gestures = Rect::new(right_card.x + 20.0, right_card.y + 14.0, 62.0, 30.0);
         let tab_rack = Rect::new(tab_gestures.right() + 4.0, right_card.y + 14.0, 84.0, 30.0);
@@ -2938,6 +2954,10 @@ impl SettingsWindowDelegate {
             btn_test_find,
             btn_remote_host,
             btn_lua_demo,
+            data_dir_card,
+            btn_dir_pick,
+            btn_dir_open,
+            btn_dir_reset,
             tab_gestures,
             tab_history,
             tab_rack,
@@ -2965,6 +2985,69 @@ impl SettingsWindowDelegate {
                 }
             }
         }
+    }
+
+    /// Migrates existing `history`, `clipboard`, and `rack` data to `new_dir` (or default when `None`),
+    /// saves `config.json`, and hot-reloads all in-memory stores without restarting.
+    fn apply_data_dir_change(&mut self, hwnd: HWND, new_dir: Option<PathBuf>) {
+        let old_root = self.shared.borrow().config.resolved_data_dir();
+        let target_root = new_dir
+            .clone()
+            .unwrap_or_else(AppConfig::default_data_dir);
+        if old_root == target_root {
+            show_toast(&self.shared, hwnd, "当前已是该存储目录");
+            return;
+        }
+        if let Err(e) = std::fs::create_dir_all(&target_root) {
+            show_toast(&self.shared, hwnd, format!("无法创建目录: {e}"));
+            return;
+        }
+        let mut copied = 0usize;
+        for sub in ["history", "clipboard", "rack"] {
+            copied += migrate_data_subdir(&old_root.join(sub), &target_root.join(sub));
+        }
+
+        let rack_win_opt = {
+            let mut s = self.shared.borrow_mut();
+            s.config.data_dir = new_dir.map(|p| p.to_string_lossy().into_owned());
+            s.save_config();
+            s.history = HistoryStore::load_or_new(s.config.history_dir());
+            s.clipboard_history = ClipboardHistoryStore::load_or_new(s.config.clipboard_dir());
+            let new_rack_dir = s.config.rack_dir();
+            s.rack_ctrl.borrow_mut().store = RackStore::load_or_new(new_rack_dir);
+            s.rack_win.clone()
+        };
+        self.cached_history_key = None;
+        self.cached_history_items.clear();
+        self.history_page = 0;
+        if let Some(rw) = rack_win_opt {
+            rw.invalidate();
+        }
+        let msg = if copied > 0 {
+            format!("存储目录已切换并迁移 {copied} 个文件: {}", target_root.display())
+        } else {
+            format!("存储目录已切换至: {}", target_root.display())
+        };
+        show_toast(&self.shared, hwnd, msg);
+        self.refresh_data_dir_size(hwnd);
+    }
+
+    /// Computes total disk usage of `history`, `clipboard`, and `rack` in a background thread
+    /// so opening the settings drawer never blocks the UI thread on NTFS metadata walks.
+    fn refresh_data_dir_size(&mut self, hwnd: HWND) {
+        self.data_dir_size_bytes = None;
+        let (root, tx) = {
+            let s = self.shared.borrow();
+            (s.config.resolved_data_dir(), s.bg_tx.clone())
+        };
+        let hwnd_raw = hwnd.0 as isize;
+        thread::spawn(move || {
+            let mut total = 0u64;
+            for sub in ["history", "clipboard", "rack"] {
+                total = total.saturating_add(dir_total_bytes(&root.join(sub)));
+            }
+            send_bg_completion(&tx, hwnd_raw, BgCompletion::DataDirSize(total));
+        });
     }
 
     /// Restores and brings the Control Center window to foreground while re-arming
@@ -3273,6 +3356,141 @@ fn format_title_mon_pill(sn: &HardwareSnapshot) -> String {
     )
 }
 
+/// Draws a crisp Direct2D vector folder icon (`with_plus = true` adds a small `+` badge for changing folder).
+fn paint_folder_vector_icon(canvas: &mut D2DCanvas<'_>, r: Rect, color: Color, with_plus: bool) {
+    let x = r.x;
+    let y = r.y;
+    let w = r.width;
+    let h = r.height;
+    // Folder body
+    let body = Rect::new(x + 1.5, y + h * 0.28, w - 3.0, h * 0.56);
+    canvas.stroke_rounded_rect(body, CornerRadius::uniform(2.2), color, 1.4);
+    // Folder top tab
+    canvas.draw_line(
+        Point::new(x + 2.0, y + h * 0.28),
+        Point::new(x + 3.2, y + h * 0.16),
+        color,
+        1.4,
+    );
+    canvas.draw_line(
+        Point::new(x + 3.2, y + h * 0.16),
+        Point::new(x + w * 0.44, y + h * 0.16),
+        color,
+        1.4,
+    );
+    canvas.draw_line(
+        Point::new(x + w * 0.44, y + h * 0.16),
+        Point::new(x + w * 0.54, y + h * 0.28),
+        color,
+        1.4,
+    );
+    if with_plus {
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.56;
+        let arm = 2.6;
+        canvas.draw_line(Point::new(cx - arm, cy), Point::new(cx + arm, cy), color, 1.4);
+        canvas.draw_line(Point::new(cx, cy - arm), Point::new(cx, cy + arm), color, 1.4);
+    }
+}
+
+/// Draws a crisp Direct2D vector circular reset arrow (`↺`).
+fn paint_reset_vector_icon(canvas: &mut D2DCanvas<'_>, r: Rect, color: Color) {
+    let cx = r.x + r.width * 0.5;
+    let cy = r.y + r.height * 0.5;
+    let rad = (r.width.min(r.height) * 0.36).max(3.5);
+    // Open counter-clockwise arc approximated by 10 smooth segments
+    let mut pts = Vec::with_capacity(11);
+    for i in 0..=10 {
+        let t = i as f32 / 10.0;
+        let ang = -2.35 + t * 4.85;
+        pts.push(Point::new(cx + rad * ang.cos(), cy + rad * ang.sin()));
+    }
+    canvas.draw_polyline(&pts, color, 1.45);
+    // Arrowhead at the start of the arc
+    let tip = pts[0];
+    canvas.draw_line(tip, Point::new(tip.x + 3.6, tip.y - 0.6), color, 1.45);
+    canvas.draw_line(tip, Point::new(tip.x + 0.6, tip.y + 3.6), color, 1.45);
+}
+
+/// Recursively sums file sizes under `dir` (best-effort, skips unreadable entries).
+fn dir_total_bytes(dir: &std::path::Path) -> u64 {
+    let mut sum = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            sum = sum.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            sum = sum.saturating_add(dir_total_bytes(&entry.path()));
+        }
+    }
+    sum
+}
+
+/// Formats a byte count into a compact human-readable storage size label.
+fn format_storage_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Copies files from `src` to `dst` without clobbering existing files in `dst`.
+fn migrate_data_subdir(src: &std::path::Path, dst: &std::path::Path) -> usize {
+    if !src.is_dir() {
+        return 0;
+    }
+    if std::fs::create_dir_all(dst).is_err() {
+        return 0;
+    }
+    let mut copied = 0usize;
+    if let Ok(entries) = std::fs::read_dir(src) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let target = dst.join(entry.file_name());
+            if !target.exists() && std::fs::copy(&path, &target).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    copied
+}
+
+/// Truncates a long filesystem path in the middle safely on UTF-8 char boundaries.
+fn truncate_middle_path(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 10 {
+        return s.to_string();
+    }
+    let head = max_chars / 2 - 2;
+    let tail = max_chars - head - 3;
+    let mut out = String::with_capacity(s.len());
+    for &c in &chars[..head] {
+        out.push(c);
+    }
+    out.push_str("...");
+    for &c in &chars[chars.len() - tail..] {
+        out.push(c);
+    }
+    out
+}
+
 struct SettingsRects {
     titlebar: Rect,
     title_repo_pill: Rect,
@@ -3303,6 +3521,10 @@ struct SettingsRects {
     btn_test_find: Rect,
     btn_remote_host: Rect,
     btn_lua_demo: Rect,
+    data_dir_card: Rect,
+    btn_dir_pick: Rect,
+    btn_dir_open: Rect,
+    btn_dir_reset: Rect,
     tab_gestures: Rect,
     tab_history: Rect,
     tab_rack: Rect,
@@ -4224,7 +4446,7 @@ impl WindowDelegate for SettingsWindowDelegate {
             // Section 3: Extended Tools
             canvas.draw_text(
                 "扩展工具",
-                Rect::new(dx, 432.0, dw, 18.0),
+                Rect::new(dx, 424.0, dw, 18.0),
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 11.6,
@@ -4236,6 +4458,145 @@ impl WindowDelegate for SettingsWindowDelegate {
             self.btn_test_find.paint_at(canvas, r.btn_test_find);
             self.btn_remote_host.paint_at(canvas, r.btn_remote_host);
             self.btn_lua_demo.paint_at(canvas, r.btn_lua_demo);
+
+            // Section 4: Data Storage Directory (compact 1-row icon card)
+            let open_hov = self.cursor_pos.is_some_and(|p| r.btn_dir_open.contains(p));
+            let pick_hov = self.cursor_pos.is_some_and(|p| r.btn_dir_pick.contains(p));
+            let reset_hov = self.cursor_pos.is_some_and(|p| r.btn_dir_reset.contains(p));
+            let is_custom_dir = state
+                .config
+                .data_dir
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+            let header_hint = if pick_hov {
+                "更改存储目录（自动迁移）"
+            } else if reset_hov && is_custom_dir {
+                "恢复默认存储目录"
+            } else if open_hov {
+                "点击路径打开所在目录"
+            } else {
+                "数据存储目录"
+            };
+            canvas.draw_text(
+                header_hint,
+                Rect::new(dx, 626.0, dw - 118.0, 18.0),
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 11.6,
+                    weight: FontWeight::Regular,
+                    color: if open_hov || pick_hov || (reset_hov && is_custom_dir) {
+                        if dark {
+                            Color::from_hex(0x7DD3FC)
+                        } else {
+                            Color::from_hex(0x5B788C)
+                        }
+                    } else {
+                        text_muted
+                    },
+                    ..Default::default()
+                },
+            );
+            let size_label = match self.data_dir_size_bytes {
+                Some(bytes) => format!("已占用 {}", format_storage_size(bytes)),
+                None => "计算中...".into(),
+            };
+            canvas.draw_text(
+                &size_label,
+                Rect::new(dx + dw - 118.0, 626.0, 118.0, 18.0),
+                &TextStyle {
+                    font_family: "Consolas".into(),
+                    font_size: 10.8,
+                    weight: FontWeight::SemiBold,
+                    color: if dark {
+                        Color::from_hex(0x7DD3FC)
+                    } else {
+                        Color::from_hex(0x5B788C)
+                    },
+                    align: TextAlign::Trailing,
+                    ..Default::default()
+                },
+            );
+            canvas.fill_rounded_rect(r.data_dir_card, CornerRadius::uniform(12.0), row_bg);
+            canvas.stroke_rounded_rect(r.data_dir_card, CornerRadius::uniform(12.0), border, 1.0);
+
+            // Clickable path area (left): subtle hover highlight + folder glyph + truncated path
+            if open_hov {
+                canvas.fill_rounded_rect(
+                    r.btn_dir_open,
+                    CornerRadius::uniform(8.0),
+                    border.with_alpha(0.32),
+                );
+            }
+            let morandi_fg = if dark {
+                Color::from_hex(0x7DD3FC)
+            } else {
+                Color::from_hex(0x5B788C)
+            };
+            paint_folder_vector_icon(
+                canvas,
+                Rect::new(r.btn_dir_open.x + 6.0, r.btn_dir_open.y + 9.0, 18.0, 18.0),
+                if open_hov { morandi_fg } else { text_muted },
+                false,
+            );
+            let cur_dir_str = state.config.resolved_data_dir().to_string_lossy().into_owned();
+            let dir_display = truncate_middle_path(&cur_dir_str, 30);
+            canvas.draw_text(
+                &dir_display,
+                Rect::new(
+                    r.btn_dir_open.x + 28.0,
+                    r.btn_dir_open.y,
+                    (r.btn_dir_open.width - 32.0).max(20.0),
+                    r.btn_dir_open.height,
+                ),
+                &TextStyle {
+                    font_family: "Consolas".into(),
+                    font_size: 11.2,
+                    weight: FontWeight::Regular,
+                    color: if open_hov { morandi_fg } else { text_primary },
+                    ..Default::default()
+                },
+            );
+
+            // Icon button 1: Change directory (Morandi slate-blue fill + crisp white folder-switch icon)
+            let pick_bg = if pick_hov {
+                Color::from_hex(0x5B788C)
+            } else if dark {
+                Color::from_hex(0x4A6B82)
+            } else {
+                Color::from_hex(0x6E8CA0)
+            };
+            canvas.fill_rounded_rect(r.btn_dir_pick, CornerRadius::uniform(7.5), pick_bg);
+            canvas.stroke_rounded_rect(
+                r.btn_dir_pick,
+                CornerRadius::uniform(7.5),
+                Color::from_hex(0x6E95B0).with_alpha(0.55),
+                0.9,
+            );
+            paint_folder_vector_icon(
+                canvas,
+                Rect::new(r.btn_dir_pick.x + 5.0, r.btn_dir_pick.y + 5.0, 18.0, 18.0),
+                Color::WHITE,
+                true,
+            );
+
+            // Icon button 2: Reset to default (subtle outline + vector reset arrow)
+            let reset_bg = if reset_hov && is_custom_dir {
+                border.with_alpha(0.55)
+            } else {
+                card_bg
+            };
+            canvas.fill_rounded_rect(r.btn_dir_reset, CornerRadius::uniform(7.5), reset_bg);
+            canvas.stroke_rounded_rect(r.btn_dir_reset, CornerRadius::uniform(7.5), border, 0.9);
+            paint_reset_vector_icon(
+                canvas,
+                Rect::new(r.btn_dir_reset.x + 6.0, r.btn_dir_reset.y + 6.0, 16.0, 16.0),
+                if is_custom_dir {
+                    text_primary
+                } else {
+                    text_muted.with_alpha(0.42)
+                },
+            );
         }
     }
 
@@ -4402,6 +4763,9 @@ impl WindowDelegate for SettingsWindowDelegate {
                         || r.btn_test_find.contains(p)
                         || r.btn_remote_host.contains(p)
                         || r.btn_lua_demo.contains(p)
+                        || r.btn_dir_pick.contains(p)
+                        || r.btn_dir_open.contains(p)
+                        || r.btn_dir_reset.contains(p)
                 };
                 if matches!(m.kind, MouseEventKind::Move) {
                     let prev = self.cursor_pos;
@@ -4569,6 +4933,50 @@ impl WindowDelegate for SettingsWindowDelegate {
                                     },
                                 );
                             });
+                        }
+                        return EventResponse::HANDLED;
+                    }
+                    if r.btn_dir_pick.contains(m.position) {
+                        let hwnd = *self.self_hwnd.borrow();
+                        let cur_dir = self.shared.borrow().config.resolved_data_dir();
+                        let prev_busy = self
+                            .shared
+                            .borrow()
+                            .hook_flags
+                            .overlay_busy
+                            .swap(true, Ordering::AcqRel);
+                        let picked = pick_folder_dialog(
+                            hwnd,
+                            "选择 Bean-RS 数据存储目录",
+                            Some(&cur_dir),
+                        );
+                        self.shared
+                            .borrow()
+                            .hook_flags
+                            .overlay_busy
+                            .store(prev_busy, Ordering::Release);
+                        if let Some(dir) = picked {
+                            self.apply_data_dir_change(hwnd, Some(dir));
+                        }
+                        return EventResponse::HANDLED;
+                    }
+                    if r.btn_dir_open.contains(m.position) {
+                        let cur_dir = self.shared.borrow().config.resolved_data_dir();
+                        let _ = std::fs::create_dir_all(&cur_dir);
+                        shell_open(&cur_dir.to_string_lossy());
+                        return EventResponse::HANDLED;
+                    }
+                    if r.btn_dir_reset.contains(m.position) {
+                        let is_custom = self
+                            .shared
+                            .borrow()
+                            .config
+                            .data_dir
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if is_custom {
+                            let hwnd = *self.self_hwnd.borrow();
+                            self.apply_data_dir_change(hwnd, None);
                         }
                         return EventResponse::HANDLED;
                     }
@@ -4957,6 +5365,8 @@ impl WindowDelegate for SettingsWindowDelegate {
             if let MouseEventKind::Down(MouseButton::Left) = m.kind {
                 if r.btn_drawer_toggle.contains(m.position) {
                     self.drawer_open = true;
+                    let hwnd = *self.self_hwnd.borrow();
+                    self.refresh_data_dir_size(hwnd);
                     return EventResponse::HANDLED;
                 }
                 if r.title_repo_pill.contains(m.position) {
@@ -5879,6 +6289,12 @@ impl WindowDelegate for SettingsWindowDelegate {
                         show_toast(&self.shared, hwnd, toast);
                         need_repaint = true;
                     }
+                    BgCompletion::DataDirSize(bytes) => {
+                        self.data_dir_size_bytes = Some(bytes);
+                        if self.drawer_open {
+                            need_repaint = true;
+                        }
+                    }
                 }
             }
             if need_repaint {
@@ -6183,7 +6599,9 @@ fn main() {
     let (hook_tx, hook_rx) = mpsc::channel::<HookInputMessage>();
     let (bg_tx, bg_rx) = mpsc::channel::<BgCompletion>();
 
-    let rack_store = RackStore::load_or_new(RackStore::default_dir());
+    let rack_store = RackStore::load_or_new(config.rack_dir());
+    let history_store = HistoryStore::load_or_new(config.history_dir());
+    let clipboard_store = ClipboardHistoryStore::load_or_new(config.clipboard_dir());
     let rack_ctrl = Rc::new(RefCell::new(RackController::new(
         rack_store,
         config.rack.clone(),
@@ -6229,8 +6647,8 @@ fn main() {
         pins: Vec::new(),
         closed_pin_ids: Vec::new(),
         next_pin_id: 1,
-        history: HistoryStore::load_or_new(HistoryStore::default_dir()),
-        clipboard_history: ClipboardHistoryStore::load_or_new(ClipboardHistoryStore::default_dir()),
+        history: history_store,
+        clipboard_history: clipboard_store,
         last_clip_seq: clipboard_sequence_number(),
         rack_ctrl: Rc::clone(&rack_ctrl),
         rack_win: None,

@@ -64,7 +64,7 @@ pub use ocr_onnx::{
 #[cfg(windows)]
 pub use ocr_winrt::Win32OcrEngine;
 #[cfg(windows)]
-pub use shell::shell_open;
+pub use shell::{pick_folder_dialog, shell_open};
 #[cfg(windows)]
 pub use sys_monitor::{
     format_gb_pair, format_net_speed, HardwareSnapshot, SystemMonitorSampler,

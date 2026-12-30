@@ -609,6 +609,10 @@ pub struct AppConfig {
     pub monitor: MonitorConfig,
     #[serde(default)]
     pub ruler: RulerConfig,
+    /// Optional custom root directory for `history`, `clipboard`, and `rack` data.
+    /// When `None` or blank, defaults to `%APPDATA%\Aitiy-RS`.
+    #[serde(default)]
+    pub data_dir: Option<String>,
     pub excluded_processes: Vec<String>,
     pub gesture: GestureConfig,
 }
@@ -663,6 +667,7 @@ impl Default for AppConfig {
             rack: RackConfig::default(),
             monitor: MonitorConfig::default(),
             ruler: RulerConfig::default(),
+            data_dir: None,
             excluded_processes: vec![
                 "cs2.exe".into(),
                 "VALORANT-Win64-Shipping.exe".into(),
@@ -674,12 +679,38 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn default_path() -> PathBuf {
+    pub fn default_data_dir() -> PathBuf {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            PathBuf::from(appdata).join("Aitiy-RS").join("config.json")
+            PathBuf::from(appdata).join("Aitiy-RS")
         } else {
-            PathBuf::from("config.json")
+            PathBuf::from("Aitiy-RS")
         }
+    }
+
+    pub fn default_path() -> PathBuf {
+        Self::default_data_dir().join("config.json")
+    }
+
+    /// Returns the active root data directory (`data_dir` if configured, otherwise `%APPDATA%\Aitiy-RS`).
+    pub fn resolved_data_dir(&self) -> PathBuf {
+        self.data_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(Self::default_data_dir)
+    }
+
+    pub fn history_dir(&self) -> PathBuf {
+        self.resolved_data_dir().join("history")
+    }
+
+    pub fn clipboard_dir(&self) -> PathBuf {
+        self.resolved_data_dir().join("clipboard")
+    }
+
+    pub fn rack_dir(&self) -> PathBuf {
+        self.resolved_data_dir().join("rack")
     }
 
     pub fn load_or_default(path: &Path) -> Self {
