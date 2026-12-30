@@ -3753,12 +3753,14 @@ impl WindowDelegate for SettingsWindowDelegate {
         for (rect, label, active) in tab_items {
             let hovered = self.cursor_pos.is_some_and(|p| rect.contains(p));
             if active {
-                let fill = if dark {
-                    Color::from_hex(0x0284C7)
+                // Soft Morandi dusty slate-blue active pill (avoids harsh pure black in light mode)
+                let (fill, stroke) = if dark {
+                    (Color::from_hex(0x4A6B82), Color::from_hex(0x6E95B0).with_alpha(0.55))
                 } else {
-                    Color::from_hex(0x111827)
+                    (Color::from_hex(0x6E8CA0), Color::from_hex(0x5B788C).with_alpha(0.45))
                 };
                 canvas.fill_rounded_rect(rect, CornerRadius::uniform(7.5), fill);
+                canvas.stroke_rounded_rect(rect, CornerRadius::uniform(7.5), stroke, 0.9);
             } else if hovered {
                 canvas.fill_rounded_rect(
                     rect,
@@ -3772,7 +3774,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 12.0,
-                    weight: FontWeight::Regular,
+                    weight: if active {
+                        FontWeight::SemiBold
+                    } else {
+                        FontWeight::Regular
+                    },
                     color: if active { Color::WHITE } else { text_primary },
                     align: TextAlign::Center,
                     ..Default::default()
