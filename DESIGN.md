@@ -108,8 +108,9 @@ Pills with height `h` use `h * 0.5` (full capsule).
 
 ## Layout
 
-- Control Center default window: `1120 × 720` DIP (left sidebar `276` DIP + `18` DIP gutter + right workspace).
-- Settings Slide-Over Drawer: `388` DIP wide, anchored to the right edge with a translucent scrim.
+- Control Center default window: `1120 × 720` DIP desktop App Shell — full-height `244` DIP Left Navigation Rail (brand, single Morandi Primary CTA, 5-item vertical navigation, 4 compact single-line service toggles, bottom drawer/theme/quit footer) + clean Right Workspace Canvas (`54` DIP workspace header + content area + `28` DIP quiet bottom status bar), separated by 1px hairlines without nested floating cards.
+- Settings Slide-Over Drawer: `388` DIP wide, anchored to the right edge with a `180ms` cubic ease-out slide and translucent scrim.
+- Download landing page (`web/index.html`): shares the exact Morandi Slate light/dark token palette, editorial left-aligned hero, 1px framed interactive SVG demos, zero neon glows or tracked-caps eyebrows.
 - Floating overlays (Screenshot, Pin, Rack, Hardware Monitor, Screen Ruler) are independent topmost DirectComposition windows and maintain their own domain-specific surface palettes.
 
 ## Prohibited in this project

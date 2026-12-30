@@ -2830,52 +2830,67 @@ impl SettingsWindowDelegate {
     }
 
     fn layout_rects(&self, size: Size) -> SettingsRects {
-        let pad = 20.0;
         let titlebar = Rect::new(0.0, 0.0, size.width, 54.0);
         // Every titlebar control shares the exact vertical centerline y = 27.0
         let btn_close = Rect::new(size.width - 48.0, 13.0, 32.0, 28.0);
         let btn_min = Rect::new(size.width - 86.0, 13.0, 32.0, 28.0);
-        let title_mon_pill = Rect::new(btn_min.x - 320.0, 15.0, 304.0, 24.0);
+        let title_mon_pill = Rect::new(btn_min.x - 318.0, 15.0, 304.0, 24.0);
 
-        // Slimmed-down left sidebar (276px) + spacious right workspace (786px)
-        let left_card = Rect::new(pad, 62.0, 276.0, (size.height - 82.0).max(520.0));
+        // Unified Desktop App Shell: 244 DIP Left Navigation Rail + Clean Right Workspace Canvas
+        let sidebar_w = 244.0;
+        let left_card = Rect::new(1.0, 1.0, sidebar_w, (size.height - 2.0).max(560.0));
         let right_card = Rect::new(
-            left_card.right() + 18.0,
-            62.0,
-            (size.width - left_card.right() - 18.0 - pad).max(240.0),
-            (size.height - 82.0).max(520.0),
+            left_card.right(),
+            0.0,
+            (size.width - left_card.right() - 1.0).max(320.0),
+            (size.height - 28.0).max(540.0),
         );
 
-        let inner_pad = 20.0;
+        let inner_pad = 18.0;
         let btn_x = left_card.x + inner_pad;
         let btn_w = left_card.width - inner_pad * 2.0;
 
-        // 4 core service toggle rows (52px tall, 4px gap) — airy & uncrowded
-        let sw_x = left_card.right() - inner_pad - 42.0;
-        let row_h = 52.0;
-        let row_step = 56.0;
-        let row_y0 = left_card.y + 48.0;
+        // Single unmistakable Primary Hero CTA at the top of the rail
+        let btn_screenshot = Rect::new(btn_x, 56.0, btn_w, 42.0);
+
+        // Vertical 5-item Primary Navigation Rail (replaces cramped top horizontal segmented bar)
+        let nav_x = left_card.x + 12.0;
+        let nav_w = left_card.width - 24.0;
+        let nav_h = 36.0;
+        let nav_step = 40.0;
+        let nav_y0 = 136.0;
+        let tab_gestures = Rect::new(nav_x, nav_y0, nav_w, nav_h);
+        let tab_rack = Rect::new(nav_x, nav_y0 + nav_step, nav_w, nav_h);
+        let tab_monitor = Rect::new(nav_x, nav_y0 + nav_step * 2.0, nav_w, nav_h);
+        let tab_ruler = Rect::new(nav_x, nav_y0 + nav_step * 3.0, nav_w, nav_h);
+        let tab_history = Rect::new(nav_x, nav_y0 + nav_step * 4.0, nav_w, nav_h);
+
+        // 4 compact single-line core service toggle rows (36px tall, 4px gap) — zero redundant subtitles
+        let sw_w = 38.0;
+        let sw_h = 20.0;
+        let sw_x = left_card.right() - inner_pad - sw_w;
+        let row_h = 36.0;
+        let row_step = 40.0;
+        let row_y0 = 382.0;
         let sw_rows = [
-            Rect::new(left_card.x + 10.0, row_y0, left_card.width - 20.0, row_h),
-            Rect::new(left_card.x + 10.0, row_y0 + row_step, left_card.width - 20.0, row_h),
-            Rect::new(left_card.x + 10.0, row_y0 + row_step * 2.0, left_card.width - 20.0, row_h),
-            Rect::new(left_card.x + 10.0, row_y0 + row_step * 3.0, left_card.width - 20.0, row_h),
+            Rect::new(nav_x, row_y0, nav_w, row_h),
+            Rect::new(nav_x, row_y0 + row_step, nav_w, row_h),
+            Rect::new(nav_x, row_y0 + row_step * 2.0, nav_w, row_h),
+            Rect::new(nav_x, row_y0 + row_step * 3.0, nav_w, row_h),
         ];
-        let sw_gesture = Rect::new(sw_x, sw_rows[0].y + 15.0, 42.0, 22.0);
-        let sw_keyecho = Rect::new(sw_x, sw_rows[1].y + 15.0, 42.0, 22.0);
-        let sw_findmouse = Rect::new(sw_x, sw_rows[2].y + 15.0, 42.0, 22.0);
-        let sw_paused = Rect::new(sw_x, sw_rows[3].y + 15.0, 42.0, 22.0);
+        let sw_gesture = Rect::new(sw_x, sw_rows[0].y + 8.0, sw_w, sw_h);
+        let sw_keyecho = Rect::new(sw_x, sw_rows[1].y + 8.0, sw_w, sw_h);
+        let sw_findmouse = Rect::new(sw_x, sw_rows[2].y + 8.0, sw_w, sw_h);
+        let sw_paused = Rect::new(sw_x, sw_rows[3].y + 8.0, sw_w, sw_h);
 
-        // Single primary Hero CTA in left sidebar
-        let btn_screenshot = Rect::new(btn_x, left_card.y + 306.0, btn_w, 50.0);
-
-        // Bottom pinned controls: Drawer trigger + Theme/Quit footer
-        let bottom_row_h = 36.0;
-        let bottom_y = left_card.bottom() - bottom_row_h - 18.0;
-        let half_w = (btn_w - 12.0) * 0.5;
-        let btn_theme = Rect::new(btn_x, bottom_y, half_w, bottom_row_h);
-        let btn_quit = Rect::new(btn_x + half_w + 12.0, bottom_y, half_w, bottom_row_h);
-        let btn_drawer_toggle = Rect::new(btn_x, bottom_y - 14.0 - 48.0, btn_w, 48.0);
+        // Bottom pinned utility controls: Drawer trigger + Theme/Quit footer
+        let bottom_row_h = 34.0;
+        let bottom_y = left_card.bottom() - bottom_row_h - 16.0;
+        let quit_w = 68.0;
+        let theme_w = btn_w - quit_w - 8.0;
+        let btn_theme = Rect::new(btn_x, bottom_y, theme_w, bottom_row_h);
+        let btn_quit = Rect::new(btn_x + theme_w + 8.0, bottom_y, quit_w, bottom_row_h);
+        let btn_drawer_toggle = Rect::new(btn_x, bottom_y - 10.0 - 38.0, btn_w, 38.0);
 
         // Right-side Slide-Over Drawer for secondary preferences & extended tools (slides smoothly with drawer_progress)
         let drawer_w = 388.0;
@@ -2932,12 +2947,6 @@ impl SettingsWindowDelegate {
             (btn_dir_pick.x - data_dir_card.x - 16.0).max(60.0),
             data_dir_card.height - 12.0,
         );
-
-        let tab_gestures = Rect::new(right_card.x + 20.0, right_card.y + 14.0, 62.0, 30.0);
-        let tab_rack = Rect::new(tab_gestures.right() + 4.0, right_card.y + 14.0, 84.0, 30.0);
-        let tab_monitor = Rect::new(tab_rack.right() + 4.0, right_card.y + 14.0, 76.0, 30.0);
-        let tab_ruler = Rect::new(tab_monitor.right() + 4.0, right_card.y + 14.0, 76.0, 30.0);
-        let tab_history = Rect::new(tab_ruler.right() + 4.0, right_card.y + 14.0, 94.0, 30.0);
 
         SettingsRects {
             titlebar,
@@ -3616,11 +3625,47 @@ impl WindowDelegate for SettingsWindowDelegate {
         self.sw_paused.inactive_color = t.border_strong;
 
         let window_rect = Rect::new(1.0, 1.0, size.width - 2.0, size.height - 2.0);
-        canvas.fill_rounded_rect(window_rect, CornerRadius::uniform(ThemeRadii::SURFACE), bg);
+        // Clean right workspace surface as window base + subtly tinted full-height left navigation rail
+        canvas.fill_rounded_rect(window_rect, CornerRadius::uniform(ThemeRadii::SURFACE), card_bg);
+        canvas.fill_rounded_rect(
+            r.left_card,
+            CornerRadius::uniform(ThemeRadii::SURFACE),
+            bg,
+        );
+        // Square off the inner seam on the right edge of the navigation rail
+        canvas.fill_rect(
+            Rect::new(
+                r.left_card.right() - ThemeRadii::SURFACE,
+                r.left_card.y,
+                ThemeRadii::SURFACE,
+                r.left_card.height,
+            ),
+            bg,
+        );
+        // Single crisp vertical separator between Navigation Rail and Workspace Canvas
+        canvas.draw_line(
+            Point::new(r.left_card.right(), 1.0),
+            Point::new(r.left_card.right(), size.height - 1.0),
+            border,
+            1.0,
+        );
+        // Top workspace header hairline & bottom status bar hairline
+        canvas.draw_line(
+            Point::new(r.left_card.right(), 54.0),
+            Point::new(size.width - 1.0, 54.0),
+            border.with_alpha(0.65),
+            1.0,
+        );
+        canvas.draw_line(
+            Point::new(r.left_card.right(), size.height - 28.0),
+            Point::new(size.width - 1.0, size.height - 28.0),
+            border.with_alpha(0.65),
+            1.0,
+        );
         canvas.stroke_rounded_rect(window_rect, CornerRadius::uniform(ThemeRadii::SURFACE), border, 1.0);
 
-        // Native vector Bean-RS brand emblem in the title bar
-        let logo_rect = Rect::new(20.0, 14.0, 26.0, 26.0);
+        // Native vector Bean-RS brand emblem in the left rail top bar
+        let logo_rect = Rect::new(18.0, 14.0, 26.0, 26.0);
         canvas.fill_rounded_rect(logo_rect, CornerRadius::uniform(ThemeRadii::CONTROL), accent_fill);
         canvas.stroke_rounded_rect(logo_rect, CornerRadius::uniform(ThemeRadii::CONTROL), accent_border, 1.0);
         canvas.draw_text(
@@ -3643,7 +3688,7 @@ impl WindowDelegate for SettingsWindowDelegate {
 
         canvas.draw_text(
             "Bean-RS",
-            Rect::new(56.0, 11.0, 76.0, 32.0),
+            Rect::new(52.0, 11.0, 74.0, 32.0),
             &TextStyle {
                 font_family: ThemeFonts::UI.into(),
                 font_size: TypeScale::TITLE,
@@ -3653,7 +3698,7 @@ impl WindowDelegate for SettingsWindowDelegate {
             },
         );
         // Single accessible service state pill beside brand name (aligned on y = 27.0)
-        let st_pill = Rect::new(136.0, 16.0, 56.0, 22.0);
+        let st_pill = Rect::new(130.0, 16.0, 56.0, 22.0);
         canvas.fill_rounded_rect(st_pill, CornerRadius::uniform(11.0), status_dot.with_alpha(0.15));
         canvas.stroke_rounded_rect(st_pill, CornerRadius::uniform(11.0), status_dot.with_alpha(0.45), 0.9);
         canvas.draw_text(
@@ -3665,6 +3710,26 @@ impl WindowDelegate for SettingsWindowDelegate {
                 weight: FontWeight::SemiBold,
                 color: status_text_col,
                 align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+
+        // Active workspace section title on the left of the workspace header bar (immediate orientation)
+        let active_title = match self.right_tab {
+            RightTab::Gestures => "手势配置",
+            RightTab::Rack => "悬浮晾衣架",
+            RightTab::Monitor => "硬件监控",
+            RightTab::Ruler => "屏幕标尺",
+            RightTab::History => "历史记录",
+        };
+        canvas.draw_text(
+            active_title,
+            Rect::new(r.left_card.right() + 20.0, 11.0, 180.0, 32.0),
+            &TextStyle {
+                font_family: ThemeFonts::UI.into(),
+                font_size: TypeScale::TITLE,
+                weight: FontWeight::SemiBold,
+                color: text_primary,
                 ..Default::default()
             },
         );
@@ -3740,7 +3805,6 @@ impl WindowDelegate for SettingsWindowDelegate {
             )
         };
         for btn in [
-            &mut self.btn_screenshot,
             &mut self.btn_lua_demo,
             &mut self.btn_remote_host,
             &mut self.btn_test_find,
@@ -3751,6 +3815,16 @@ impl WindowDelegate for SettingsWindowDelegate {
             btn.subtitle_color = action_sub;
             btn.border_color = Some(border);
         }
+        // Single unmistakable Primary Hero CTA (solid Morandi fill, passes Blur Test)
+        self.btn_screenshot.subtitle = None;
+        self.btn_screenshot.icon_badge_color = None;
+        self.btn_screenshot.bg = accent_fill;
+        self.btn_screenshot.bg_hover = accent_fill_hover;
+        self.btn_screenshot.bg_pressed = accent_fill_hover;
+        self.btn_screenshot.text_color = Color::WHITE;
+        self.btn_screenshot.border_color = Some(accent_border);
+        self.btn_screenshot.radius = ThemeRadii::CONTROL;
+
         self.btn_theme.bg = sec_bg;
         self.btn_theme.border_color = Some(border);
         self.btn_theme.text_color = if self.btn_theme.hovered { Color::WHITE } else { action_text };
@@ -3758,6 +3832,7 @@ impl WindowDelegate for SettingsWindowDelegate {
         self.btn_quit.bg = sec_bg;
         self.btn_quit.border_color = Some(border);
         self.btn_quit.text_color = if self.btn_quit.hovered { Color::WHITE } else { action_text };
+        self.btn_quit.label = "退出".into();
         self.btn_min.text_color = win_icon_col;
         self.btn_close.text_color = if self.btn_close.hovered { Color::WHITE } else { win_icon_col };
         self.btn_remote_host.label = if state.remote_server.is_some() {
@@ -3766,23 +3841,143 @@ impl WindowDelegate for SettingsWindowDelegate {
             "远程屏幕".into()
         };
 
-        canvas.fill_rounded_rect(r.left_card, CornerRadius::uniform(14.0), card_bg);
-        canvas.stroke_rounded_rect(r.left_card, CornerRadius::uniform(14.0), border, 1.0);
+        let lx = r.left_card.x + 18.0;
+        let lw = r.left_card.width - 36.0;
 
-        let lx = r.left_card.x + 20.0;
-        let lw = r.left_card.width - 40.0;
+        // 1. Primary Hero CTA (clean centered icon + label, generous breathing room)
+        self.btn_screenshot.paint_at(canvas, r.btn_screenshot);
+
+        // 2. Primary Vertical Navigation Rail (replaces cramped top horizontal tab bar)
         canvas.draw_text(
-            "核心服务",
-            Rect::new(lx, r.left_card.y + 18.0, lw, 20.0),
+            "工作区",
+            Rect::new(lx, 114.0, lw, 16.0),
             &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 11.8,
+                font_family: ThemeFonts::UI.into(),
+                font_size: TypeScale::CAPTION,
                 weight: FontWeight::Regular,
                 color: text_muted,
                 ..Default::default()
             },
         );
+        let total_hist = state.history.len() + state.clipboard_history.len();
+        let nav_items = [
+            (
+                r.tab_gestures,
+                IconKind::PenTool,
+                "手势",
+                None,
+                self.right_tab == RightTab::Gestures,
+            ),
+            (
+                r.tab_rack,
+                IconKind::Pin,
+                "悬浮晾衣架",
+                None,
+                self.right_tab == RightTab::Rack,
+            ),
+            (
+                r.tab_monitor,
+                IconKind::Speed,
+                "硬件监控",
+                None,
+                self.right_tab == RightTab::Monitor,
+            ),
+            (
+                r.tab_ruler,
+                IconKind::RectTool,
+                "屏幕标尺",
+                None,
+                self.right_tab == RightTab::Ruler,
+            ),
+            (
+                r.tab_history,
+                IconKind::Copy,
+                "历史记录",
+                Some(total_hist),
+                self.right_tab == RightTab::History,
+            ),
+        ];
+        for (rect, icon, label, badge_count, active) in nav_items {
+            let hovered = !self.drawer_open && self.cursor_pos.is_some_and(|p| rect.contains(p));
+            if active {
+                canvas.fill_rounded_rect(rect, CornerRadius::uniform(ThemeRadii::CONTROL), accent_fill);
+                canvas.stroke_rounded_rect(rect, CornerRadius::uniform(ThemeRadii::CONTROL), accent_border, 0.9);
+            } else if hovered {
+                canvas.fill_rounded_rect(
+                    rect,
+                    CornerRadius::uniform(ThemeRadii::CONTROL),
+                    border.with_alpha(0.32),
+                );
+            }
+            let fg = if active { Color::WHITE } else { text_primary };
+            let ic_col = if active { Color::WHITE } else { text_muted };
+            zui_widgets::paint_icon(
+                canvas,
+                icon,
+                Rect::new(rect.x + 12.0, rect.y + (rect.height - 15.0) * 0.5, 15.0, 15.0),
+                ic_col,
+            );
+            canvas.draw_text(
+                label,
+                Rect::new(rect.x + 36.0, rect.y, rect.width - 78.0, rect.height),
+                &TextStyle {
+                    font_family: ThemeFonts::UI.into(),
+                    font_size: TypeScale::BODY,
+                    weight: if active {
+                        FontWeight::SemiBold
+                    } else {
+                        FontWeight::Regular
+                    },
+                    color: fg,
+                    ..Default::default()
+                },
+            );
+            if let Some(cnt) = badge_count {
+                let badge_r = Rect::new(rect.right() - 40.0, rect.y + 8.0, 30.0, 20.0);
+                canvas.fill_rounded_rect(
+                    badge_r,
+                    CornerRadius::uniform(10.0),
+                    if active {
+                        Color::WHITE.with_alpha(0.20)
+                    } else {
+                        card_bg
+                    },
+                );
+                canvas.draw_text(
+                    &cnt.to_string(),
+                    badge_r,
+                    &TextStyle {
+                        font_family: ThemeFonts::MONO.into(),
+                        font_size: TypeScale::CAPTION,
+                        weight: FontWeight::SemiBold,
+                        color: if active { Color::WHITE } else { text_muted },
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
 
+        // Subtle hairline divider between Navigation and Quick Service Toggles
+        canvas.draw_line(
+            Point::new(lx, 348.0),
+            Point::new(r.left_card.right() - 18.0, 348.0),
+            border.with_alpha(0.70),
+            1.0,
+        );
+
+        // 3. Compact Single-Line Service Toggles (no redundant paraphrase descriptions)
+        canvas.draw_text(
+            "后台服务",
+            Rect::new(lx, 360.0, lw, 16.0),
+            &TextStyle {
+                font_family: ThemeFonts::UI.into(),
+                font_size: TypeScale::CAPTION,
+                weight: FontWeight::Regular,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
         let label_style = TextStyle {
             font_family: ThemeFonts::UI.into(),
             font_size: TypeScale::BODY,
@@ -3797,66 +3992,48 @@ impl WindowDelegate for SettingsWindowDelegate {
             color: text_muted,
             ..Default::default()
         };
-        let sw_rows_meta = [
-            ("全局右键手势", "按住右键滑动触发操作"),
-            ("按键回显", "桌面悬浮展示快捷键"),
-            ("晃动查找鼠标", "快速晃动高亮指针位置"),
-            ("暂停全部服务", "游戏或演示时一键静默"),
-        ];
-        for (i, (title, desc)) in sw_rows_meta.iter().enumerate() {
+        let sw_labels = ["右键手势", "按键回显", "查找鼠标", "全部暂停"];
+        for (i, title) in sw_labels.iter().enumerate() {
             let row_r = r.sw_rows[i];
             if !self.drawer_open && self.cursor_pos.is_some_and(|p| row_r.contains(p)) {
-                canvas.fill_rounded_rect(row_r, CornerRadius::uniform(9.0), row_bg);
+                canvas.fill_rounded_rect(
+                    row_r,
+                    CornerRadius::uniform(ThemeRadii::CONTROL),
+                    border.with_alpha(0.28),
+                );
             }
-            canvas.draw_text(title, Rect::new(lx, row_r.y + 7.0, lw - 52.0, 19.0), &label_style);
-            canvas.draw_text(desc, Rect::new(lx, row_r.y + 28.0, lw - 52.0, 16.0), &sub_style);
+            canvas.draw_text(
+                title,
+                Rect::new(row_r.x + 10.0, row_r.y, row_r.width - 58.0, row_r.height),
+                &TextStyle {
+                    font_family: ThemeFonts::UI.into(),
+                    font_size: 12.5,
+                    weight: FontWeight::Regular,
+                    color: text_primary,
+                    ..Default::default()
+                },
+            );
         }
         self.sw_gesture.paint_at(canvas, r.sw_gesture);
         self.sw_keyecho.paint_at(canvas, r.sw_keyecho);
         self.sw_findmouse.paint_at(canvas, r.sw_findmouse);
         self.sw_paused.paint_at(canvas, r.sw_paused);
 
-        // Subtle section hairline divider
-        canvas.draw_line(
-            Point::new(lx, r.left_card.y + 286.0),
-            Point::new(r.left_card.right() - 20.0, r.left_card.y + 286.0),
-            border,
-            1.0,
-        );
-
-        // Primary Hero Action (Screenshot)
-        self.btn_screenshot.paint_at(canvas, r.btn_screenshot);
-
-        // Quiet single-line status whisper (no heavy box, generous breathing space below)
-        let status_y = r.btn_screenshot.bottom() + 18.0;
-        canvas.fill_circle(Point::new(lx + 4.0, status_y + 10.0), 3.0, status_dot);
-        canvas.draw_text(
-            &state.last_status,
-            Rect::new(lx + 14.0, status_y, lw - 14.0, 20.0),
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.8,
-                weight: FontWeight::Regular,
-                color: text_muted,
-                ..Default::default()
-            },
-        );
-
-        // Drawer trigger card for secondary preferences & extended tools
+        // 4. Clean single-line Drawer trigger + Theme/Quit footer
         let drawer_hov = !self.drawer_open
             && self.cursor_pos.is_some_and(|p| r.btn_drawer_toggle.contains(p));
         canvas.fill_rounded_rect(
             r.btn_drawer_toggle,
-            CornerRadius::uniform(10.0),
+            CornerRadius::uniform(ThemeRadii::CONTROL),
             if self.drawer_open || drawer_hov {
                 accent_tint
             } else {
-                row_bg
+                card_bg
             },
         );
         canvas.stroke_rounded_rect(
             r.btn_drawer_toggle,
-            CornerRadius::uniform(10.0),
+            CornerRadius::uniform(ThemeRadii::CONTROL),
             if self.drawer_open || drawer_hov {
                 accent_border
             } else {
@@ -3867,45 +4044,29 @@ impl WindowDelegate for SettingsWindowDelegate {
         canvas.draw_text(
             "更多设置与工具",
             Rect::new(
-                r.btn_drawer_toggle.x + 14.0,
-                r.btn_drawer_toggle.y + 7.0,
-                r.btn_drawer_toggle.width - 38.0,
-                18.0,
+                r.btn_drawer_toggle.x + 12.0,
+                r.btn_drawer_toggle.y,
+                r.btn_drawer_toggle.width - 34.0,
+                r.btn_drawer_toggle.height,
             ),
             &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 12.6,
+                font_family: ThemeFonts::UI.into(),
+                font_size: TypeScale::LABEL,
                 weight: FontWeight::Regular,
                 color: text_primary,
                 ..Default::default()
             },
         );
         canvas.draw_text(
-            "OCR · 自启 · 位置 · 扩展工具",
-            Rect::new(
-                r.btn_drawer_toggle.x + 14.0,
-                r.btn_drawer_toggle.y + 26.0,
-                r.btn_drawer_toggle.width - 38.0,
-                15.0,
-            ),
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.2,
-                weight: FontWeight::Regular,
-                color: text_muted,
-                ..Default::default()
-            },
-        );
-        canvas.draw_text(
             "›",
             Rect::new(
-                r.btn_drawer_toggle.right() - 26.0,
+                r.btn_drawer_toggle.right() - 24.0,
                 r.btn_drawer_toggle.y,
-                18.0,
+                16.0,
                 r.btn_drawer_toggle.height,
             ),
             &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
+                font_family: ThemeFonts::UI.into(),
                 font_size: 16.0,
                 weight: FontWeight::Regular,
                 color: if self.drawer_open || drawer_hov {
@@ -3921,86 +4082,42 @@ impl WindowDelegate for SettingsWindowDelegate {
         self.btn_theme.paint_at(canvas, r.btn_theme);
         self.btn_quit.paint_at(canvas, r.btn_quit);
 
-        canvas.fill_rounded_rect(r.right_card, CornerRadius::uniform(14.0), card_bg);
-        canvas.stroke_rounded_rect(r.right_card, CornerRadius::uniform(14.0), border, 1.0);
-
-        // Right-card top tabs: unified modern segmented pill track [手势 | 悬浮晾衣架 | 硬件监控 | 历史]
-        let tab_track = Rect::new(
-            r.tab_gestures.x - 3.0,
-            r.tab_gestures.y - 3.0,
-            r.tab_history.right() - r.tab_gestures.x + 6.0,
-            r.tab_gestures.height + 6.0,
+        // Quiet bottom status bar in the right workspace (last_status + contextual shortcut hint)
+        let status_bar_y = size.height - 28.0;
+        canvas.fill_circle(
+            Point::new(r.left_card.right() + 22.0, status_bar_y + 14.0),
+            3.0,
+            status_dot,
         );
-        canvas.fill_rounded_rect(tab_track, CornerRadius::uniform(10.0), row_bg);
-        canvas.stroke_rounded_rect(tab_track, CornerRadius::uniform(10.0), border.with_alpha(0.55), 0.9);
-
-        let total_hist = state.history.len() + state.clipboard_history.len();
-        let tab_items = [
-            (
-                r.tab_gestures,
-                "手势".to_string(),
-                self.right_tab == RightTab::Gestures,
-            ),
-            (
-                r.tab_rack,
-                "悬浮晾衣架".to_string(),
-                self.right_tab == RightTab::Rack,
-            ),
-            (
-                r.tab_monitor,
-                "硬件监控".to_string(),
-                self.right_tab == RightTab::Monitor,
-            ),
-            (
-                r.tab_ruler,
-                "屏幕标尺".to_string(),
-                self.right_tab == RightTab::Ruler,
-            ),
-            (
-                r.tab_history,
-                format!("历史 ({total_hist})"),
-                self.right_tab == RightTab::History,
-            ),
-        ];
-        for (rect, label, active) in tab_items {
-            let hovered = self.cursor_pos.is_some_and(|p| rect.contains(p));
-            if active {
-                // WCAG AA Morandi dusty slate-blue active pill (>= 5.07:1 white text contrast)
-                canvas.fill_rounded_rect(rect, CornerRadius::uniform(7.5), accent_fill);
-                canvas.stroke_rounded_rect(rect, CornerRadius::uniform(7.5), accent_border, 0.9);
-            } else if hovered {
-                canvas.fill_rounded_rect(
-                    rect,
-                    CornerRadius::uniform(7.5),
-                    border.with_alpha(0.32),
-                );
-            }
-            canvas.draw_text(
-                &label,
-                rect,
-                &TextStyle {
-                    font_family: "Microsoft YaHei UI".into(),
-                    font_size: 12.0,
-                    weight: if active {
-                        FontWeight::SemiBold
-                    } else {
-                        FontWeight::Regular
-                    },
-                    color: if active { Color::WHITE } else { text_primary },
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
-        }
-
-        // Right-aligned subtle shortcut hint (exact vertical centerline with tabs)
-        let chip = Rect::new(r.right_card.right() - 286.0, r.right_card.y + 14.0, 266.0, 30.0);
         canvas.draw_text(
-            "Ctrl+Alt+A 截图 · L 标尺 · R 晾衣架 · M 监控",
-            chip,
+            &state.last_status,
+            Rect::new(
+                r.left_card.right() + 32.0,
+                status_bar_y,
+                420.0,
+                27.0,
+            ),
             &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.6,
+                font_family: ThemeFonts::UI.into(),
+                font_size: TypeScale::CAPTION,
+                weight: FontWeight::Regular,
+                color: text_muted,
+                ..Default::default()
+            },
+        );
+        let tab_hint = match self.right_tab {
+            RightTab::Gestures => "按住鼠标右键滑动触发手势",
+            RightTab::Rack => "Ctrl+Alt+R 展开或收起悬浮晾衣架",
+            RightTab::Monitor => "Ctrl+Alt+M 显示或隐藏硬件监控",
+            RightTab::Ruler => "Ctrl+Alt+L 开关 1:1 屏幕标尺",
+            RightTab::History => "Ctrl+Alt+A 截图 · 滚轮翻页",
+        };
+        canvas.draw_text(
+            tab_hint,
+            Rect::new(size.width - 280.0, status_bar_y, 260.0, 27.0),
+            &TextStyle {
+                font_family: ThemeFonts::UI.into(),
+                font_size: TypeScale::CAPTION,
                 weight: FontWeight::Regular,
                 color: text_muted,
                 align: TextAlign::Trailing,
