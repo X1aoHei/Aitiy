@@ -988,6 +988,12 @@ fn screen_lparam_to_client_logical_point(hwnd: HWND, lparam: LPARAM, dpi_scale: 
 }
 
 fn apply_cursor(cursor: CursorIcon) {
+    if cursor == CursorIcon::None {
+        unsafe {
+            SetCursor(None);
+        }
+        return;
+    }
     thread_local! {
         static CURSOR_CACHE: RefCell<[Option<HCURSOR>; 7]> = const { RefCell::new([None; 7]) };
     }
@@ -999,6 +1005,7 @@ fn apply_cursor(cursor: CursorIcon) {
         CursorIcon::Crosshair => (4, IDC_CROSS),
         CursorIcon::ResizeEw => (5, IDC_SIZEWE),
         CursorIcon::ResizeNs => (6, IDC_SIZENS),
+        CursorIcon::None => unreachable!(),
     };
     let cached = CURSOR_CACHE.with(|c| {
         let mut arr = c.borrow_mut();

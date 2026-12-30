@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use tracing::{info, warn};
 use windows::core::{Interface, Result as WinResult};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, D2DERR_RECREATE_TARGET, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -14,7 +14,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
     D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
-use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -30,10 +29,13 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    IDXGISwapChain2, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 use zui_core::Size;
 use zui_render::{SurfaceBackend, SurfaceError};
 
@@ -172,6 +174,9 @@ impl NativeGraphicsDevice {
             let dxgi_device: IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| SurfaceError::Backend(format!("Query IDXGIDevice failed: {e}")))?;
+            if let Ok(dxgi1) = dxgi_device.cast::<IDXGIDevice1>() {
+                let _ = dxgi1.SetMaximumFrameLatency(1);
+            }
             let dxgi_adapter = dxgi_device
                 .GetAdapter()
                 .map_err(|e| SurfaceError::Backend(format!("GetAdapter failed: {e}")))?;
@@ -314,9 +319,21 @@ struct SurfaceResources {
     cached_bitmaps: Vec<CachedBitmap>,
     static_layer: Option<(u64, ID2D1Bitmap1)>,
     swap_chain: IDXGISwapChain1,
+    frame_latency_handle: HANDLE,
     target_bitmap: Option<ID2D1Bitmap1>,
     dcomp_target: IDCompositionTarget,
     dcomp_visual: IDCompositionVisual,
+}
+
+impl Drop for SurfaceResources {
+    fn drop(&mut self) {
+        if !self.frame_latency_handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.frame_latency_handle);
+            }
+            self.frame_latency_handle = HANDLE::default();
+        }
+    }
 }
 
 fn is_device_lost_hr(hr: windows::core::HRESULT) -> bool {
@@ -415,7 +432,7 @@ impl DCompSurface {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             };
 
             let swap_chain = device
@@ -446,6 +463,15 @@ impl DCompSurface {
                 .Commit()
                 .map_err(|e| SurfaceError::Backend(format!("DComp Commit failed: {e}")))?;
 
+            // Cap DComp swap-chain latency to 1 frame so high-polling-rate mouse drags
+            // never build a 3-frame GPU backlog behind the hardware cursor.
+            let frame_latency_handle = if let Ok(sc2) = swap_chain.cast::<IDXGISwapChain2>() {
+                let _ = sc2.SetMaximumFrameLatency(1);
+                sc2.GetFrameLatencyWaitableObject()
+            } else {
+                HANDLE::default()
+            };
+
             let mut r = SurfaceResources {
                 device,
                 d2d_context,
@@ -453,6 +479,7 @@ impl DCompSurface {
                 cached_bitmaps: Vec::new(),
                 static_layer: None,
                 swap_chain,
+                frame_latency_handle,
                 target_bitmap: None,
                 dcomp_target,
                 dcomp_visual,
@@ -547,7 +574,9 @@ impl DCompSurface {
                     1,
                     1,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
-                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                    DXGI_SWAP_CHAIN_FLAG(
+                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
+                    ),
                 );
                 let _ = r.device.dcomp_device.Commit();
             }
@@ -584,6 +613,11 @@ impl DCompSurface {
         }
         let r = self.res.as_mut().ok_or(SurfaceError::DeviceLost)?;
         unsafe {
+            // Wait up to 4ms for the previous frame to latch so fast GPUs don't build a queue
+            // while entry-level GPUs (e.g. GT 610 @ 60Hz) never miss a VSync and drop to 30 FPS.
+            if !r.frame_latency_handle.is_invalid() {
+                let _ = WaitForSingleObject(r.frame_latency_handle, 4);
+            }
             r.d2d_context.BeginDraw();
             {
                 let mut canvas = D2DCanvas::new(
@@ -659,7 +693,9 @@ impl SurfaceBackend for DCompSurface {
                 phys_w,
                 phys_h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                DXGI_SWAP_CHAIN_FLAG(
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
+                ),
             ) {
                 if is_device_lost_hr(err.code()) {
                     return Err(SurfaceError::DeviceLost);
@@ -701,7 +737,7 @@ impl SurfaceBackend for DCompSurface {
                 let _ = r.dcomp_target.SetRoot(None);
                 let _ = r.device.dcomp_device.Commit();
             }
-            r.device
+            Rc::clone(&r.device)
         });
         let device = match old_device {
             Some(old) => NativeGraphicsDevice::reset_shared_if_same(&old)?,

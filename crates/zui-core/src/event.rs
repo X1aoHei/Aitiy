@@ -73,6 +73,8 @@ pub enum CursorIcon {
     Crosshair,
     ResizeEw,
     ResizeNs,
+    /// Hides the OS hardware cursor so the delegate can draw a frame-locked software crosshair.
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

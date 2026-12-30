@@ -542,12 +542,21 @@ impl CanvasBackend for D2DCanvas<'_> {
                 idx = last;
             }
             let d2d_dst = to_d2d_rect(dst);
+            // Use NEAREST_NEIGHBOR for exact 1:1 blits (e.g. 3840x1080 fullscreen screenshots)
+            // to cut GPU texture fetch bandwidth by 4x with zero quality loss.
+            let mode = if (dst.width - img_width as f32).abs() < 0.5
+                && (dst.height - img_height as f32).abs() < 0.5
+            {
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+            } else {
+                D2D1_INTERPOLATION_MODE_LINEAR
+            };
             unsafe {
                 self.ctx.DrawBitmap(
                     &self.cached_bitmaps[idx].bitmap,
                     Some(&d2d_dst),
                     opacity.clamp(0.0, 1.0),
-                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    mode,
                     None,
                     None,
                 );

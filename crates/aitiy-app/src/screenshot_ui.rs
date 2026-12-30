@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,12 +15,14 @@ use crate::text_tool_ui::{
     paint_text_subbar, text_subbar_tooltip, ActiveTextEdit, TextSubBarRects, TEXT_SUBBAR_H,
 };
 use aitiy_screenshot::{ScreenshotImage, ScrollDirection};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, PostMessageW, WM_CAPTURECHANGED, WM_CLOSE,
+};
 use zui_backend_win32::{D2DCanvas, WindowDelegate};
 use zui_core::{
     Color, CornerRadius, CursorIcon, Event, EventCtx, EventResponse, MouseButton, MouseEventKind,
@@ -47,9 +49,31 @@ pub enum ScreenshotResult {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeHandle {
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SelectionDragMode {
+    None,
+    New,
+    Move { start_pos: Point, orig: Rect },
+    Resize { handle: ResizeHandle, orig: Rect },
+}
+
 pub struct ScreenshotOverlayDelegate {
     frozen: ScreenshotImage,
     virtual_origin: Point,
+    overlay_hwnd: Arc<AtomicIsize>,
+    loupe_buf: Vec<u8>,
     detected_windows: Vec<DetectedWindow>,
     uia_scanner: AsyncUiaScanner,
     initial_cursor_phys: Option<Point>,
@@ -57,6 +81,7 @@ pub struct ScreenshotOverlayDelegate {
     last_hover_hwnd: isize,
     click_candidate_window: Option<Rect>,
     selecting: bool,
+    drag_mode: SelectionDragMode,
     sel_start: Point,
     selection: Option<Rect>,
     tool: AnnotationTool,
@@ -109,6 +134,7 @@ impl ScreenshotOverlayDelegate {
         uia_notify_hwnd: Arc<AtomicIsize>,
         on_finish: Box<dyn FnOnce(ScreenshotResult)>,
     ) -> Self {
+        let overlay_hwnd = Arc::clone(&uia_notify_hwnd);
         let uia_scanner = AsyncUiaScanner::spawn(detected_windows.clone(), uia_notify_hwnd);
         // Kick off immediate point-guided UIA+MSAA probe for the initial cursor position!
         if let Some(phys) = initial_cursor_phys {
@@ -119,6 +145,8 @@ impl ScreenshotOverlayDelegate {
         Self {
             frozen,
             virtual_origin,
+            overlay_hwnd,
+            loupe_buf: vec![0u8; 99 * 99 * 4],
             detected_windows,
             uia_scanner,
             initial_cursor_phys,
@@ -126,6 +154,7 @@ impl ScreenshotOverlayDelegate {
             last_hover_hwnd: 0,
             click_candidate_window: None,
             selecting: false,
+            drag_mode: SelectionDragMode::None,
             sel_start: Point::ZERO,
             selection: None,
             tool: AnnotationTool::None,
@@ -476,8 +505,45 @@ impl ScreenshotOverlayDelegate {
         Some((logical_rect, chosen_phys, chain, idx))
     }
 
+    fn begin_mouse_capture(&self) {
+        let raw = self.overlay_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = SetCapture(HWND(raw as *mut std::ffi::c_void));
+            }
+        }
+    }
+
+    fn end_mouse_capture(&self) {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+
+    /// Samples the live OS hardware cursor position in logical overlay coordinates right at
+    /// paint time so the rendered selection corner tracks the crosshair with zero queue lag.
+    fn sample_live_cursor_logical(&self, dpi_scale: f32) -> Option<Point> {
+        let raw = self.overlay_hwnd.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() {
+                return None;
+            }
+            let _ = ScreenToClient(HWND(raw as *mut std::ffi::c_void), &mut pt);
+        }
+        let s = dpi_scale.max(0.5);
+        Some(Point::new(pt.x as f32 / s, pt.y as f32 / s))
+    }
+
+    fn is_dragging_selection(&self) -> bool {
+        self.selecting || self.drag_mode != SelectionDragMode::None
+    }
+
     fn paint_cursor_loupe(
-        &self,
+        &mut self,
         canvas: &mut D2DCanvas<'_>,
         cursor: Point,
         viewport: Size,
@@ -515,20 +581,26 @@ impl ScreenshotOverlayDelegate {
             1.1,
         );
 
-        // 9x9 zoomed pixel loupe (11x11 px per cell -> 99x99 logical px)
-        let grid_n = 9i32;
-        let half = grid_n / 2;
-        let cell = 11.0f32;
-        let grid_size = grid_n as f32 * cell;
+        // 9x9 zoomed pixel loupe (11x11 px per cell -> 99x99 BGRA blit in 1 D2D draw call instead of 81)
+        const GRID_N: i32 = 9;
+        const HALF: i32 = GRID_N / 2;
+        const CELL_PX: usize = 11;
+        const LOUPE_SIDE: usize = (GRID_N as usize) * CELL_PX;
+        let cell = CELL_PX as f32;
+        let grid_size = LOUPE_SIDE as f32;
         let gx = x + (card_w - grid_size) * 0.5;
         let gy = y + 8.0;
         let fw = self.frozen.width as i32;
         let fh = self.frozen.height as i32;
 
+        if self.loupe_buf.len() != LOUPE_SIDE * LOUPE_SIDE * 4 {
+            self.loupe_buf.resize(LOUPE_SIDE * LOUPE_SIDE * 4, 255);
+        }
         let mut center_rgb = (0u8, 0u8, 0u8);
-        for dy in -half..=half {
+        for dy in -HALF..=HALF {
             let sy = (py + dy).clamp(0, fh - 1) as usize;
-            for dx in -half..=half {
+            let cell_y0 = ((dy + HALF) as usize) * CELL_PX;
+            for dx in -HALF..=HALF {
                 let sx = (px + dx).clamp(0, fw - 1) as usize;
                 let idx = (sy * self.frozen.width as usize + sx) * 4;
                 let b = self.frozen.bgra[idx];
@@ -537,26 +609,32 @@ impl ScreenshotOverlayDelegate {
                 if dx == 0 && dy == 0 {
                     center_rgb = (r, g, b);
                 }
-                let col = Color::rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
-                canvas.fill_rect(
-                    Rect::new(
-                        gx + (dx + half) as f32 * cell,
-                        gy + (dy + half) as f32 * cell,
-                        cell,
-                        cell,
-                    ),
-                    col,
-                );
+                let cell_x0 = ((dx + HALF) as usize) * CELL_PX;
+                let px_bytes = [b, g, r, 255u8];
+                for ry in 0..CELL_PX {
+                    let row_start = ((cell_y0 + ry) * LOUPE_SIDE + cell_x0) * 4;
+                    for rx in 0..CELL_PX {
+                        let o = row_start + rx * 4;
+                        self.loupe_buf[o..o + 4].copy_from_slice(&px_bytes);
+                    }
+                }
             }
         }
+        canvas.draw_image_bgra(
+            &self.loupe_buf,
+            LOUPE_SIDE as u32,
+            LOUPE_SIDE as u32,
+            Rect::new(gx, gy, grid_size, grid_size),
+            1.0,
+        );
         // Subtle crosshair & center pixel highlight
         canvas.stroke_rect(
             Rect::new(gx, gy, grid_size, grid_size),
             Color::from_hex(0x475569),
             1.0,
         );
-        let cx_cell = gx + half as f32 * cell;
-        let cy_cell = gy + half as f32 * cell;
+        let cx_cell = gx + HALF as f32 * cell;
+        let cy_cell = gy + HALF as f32 * cell;
         canvas.stroke_rect(
             Rect::new(cx_cell, cy_cell, cell, cell),
             Color::from_hex(0x38BDF8),
@@ -664,7 +742,35 @@ struct ToolbarRects {
 impl WindowDelegate for ScreenshotOverlayDelegate {
     fn on_paint(&mut self, canvas: &mut D2DCanvas<'_>, size: Size, dpi_scale: f32) {
         self.last_dpi = dpi_scale;
-        if self.cursor_pos.is_none() {
+        if self.drag_mode != SelectionDragMode::None {
+            if let Some(live_pt) = self.sample_live_cursor_logical(dpi_scale) {
+                self.cursor_pos = Some(live_pt);
+                match self.drag_mode {
+                    SelectionDragMode::New => {
+                        let moved = ((live_pt.x - self.sel_start.x).powi(2)
+                            + (live_pt.y - self.sel_start.y).powi(2))
+                        .sqrt();
+                        if moved >= 2.0 {
+                            self.click_candidate_window = None;
+                            self.selection = Some(normalize_rect(self.sel_start, live_pt));
+                        }
+                    }
+                    SelectionDragMode::Move { start_pos, orig } => {
+                        let dx = live_pt.x - start_pos.x;
+                        let dy = live_pt.y - start_pos.y;
+                        let max_x = (size.width - orig.width).max(0.0);
+                        let max_y = (size.height - orig.height).max(0.0);
+                        let nx = (orig.x + dx).clamp(0.0, max_x);
+                        let ny = (orig.y + dy).clamp(0.0, max_y);
+                        self.selection = Some(Rect::new(nx, ny, orig.width, orig.height));
+                    }
+                    SelectionDragMode::Resize { handle, orig } => {
+                        self.selection = Some(apply_resize_handle(orig, handle, live_pt, size));
+                    }
+                    SelectionDragMode::None => {}
+                }
+            }
+        } else if self.cursor_pos.is_none() {
             if let Some(phys) = self.initial_cursor_phys.take() {
                 let s = dpi_scale.max(0.5);
                 self.cursor_pos = Some(Point::new(
@@ -673,9 +779,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                 ));
             }
         }
-        canvas.clear(Color::BLACK);
-
-        // 1. Frozen full-desktop screenshot
+        // 1. Frozen full-desktop screenshot (opaque full-surface blit; skip redundant clear() to save 16MB+ VRAM write/frame)
         canvas.draw_image_bgra(
             &self.frozen.bgra,
             self.frozen.width,
@@ -798,7 +902,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             );
 
             // 5. Floating annotation & action toolbar
-            if !self.selecting && sel.width >= 10.0 && sel.height >= 10.0 {
+            if !self.is_dragging_selection() && sel.width >= 10.0 && sel.height >= 10.0 {
                 let tb = self.toolbar_rects(sel, size);
                 canvas.fill_rounded_rect(
                     tb.bar,
@@ -1063,10 +1167,21 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             }
         }
 
-        // Live cursor position + RGB/HEX + 9x9 pixel magnifier loupe while locating or dragging selection
-        if self.selection.is_none() || self.selecting {
+        // Live cursor position + RGB/HEX + 9x9 pixel magnifier loupe while locating before drag.
+        if self.selection.is_none() && !self.is_dragging_selection() {
             if let Some(cp) = self.cursor_pos {
                 self.paint_cursor_loupe(canvas, cp, size, dpi_scale);
+            }
+        }
+
+        // Frame-locked software crosshair during active selection drag/resize:
+        // rendered in the exact same frame as the selection corner for 0px absolute alignment!
+        if matches!(
+            self.drag_mode,
+            SelectionDragMode::New | SelectionDragMode::Resize { .. }
+        ) {
+            if let Some(cp) = self.cursor_pos {
+                paint_software_crosshair(canvas, cp);
             }
         }
     }
@@ -1253,7 +1368,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
 
         // Toolbar interaction when selection exists (never intercept while actively dragging/drawing!)
         if let Some(sel) = self.selection {
-            if !self.selecting
+            if !self.is_dragging_selection()
                 && !self.drawing_ann
                 && !self.erasing
                 && !self.editing_text.as_ref().is_some_and(|e| e.dragging)
@@ -1491,17 +1606,34 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             }
         }
 
-        // Mouse drag for region selection or annotation drawing
+        // Mouse drag for region selection, moving/resizing selection, or annotation drawing
         if let Event::Mouse(m) = event {
             if matches!(m.kind, MouseEventKind::Move) {
                 self.cursor_pos = Some(m.position);
-                let cur = match self.tool {
-                    AnnotationTool::Text => CursorIcon::Text,
-                    _ => CursorIcon::Crosshair,
+                let cur = match self.drag_mode {
+                    SelectionDragMode::New | SelectionDragMode::Resize { .. } => CursorIcon::None,
+                    SelectionDragMode::Move { .. } => CursorIcon::Move,
+                    SelectionDragMode::None => match self.tool {
+                        AnnotationTool::Text => CursorIcon::Text,
+                        AnnotationTool::None => {
+                            if let Some(sel) = self.selection {
+                                if let Some(h) = hit_test_resize_handle(sel, m.position) {
+                                    cursor_for_resize_handle(h)
+                                } else if sel.contains(m.position) {
+                                    CursorIcon::Move
+                                } else {
+                                    CursorIcon::Crosshair
+                                }
+                            } else {
+                                CursorIcon::Crosshair
+                            }
+                        }
+                        _ => CursorIcon::Crosshair,
+                    },
                 };
                 ctx.push_command(WindowCommand::SetCursor(cur));
                 if self.selection.is_none()
-                    || self.selecting
+                    || self.is_dragging_selection()
                     || matches!(
                         self.tool,
                         AnnotationTool::Eraser
@@ -1632,18 +1764,42 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                         self.commit_active_text();
                         return EventResponse::HANDLED;
                     }
+                    // If no annotation tool is active and a selection already exists:
+                    // 1) Grab any of the 8 handles to resize smoothly
+                    // 2) Grab inside the selection to move ("push/drag") it smoothly 1:1 with the cursor
+                    if self.tool == AnnotationTool::None {
+                        if let Some(sel) = self.selection {
+                            if let Some(handle) = hit_test_resize_handle(sel, m.position) {
+                                self.drag_mode = SelectionDragMode::Resize { handle, orig: sel };
+                                self.begin_mouse_capture();
+                                ctx.push_command(WindowCommand::SetCursor(CursorIcon::None));
+                                return EventResponse::HANDLED;
+                            }
+                            if sel.contains(m.position) {
+                                self.drag_mode = SelectionDragMode::Move {
+                                    start_pos: m.position,
+                                    orig: sel,
+                                };
+                                self.begin_mouse_capture();
+                                return EventResponse::HANDLED;
+                            }
+                        }
+                    }
                     // Start a fresh selection: if clicking on an auto-detected window/sub-region
-                    // without dragging >= 5px, MouseUp will snap immediately to that detected region!
+                    // without dragging >= 2px, MouseUp will snap immediately to that detected region!
                     let candidate = self
                         .detect_chain_at_logical(m.position, self.last_dpi)
                         .map(|(r, _, _, _)| r);
                     self.selecting = true;
+                    self.drag_mode = SelectionDragMode::New;
                     self.sel_start = m.position;
                     self.click_candidate_window = candidate;
                     self.selection = None;
                     self.annotations.clear();
                     self.editing_text = None;
                     self.tool = AnnotationTool::None;
+                    self.begin_mouse_capture();
+                    ctx.push_command(WindowCommand::SetCursor(CursorIcon::None));
                     return EventResponse::HANDLED;
                 }
                 MouseEventKind::Move => {
@@ -1656,15 +1812,33 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                             return EventResponse::HANDLED;
                         }
                     }
-                    if self.selecting {
-                        let moved = ((m.position.x - self.sel_start.x).powi(2)
-                            + (m.position.y - self.sel_start.y).powi(2))
-                        .sqrt();
-                        if moved >= 5.0 {
-                            self.click_candidate_window = None;
-                            self.selection = Some(normalize_rect(self.sel_start, m.position));
+                    match self.drag_mode {
+                        SelectionDragMode::Move { start_pos, orig } => {
+                            let dx = m.position.x - start_pos.x;
+                            let dy = m.position.y - start_pos.y;
+                            let max_x = (size.width - orig.width).max(0.0);
+                            let max_y = (size.height - orig.height).max(0.0);
+                            let nx = (orig.x + dx).clamp(0.0, max_x);
+                            let ny = (orig.y + dy).clamp(0.0, max_y);
+                            self.selection = Some(Rect::new(nx, ny, orig.width, orig.height));
+                            return EventResponse::HANDLED;
                         }
-                        return EventResponse::HANDLED;
+                        SelectionDragMode::Resize { handle, orig } => {
+                            let next = apply_resize_handle(orig, handle, m.position, size);
+                            self.selection = Some(next);
+                            return EventResponse::HANDLED;
+                        }
+                        SelectionDragMode::New => {
+                            let moved = ((m.position.x - self.sel_start.x).powi(2)
+                                + (m.position.y - self.sel_start.y).powi(2))
+                            .sqrt();
+                            if moved >= 2.0 {
+                                self.click_candidate_window = None;
+                                self.selection = Some(normalize_rect(self.sel_start, m.position));
+                            }
+                            return EventResponse::HANDLED;
+                        }
+                        SelectionDragMode::None => {}
                     }
                     if self.erasing {
                         if self.annotations.erase_at(m.position, 16.0) {
@@ -1699,14 +1873,20 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                             return EventResponse::HANDLED;
                         }
                     }
-                    if self.selecting {
+                    if self.drag_mode != SelectionDragMode::None || self.selecting {
+                        let prev_mode = self.drag_mode;
                         self.selecting = false;
-                        if let Some(win_rect) = self.click_candidate_window.take() {
-                            // Single click on auto-detected window locks it as the active selection!
-                            self.selection = Some(win_rect);
-                        } else if let Some(sel) = self.selection {
-                            if sel.width < 8.0 || sel.height < 8.0 {
-                                self.selection = None;
+                        self.drag_mode = SelectionDragMode::None;
+                        self.end_mouse_capture();
+                        ctx.push_command(WindowCommand::SetCursor(CursorIcon::Crosshair));
+                        if prev_mode == SelectionDragMode::New {
+                            if let Some(win_rect) = self.click_candidate_window.take() {
+                                // Single click on auto-detected window locks it as the active selection!
+                                self.selection = Some(win_rect);
+                            } else if let Some(sel) = self.selection {
+                                if sel.width < 8.0 || sel.height < 8.0 {
+                                    self.selection = None;
+                                }
                             }
                         }
                         return EventResponse::HANDLED;
@@ -1760,7 +1940,28 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
         false
     }
 
+    fn on_dpi_changed(&mut self, _hwnd: HWND, _dpi_scale: f32, _suggested: RECT) -> Option<RECT> {
+        // Lock the fullscreen screenshot overlay strictly 1:1 to the captured virtual screen's
+        // physical bounds so mixed-DPI monitors never stretch the frozen bitmap or offset the cursor.
+        let left = self.virtual_origin.x.round() as i32;
+        let top = self.virtual_origin.y.round() as i32;
+        Some(RECT {
+            left,
+            top,
+            right: left + (self.frozen.width as i32).max(1),
+            bottom: top + (self.frozen.height as i32).max(1),
+        })
+    }
+
     fn on_custom_message(&mut self, hwnd: HWND, msg: u32, _wparam: usize, _lparam: isize) -> bool {
+        if msg == WM_CAPTURECHANGED {
+            if self.drag_mode != SelectionDragMode::None || self.selecting {
+                self.selecting = false;
+                self.drag_mode = SelectionDragMode::None;
+                return true;
+            }
+            return false;
+        }
         if msg == WM_AITIY_UIA_UPDATED {
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1803,4 +2004,99 @@ fn normalize_rect(a: Point, b: Point) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
     Rect::new(x, y, (a.x - b.x).abs(), (a.y - b.y).abs())
+}
+
+/// Draws a crisp high-contrast crosshair centered directly on `pos` in the same GPU frame
+/// as the selection box corner so the crosshair and corner handle are 100% locked (0 px lag).
+fn paint_software_crosshair(canvas: &mut D2DCanvas<'_>, pos: Point) {
+    let arm = 10.0f32;
+    let gap = 3.0f32;
+    let outline = Color::rgba(0.0, 0.0, 0.0, 0.85);
+    let fg = Color::WHITE;
+    let segs = [
+        (Point::new(pos.x - arm, pos.y), Point::new(pos.x - gap, pos.y)),
+        (Point::new(pos.x + gap, pos.y), Point::new(pos.x + arm, pos.y)),
+        (Point::new(pos.x, pos.y - arm), Point::new(pos.x, pos.y - gap)),
+        (Point::new(pos.x, pos.y + gap), Point::new(pos.x, pos.y + arm)),
+    ];
+    for (a, b) in segs {
+        canvas.draw_line(a, b, outline, 3.0);
+        canvas.draw_line(a, b, fg, 1.4);
+    }
+}
+
+fn hit_test_resize_handle(sel: Rect, pos: Point) -> Option<ResizeHandle> {
+    let r = 8.0f32;
+    let mx = sel.x + sel.width * 0.5;
+    let my = sel.y + sel.height * 0.5;
+    let handles = [
+        (ResizeHandle::Nw, sel.x, sel.y),
+        (ResizeHandle::Ne, sel.right(), sel.y),
+        (ResizeHandle::Se, sel.right(), sel.bottom()),
+        (ResizeHandle::Sw, sel.x, sel.bottom()),
+        (ResizeHandle::N, mx, sel.y),
+        (ResizeHandle::E, sel.right(), my),
+        (ResizeHandle::S, mx, sel.bottom()),
+        (ResizeHandle::W, sel.x, my),
+    ];
+    for (kind, hx, hy) in handles {
+        if (pos.x - hx).abs() <= r && (pos.y - hy).abs() <= r {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+fn cursor_for_resize_handle(handle: ResizeHandle) -> CursorIcon {
+    match handle {
+        ResizeHandle::N | ResizeHandle::S => CursorIcon::ResizeNs,
+        ResizeHandle::E | ResizeHandle::W => CursorIcon::ResizeEw,
+        ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw => {
+            CursorIcon::Move
+        }
+    }
+}
+
+fn apply_resize_handle(orig: Rect, handle: ResizeHandle, pos: Point, viewport: Size) -> Rect {
+    let px = pos.x.clamp(0.0, viewport.width);
+    let py = pos.y.clamp(0.0, viewport.height);
+    let mut left = orig.x;
+    let mut top = orig.y;
+    let mut right = orig.right();
+    let mut bottom = orig.bottom();
+    match handle {
+        ResizeHandle::Nw => {
+            left = px;
+            top = py;
+        }
+        ResizeHandle::N => {
+            top = py;
+        }
+        ResizeHandle::Ne => {
+            right = px;
+            top = py;
+        }
+        ResizeHandle::E => {
+            right = px;
+        }
+        ResizeHandle::Se => {
+            right = px;
+            bottom = py;
+        }
+        ResizeHandle::S => {
+            bottom = py;
+        }
+        ResizeHandle::Sw => {
+            left = px;
+            bottom = py;
+        }
+        ResizeHandle::W => {
+            left = px;
+        }
+    }
+    let x0 = left.min(right);
+    let y0 = top.min(bottom);
+    let w = (right - left).abs().max(8.0).min(viewport.width - x0);
+    let h = (bottom - top).abs().max(8.0).min(viewport.height - y0);
+    Rect::new(x0, y0, w, h)
 }
