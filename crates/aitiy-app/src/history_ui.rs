@@ -96,21 +96,22 @@ impl HistoryPalette {
                 card_border: Color::from_hex(0x334155),
                 inner_bg: Color::from_hex(0x1E293B).with_alpha(0.75),
                 pill_track_bg: Color::from_hex(0x0F172A),
-                pill_active_bg: Color::from_hex(0xF8FAFC),
-                pill_active_fg: Color::from_hex(0x0F172A),
+                // Soft Morandi slate-blue active sub-tab pill matching top Control Center tabs
+                pill_active_bg: Color::from_hex(0x4A6B82),
+                pill_active_fg: Color::WHITE,
                 tag_bg: Color::from_hex(0x1E293B),
                 text_primary: Color::from_hex(0xF8FAFC),
                 text_muted: Color::from_hex(0x94A3B8),
             }
         } else {
-            // Crisp clean white & soft gray palette matching the reference screenshot!
+            // Crisp clean white & soft gray palette with Morandi dusty slate-blue active sub-tab
             Self {
                 dark: false,
                 card_bg: Color::WHITE,
                 card_border: Color::from_hex(0xE5E7EB),
                 inner_bg: Color::from_hex(0xF3F4F6),
                 pill_track_bg: Color::from_hex(0xF3F4F6),
-                pill_active_bg: Color::from_hex(0x111827),
+                pill_active_bg: Color::from_hex(0x6E8CA0),
                 pill_active_fg: Color::WHITE,
                 tag_bg: Color::from_hex(0xF3F4F6),
                 text_primary: Color::from_hex(0x111827),
