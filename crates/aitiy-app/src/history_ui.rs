@@ -8,6 +8,8 @@ use zui_core::{Color, CornerRadius, Point, Rect};
 use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle};
 use zui_widgets::{paint_icon, IconKind};
 
+use crate::theme::{paint_tooltip, ThemeFonts, ThemeRadii, ThemeTokens, TypeScale};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryCategory {
     All,
@@ -85,38 +87,50 @@ pub struct HistoryPalette {
     pub tag_bg: Color,
     pub text_primary: Color,
     pub text_muted: Color,
+    pub accent_fill: Color,
+    pub accent_text: Color,
+    pub accent_tint: Color,
+    pub accent_border: Color,
 }
 
 impl HistoryPalette {
     pub fn for_theme(dark: bool) -> Self {
-        if dark {
-            Self {
-                dark: true,
-                card_bg: Color::from_hex(0x0F172A).with_alpha(0.86),
-                card_border: Color::from_hex(0x334155),
-                inner_bg: Color::from_hex(0x1E293B).with_alpha(0.75),
-                pill_track_bg: Color::from_hex(0x0F172A),
-                // Soft Morandi slate-blue active sub-tab pill matching top Control Center tabs
-                pill_active_bg: Color::from_hex(0x4A6B82),
-                pill_active_fg: Color::WHITE,
-                tag_bg: Color::from_hex(0x1E293B),
-                text_primary: Color::from_hex(0xF8FAFC),
-                text_muted: Color::from_hex(0x94A3B8),
-            }
-        } else {
-            // Crisp clean white & soft gray palette with Morandi dusty slate-blue active sub-tab
-            Self {
-                dark: false,
-                card_bg: Color::WHITE,
-                card_border: Color::from_hex(0xE5E7EB),
-                inner_bg: Color::from_hex(0xF3F4F6),
-                pill_track_bg: Color::from_hex(0xF3F4F6),
-                pill_active_bg: Color::from_hex(0x6E8CA0),
-                pill_active_fg: Color::WHITE,
-                tag_bg: Color::from_hex(0xF3F4F6),
-                text_primary: Color::from_hex(0x111827),
-                text_muted: Color::from_hex(0x6B7280),
-            }
+        let t = ThemeTokens::for_mode(dark);
+        Self {
+            dark: t.dark,
+            card_bg: if dark {
+                Color::from_hex(0x0F172A).with_alpha(0.86)
+            } else {
+                Color::WHITE
+            },
+            card_border: if dark {
+                Color::from_hex(0x334155)
+            } else {
+                Color::from_hex(0xCBD5E1)
+            },
+            inner_bg: if dark {
+                Color::from_hex(0x1E293B).with_alpha(0.75)
+            } else {
+                t.surface_subtle
+            },
+            pill_track_bg: if dark {
+                Color::from_hex(0x0F172A)
+            } else {
+                t.surface_subtle
+            },
+            pill_active_bg: t.accent_fill,
+            pill_active_fg: Color::WHITE,
+            tag_bg: if dark {
+                Color::from_hex(0x1E293B)
+            } else {
+                t.surface_subtle
+            },
+            text_primary: t.text_primary,
+            text_muted: t.text_muted,
+            accent_fill: t.accent_fill,
+            accent_text: t.accent_text,
+            accent_tint: t.accent_tint,
+            accent_border: t.accent_border,
         }
     }
 }
@@ -340,6 +354,7 @@ pub fn paint_unified_history(
     captures: &mut HistoryStore,
     clipboard: &mut ClipboardHistoryStore,
     dark: bool,
+    clear_confirming: bool,
 ) {
     let pal = HistoryPalette::for_theme(dark);
 
@@ -453,14 +468,14 @@ pub fn paint_unified_history(
     } else {
         for c in &layout.cards {
             let card_hovered = cursor_pos.is_some_and(|p| c.card.contains(p));
-            canvas.fill_rounded_rect(c.card, CornerRadius::uniform(12.0), pal.card_bg);
+            canvas.fill_rounded_rect(c.card, CornerRadius::uniform(ThemeRadii::CARD), pal.card_bg);
             canvas.stroke_rounded_rect(
                 c.card,
-                CornerRadius::uniform(12.0),
+                CornerRadius::uniform(ThemeRadii::CARD),
                 if c.item.pinned {
-                    Color::from_hex(0xF59E0B).with_alpha(0.75)
+                    Color::from_hex(0xD97706).with_alpha(0.78)
                 } else if card_hovered {
-                    Color::from_hex(0x38BDF8).with_alpha(0.8)
+                    pal.accent_border
                 } else {
                     pal.card_border
                 },
@@ -485,7 +500,7 @@ pub fn paint_unified_history(
                 &c.item.header_meta,
                 Rect::new(c.card.x + 28.0, c.card.y + 6.0, c.card.width - 36.0, 19.0),
                 &TextStyle {
-                    font_family: "Segoe UI".into(),
+                    font_family: "Microsoft YaHei UI".into(),
                     font_size: 11.0,
                     color: pal.text_muted,
                     ..Default::default()
@@ -602,18 +617,14 @@ pub fn paint_unified_history(
             canvas.fill_rounded_rect(
                 c.btn_plus,
                 CornerRadius::uniform(5.0),
-                if plus_hov {
-                    Color::from_hex(0x0284C7).with_alpha(0.22)
-                } else {
-                    pal.tag_bg
-                },
+                if plus_hov { pal.accent_tint } else { pal.tag_bg },
             );
             paint_icon(
                 canvas,
                 IconKind::Plus,
                 Rect::new(c.btn_plus.x + 5.0, c.btn_plus.y + 4.5, 10.0, 10.0),
                 if plus_hov {
-                    Color::from_hex(0x0284C7)
+                    pal.accent_text
                 } else {
                     pal.text_muted
                 },
@@ -624,31 +635,35 @@ pub fn paint_unified_history(
                 canvas.fill_rounded_rect(
                     p_rect,
                     CornerRadius::uniform(5.0),
-                    Color::from_hex(0xF59E0B).with_alpha(0.18),
+                    Color::from_hex(0xF59E0B).with_alpha(0.16),
                 );
                 canvas.draw_text(
                     "已固定",
                     p_rect,
                     &TextStyle {
                         font_family: "Microsoft YaHei UI".into(),
-                        font_size: 9.6,
-                        weight: FontWeight::Regular,
-                        color: Color::from_hex(0xD97706),
+                        font_size: 9.8,
+                        weight: FontWeight::SemiBold,
+                        color: if pal.dark {
+                            Color::from_hex(0xFBBF24)
+                        } else {
+                            Color::from_hex(0x92400E)
+                        },
                         align: TextAlign::Center,
                         ..Default::default()
                     },
                 );
             }
 
-            // Bottom-right "晾起来" pill button (mirrors SnowAir Rack Basket -> hang back to clothesline)
+            // Bottom-right "晾起来" pill button (unified Morandi accent)
             let rack_hov = cursor_pos.is_some_and(|p| c.btn_rack.contains(p));
             canvas.fill_rounded_rect(
                 c.btn_rack,
                 CornerRadius::uniform(5.0),
                 if rack_hov {
-                    Color::from_hex(0x0284C7)
+                    pal.accent_fill
                 } else {
-                    Color::from_hex(0x0284C7).with_alpha(0.12)
+                    pal.accent_tint
                 },
             );
             canvas.draw_text(
@@ -656,12 +671,12 @@ pub fn paint_unified_history(
                 c.btn_rack,
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
-                    font_size: 9.6,
+                    font_size: 9.8,
                     weight: FontWeight::Regular,
                     color: if rack_hov {
                         Color::WHITE
                     } else {
-                        Color::from_hex(0x0284C7)
+                        pal.accent_text
                     },
                     align: TextAlign::Center,
                     ..Default::default()
@@ -720,28 +735,41 @@ pub fn paint_unified_history(
         },
     );
 
-    // Vivid solid red Clear button matching reference `清空剪切板`!
+    // Accessible red Clear button (#DC2626 >= 4.83:1 with white text) + inline two-step confirm
+    let tokens = ThemeTokens::for_mode(dark);
     let clear_hov = cursor_pos.is_some_and(|p| layout.btn_clear.contains(p));
-    let clear_lbl = match category {
-        HistoryCategory::Clipboard => "清空剪切板",
-        HistoryCategory::All => "清空全部历史",
-        _ => "清空截图历史",
+    let clear_lbl = if clear_confirming {
+        "确认清空？"
+    } else {
+        match category {
+            HistoryCategory::Clipboard => "清空剪切板",
+            HistoryCategory::All => "清空全部历史",
+            _ => "清空截图历史",
+        }
     };
     canvas.fill_rounded_rect(
         layout.btn_clear,
-        CornerRadius::uniform(8.0),
-        if clear_hov {
-            Color::from_hex(0xDC2626)
+        CornerRadius::uniform(ThemeRadii::CONTROL),
+        if clear_confirming || clear_hov {
+            tokens.danger_fill_hover
         } else {
-            Color::from_hex(0xEF4444)
+            tokens.danger_fill
         },
     );
+    if clear_confirming {
+        canvas.stroke_rounded_rect(
+            layout.btn_clear,
+            CornerRadius::uniform(ThemeRadii::CONTROL),
+            tokens.status_warn_dot,
+            1.8,
+        );
+    }
     canvas.draw_text(
         clear_lbl,
         layout.btn_clear,
         &TextStyle {
-            font_family: "Microsoft YaHei UI".into(),
-            font_size: 12.0,
+            font_family: ThemeFonts::UI.into(),
+            font_size: TypeScale::LABEL,
             weight: FontWeight::Regular,
             color: Color::WHITE,
             align: TextAlign::Center,
@@ -753,13 +781,104 @@ pub fn paint_unified_history(
         &format!("历史条目: {}", layout.total_items),
         layout.count_label,
         &TextStyle {
-            font_family: "Microsoft YaHei UI".into(),
-            font_size: 12.0,
+            font_family: ThemeFonts::UI.into(),
+            font_size: TypeScale::LABEL,
             color: pal.text_muted,
             align: TextAlign::Trailing,
             ..Default::default()
         },
     );
+
+    // 4. Floating hover tooltip for icon-only controls (painted last so it stays on top)
+    if let Some(pos) = cursor_pos {
+        let mut tip: Option<(Rect, &'static str)> = None;
+        if layout.btn_filter_pinned.contains(pos) {
+            tip = Some((
+                layout.btn_filter_pinned,
+                if only_pinned { "显示全部" } else { "仅看已固定" },
+            ));
+        } else {
+            for c in &layout.cards {
+                if !c.card.contains(pos) {
+                    continue;
+                }
+                if c.btn_copy.contains(pos) {
+                    tip = Some((c.btn_copy, "复制"));
+                } else if c.btn_star_or_pin.contains(pos) {
+                    let label = match c.item.source {
+                        HistoryItemSource::Clipboard(_) => {
+                            if c.item.pinned {
+                                "取消固定"
+                            } else {
+                                "固定到顶部"
+                            }
+                        }
+                        HistoryItemSource::Capture(_) => "贴图到桌面",
+                    };
+                    tip = Some((c.btn_star_or_pin, label));
+                } else if c.btn_del.contains(pos) {
+                    tip = Some((c.btn_del, "删除"));
+                } else if c.btn_plus.contains(pos) {
+                    tip = Some((
+                        c.btn_plus,
+                        if c.item.is_text {
+                            "生成二维码"
+                        } else {
+                            "贴图到桌面"
+                        },
+                    ));
+                }
+                break;
+            }
+        }
+        if let Some((anchor, text)) = tip {
+            paint_tooltip(canvas, &tokens, area, anchor, text);
+        }
+    }
+}
+
+/// Returns a fine-grained hover signature distinguishing card body vs individual icon buttons
+/// so tooltips update immediately without redundant repaints while moving inside the same control.
+pub fn hover_signature_unified_history(layout: &UnifiedHistoryLayout, pos: Point) -> u64 {
+    for (i, (rect, _, _)) in layout.cats.iter().enumerate() {
+        if rect.contains(pos) {
+            return 100 + i as u64;
+        }
+    }
+    if layout.btn_filter_pinned.contains(pos) {
+        return 200;
+    }
+    if layout.btn_prev.contains(pos) && layout.page > 0 {
+        return 201;
+    }
+    if layout.btn_next.contains(pos) && layout.page + 1 < layout.total_pages {
+        return 202;
+    }
+    if layout.btn_clear.contains(pos) {
+        return 203;
+    }
+    for (idx, c) in layout.cards.iter().enumerate() {
+        if !c.card.contains(pos) {
+            continue;
+        }
+        let sub = if c.btn_copy.contains(pos) {
+            1
+        } else if c.btn_star_or_pin.contains(pos) {
+            2
+        } else if c.btn_del.contains(pos) {
+            3
+        } else if c.btn_plus.contains(pos) {
+            4
+        } else if c.btn_rack.contains(pos) {
+            5
+        } else if c.body.contains(pos) {
+            6
+        } else {
+            7
+        };
+        return 1000 + (idx as u64) * 16 + sub;
+    }
+    0
 }
 
 pub fn hit_test_unified_history(

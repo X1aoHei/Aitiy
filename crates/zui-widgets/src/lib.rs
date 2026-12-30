@@ -791,6 +791,12 @@ impl Button {
     }
 
     pub fn paint_at(&self, canvas: &mut dyn CanvasBackend, rect: Rect) {
+        // Subtle 1px inward tactile compression on press without shifting sibling geometry
+        let rect = if self.pressed {
+            rect.inset(EdgeInsets::all(1.0))
+        } else {
+            rect
+        };
         let fill = if self.pressed {
             self.bg_pressed
         } else if self.hovered {
@@ -1005,6 +1011,8 @@ pub struct Switch {
     pub hovered: bool,
     pub active_color: Color,
     pub inactive_color: Color,
+    /// Animated thumb progress in `[0.0, 1.0]` (`0.0` = off, `1.0` = on).
+    pub knob_t: f32,
 }
 
 impl Switch {
@@ -1014,15 +1022,42 @@ impl Switch {
             hovered: false,
             active_color,
             inactive_color,
+            knob_t: if checked { 1.0 } else { 0.0 },
         }
     }
 
-    pub fn paint_at(&self, canvas: &mut dyn CanvasBackend, rect: Rect) {
-        let track_color = if self.checked {
-            self.active_color
+    /// Advances the 140 ms thumb & track transition. Returns `true` while still animating.
+    pub fn step_anim(&mut self, dt_secs: f32) -> bool {
+        let target = if self.checked { 1.0 } else { 0.0 };
+        let diff = target - self.knob_t;
+        if diff.abs() < 0.005 {
+            self.knob_t = target;
+            return false;
+        }
+        let step = (dt_secs / 0.14).clamp(0.02, 1.0);
+        if diff > 0.0 {
+            self.knob_t = (self.knob_t + step).min(1.0);
         } else {
-            self.inactive_color
-        };
+            self.knob_t = (self.knob_t - step).max(0.0);
+        }
+        (target - self.knob_t).abs() >= 0.005
+    }
+
+    /// Returns `true` if `knob_t` has not yet settled on `checked`.
+    pub fn is_animating(&self) -> bool {
+        let target = if self.checked { 1.0 } else { 0.0 };
+        (target - self.knob_t).abs() >= 0.005
+    }
+
+    pub fn paint_at(&self, canvas: &mut dyn CanvasBackend, rect: Rect) {
+        let t = self.knob_t.clamp(0.0, 1.0);
+        let ease = t * t * (3.0 - 2.0 * t);
+        let track_color = Color::rgba(
+            self.inactive_color.r + (self.active_color.r - self.inactive_color.r) * ease,
+            self.inactive_color.g + (self.active_color.g - self.inactive_color.g) * ease,
+            self.inactive_color.b + (self.active_color.b - self.inactive_color.b) * ease,
+            self.inactive_color.a + (self.active_color.a - self.inactive_color.a) * ease,
+        );
         let r = rect.height * 0.5;
         canvas.fill_rounded_rect(rect, CornerRadius::uniform(r), track_color);
         if self.hovered {
@@ -1035,11 +1070,9 @@ impl Switch {
         }
 
         let knob_r = (rect.height - 6.0) * 0.5;
-        let knob_x = if self.checked {
-            rect.right() - r
-        } else {
-            rect.x + r
-        };
+        let x0 = rect.x + r;
+        let x1 = rect.right() - r;
+        let knob_x = x0 + (x1 - x0) * ease;
         let knob_y = rect.y + r;
         canvas.fill_circle(Point::new(knob_x, knob_y), knob_r, Color::WHITE);
     }

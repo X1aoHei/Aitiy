@@ -12,6 +12,7 @@ mod ruler_ui;
 mod screenshot_ui;
 mod selection_ui;
 mod text_tool_ui;
+mod theme;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -53,8 +54,9 @@ use gesture_ui::{
     GestureTabState,
 };
 use history_ui::{
-    build_unified_layout, collect_unified_items, hit_test_unified_history, paint_unified_history,
-    HistoryCategory, HistoryClickAction, HistoryItemSource, UnifiedItem,
+    build_unified_layout, collect_unified_items, hit_test_unified_history,
+    hover_signature_unified_history, paint_unified_history, HistoryCategory, HistoryClickAction,
+    HistoryItemSource, UnifiedItem,
 };
 use long_preview_ui::{LongPreviewAction, LongPreviewDelegate};
 use long_screenshot_ui::{LongFinishNotice, LongScreenshotDelegate};
@@ -63,6 +65,7 @@ use monitor_ui::{
     temp_color, MonitorHostAction, MonitorSharedState, MonitorWindowDelegate,
 };
 use pin_ui::PinWindowDelegate;
+use theme::{paint_focus_ring, paint_tooltip, ThemeFonts, ThemeRadii, ThemeTokens, TypeScale};
 use rack_ui::{resize_rack_window_height, RackController, RackHostAction, RackWindowDelegate};
 use remote_ui::RemoteViewerDelegate;
 use ruler_ui::{
@@ -103,6 +106,7 @@ const TIMER_FIND_MOUSE: usize = 2;
 const TIMER_RACK_EDGE: usize = 5;
 const TIMER_CONFIG_SAVE: usize = 6;
 const TIMER_IDLE_TRIM: usize = 7;
+const TIMER_UI_ANIM: usize = 8;
 const HOTKEY_SCREENSHOT: i32 = 1;
 const HOTKEY_SELECTION: i32 = 2;
 const HOTKEY_CLIPBOARD: i32 = 3;
@@ -2661,6 +2665,11 @@ struct SettingsWindowDelegate {
     self_hwnd: Rc<RefCell<HWND>>,
     right_tab: RightTab,
     drawer_open: bool,
+    drawer_progress: f32,
+    ui_anim_timer_armed: bool,
+    ui_anim_last_tick: Instant,
+    kbd_focus: Option<usize>,
+    clear_confirm_until: Option<Instant>,
     gesture_tab: GestureTabState,
     last_caret_phase: bool,
     caret_timer_armed: bool,
@@ -2709,10 +2718,8 @@ impl SettingsWindowDelegate {
                 s.config.paused,
             )
         };
-        let blue = Color::from_hex(0x3B82F6);
-        let green = Color::from_hex(0x10B981);
-        let cyan = Color::from_hex(0x06B6D4);
-        let amber = Color::from_hex(0xF59E0B);
+        let morandi = Color::from_hex(0x557287);
+        let amber = Color::from_hex(0xD97706);
         let muted = Color::from_hex(0x475569);
         Self {
             shared,
@@ -2724,6 +2731,11 @@ impl SettingsWindowDelegate {
             self_hwnd,
             right_tab: RightTab::Gestures,
             drawer_open: false,
+            drawer_progress: 0.0,
+            ui_anim_timer_armed: false,
+            ui_anim_last_tick: Instant::now(),
+            kbd_focus: None,
+            clear_confirm_until: None,
             gesture_tab: GestureTabState::new(),
             last_caret_phase: false,
             caret_timer_armed: false,
@@ -2737,11 +2749,11 @@ impl SettingsWindowDelegate {
             history_only_pinned: false,
             history_page: 0,
             cursor_pos: None,
-            sw_gesture: Switch::new(gesture_on, blue, muted),
-            sw_keyecho: Switch::new(keyecho_on, green, muted),
-            sw_findmouse: Switch::new(findmouse_on, cyan, muted),
+            sw_gesture: Switch::new(gesture_on, morandi, muted),
+            sw_keyecho: Switch::new(keyecho_on, morandi, muted),
+            sw_findmouse: Switch::new(findmouse_on, morandi, muted),
             sw_paused: Switch::new(paused, amber, muted),
-            sw_autostart: Switch::new(is_autostart_enabled(), Color::from_hex(0x8B5CF6), muted),
+            sw_autostart: Switch::new(is_autostart_enabled(), morandi, muted),
             btn_screenshot: Button::new(
                 "屏幕截图",
                 Color::from_hex(0x0F172A),
@@ -2749,7 +2761,7 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::Camera)
-            .with_icon_badge(Color::from_hex(0x059669))
+            .with_icon_badge(Color::from_hex(0x557287))
             .with_subtitle("Ctrl+Alt+A")
             .with_radius(10.0),
             btn_lua_demo: Button::new(
@@ -2759,7 +2771,7 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::Code)
-            .with_icon_badge(Color::from_hex(0x7C3AED))
+            .with_icon_badge(Color::from_hex(0x64748B))
             .with_subtitle("运行扩展")
             .with_radius(10.0),
             btn_remote_host: Button::new(
@@ -2769,7 +2781,7 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::ScreenShare)
-            .with_icon_badge(Color::from_hex(0x0284C7))
+            .with_icon_badge(Color::from_hex(0x557287))
             .with_subtitle("局域网共享")
             .with_radius(10.0),
             btn_test_find: Button::new(
@@ -2779,13 +2791,13 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::Spotlight)
-            .with_icon_badge(Color::from_hex(0x0891B2))
+            .with_icon_badge(Color::from_hex(0x64748B))
             .with_subtitle("聚光灯高亮")
             .with_radius(10.0),
             btn_theme: Button::new(
                 "深浅主题",
                 Color::from_hex(0x1E293B),
-                Color::from_hex(0x2563EB),
+                Color::from_hex(0x557287),
                 Color::WHITE,
             )
             .with_icon(IconKind::Theme)
@@ -2823,7 +2835,6 @@ impl SettingsWindowDelegate {
         // Every titlebar control shares the exact vertical centerline y = 27.0
         let btn_close = Rect::new(size.width - 48.0, 13.0, 32.0, 28.0);
         let btn_min = Rect::new(size.width - 86.0, 13.0, 32.0, 28.0);
-        let title_repo_pill = Rect::new(202.0, 16.0, 92.0, 22.0);
         let title_mon_pill = Rect::new(btn_min.x - 320.0, 15.0, 304.0, 24.0);
 
         // Slimmed-down left sidebar (276px) + spacious right workspace (786px)
@@ -2866,10 +2877,13 @@ impl SettingsWindowDelegate {
         let btn_quit = Rect::new(btn_x + half_w + 12.0, bottom_y, half_w, bottom_row_h);
         let btn_drawer_toggle = Rect::new(btn_x, bottom_y - 14.0 - 48.0, btn_w, 48.0);
 
-        // Right-side Slide-Over Drawer for secondary preferences & extended tools
+        // Right-side Slide-Over Drawer for secondary preferences & extended tools (slides smoothly with drawer_progress)
         let drawer_w = 388.0;
+        let dp = self.drawer_progress.clamp(0.0, 1.0);
+        let drawer_ease = 1.0 - (1.0 - dp).powi(3);
+        let drawer_slide_dx = (1.0 - drawer_ease) * drawer_w;
         let drawer_panel = Rect::new(
-            size.width - drawer_w - 1.0,
+            size.width - drawer_w - 1.0 + drawer_slide_dx,
             1.0,
             drawer_w,
             (size.height - 2.0).max(560.0),
@@ -2877,6 +2891,7 @@ impl SettingsWindowDelegate {
         let dx = drawer_panel.x + 24.0;
         let dw = drawer_panel.width - 48.0;
         let btn_drawer_close = Rect::new(drawer_panel.right() - 24.0 - 28.0, 15.0, 28.0, 28.0);
+        let drawer_repo_pill = Rect::new(btn_drawer_close.x - 10.0 - 88.0, 17.0, 88.0, 24.0);
 
         let drawer_pref_card = Rect::new(dx, 100.0, dw, 168.0);
         let autostart_row = Rect::new(dx + 6.0, 106.0, dw - 12.0, 48.0);
@@ -2926,7 +2941,7 @@ impl SettingsWindowDelegate {
 
         SettingsRects {
             titlebar,
-            title_repo_pill,
+            drawer_repo_pill,
             title_mon_pill,
             btn_min,
             btn_close,
@@ -2963,6 +2978,33 @@ impl SettingsWindowDelegate {
             tab_rack,
             tab_monitor,
             tab_ruler,
+        }
+    }
+
+    /// Arms the 60 Hz `TIMER_UI_ANIM` ONLY while the Slide-Over Drawer or a `Switch` thumb
+    /// is actively animating, and immediately kills it on settlement to preserve 0 Hz idle CPU.
+    fn sync_ui_anim_timer(&mut self, hwnd: HWND) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let drawer_target = if self.drawer_open { 1.0 } else { 0.0 };
+        let animating = (drawer_target - self.drawer_progress).abs() >= 0.005
+            || self.sw_gesture.is_animating()
+            || self.sw_keyecho.is_animating()
+            || self.sw_findmouse.is_animating()
+            || self.sw_paused.is_animating()
+            || self.sw_autostart.is_animating();
+        if animating && !self.ui_anim_timer_armed {
+            self.ui_anim_timer_armed = true;
+            self.ui_anim_last_tick = Instant::now();
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_UI_ANIM, 16, None);
+            }
+        } else if !animating && self.ui_anim_timer_armed {
+            self.ui_anim_timer_armed = false;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_UI_ANIM);
+            }
         }
     }
 
@@ -3493,7 +3535,7 @@ fn truncate_middle_path(s: &str, max_chars: usize) -> String {
 
 struct SettingsRects {
     titlebar: Rect,
-    title_repo_pill: Rect,
+    drawer_repo_pill: Rect,
     title_mon_pill: Rect,
     btn_min: Rect,
     btn_close: Rect,
@@ -3545,131 +3587,83 @@ impl WindowDelegate for SettingsWindowDelegate {
 
         canvas.clear(Color::TRANSPARENT);
 
-        let (bg, card_bg, row_bg, border, text_primary, text_muted) = if dark {
-            (
-                Color::from_hex(0x0B1120).with_alpha(0.97),
-                Color::from_hex(0x111827).with_alpha(0.94),
-                Color::from_hex(0x1A2333).with_alpha(0.72),
-                Color::from_hex(0x334155).with_alpha(0.55),
-                Color::from_hex(0xF1F5F9),
-                Color::from_hex(0x94A3B8),
-            )
-        } else {
-            (
-                Color::from_hex(0xF4F6F9).with_alpha(0.98),
-                Color::from_hex(0xFFFFFF).with_alpha(0.98),
-                Color::from_hex(0xF1F5F9),
-                Color::from_hex(0xCBD5E1).with_alpha(0.70),
-                Color::from_hex(0x0F172A),
-                Color::from_hex(0x64748B),
-            )
-        };
+        let t = ThemeTokens::for_mode(dark);
+        let (bg, card_bg, row_bg, border, text_primary, text_muted) = (
+            t.canvas,
+            t.surface,
+            t.surface_subtle,
+            t.border,
+            t.text_primary,
+            t.text_muted,
+        );
+        let (accent_fill, accent_fill_hover, accent_text, accent_tint, accent_border) = (
+            t.accent_fill,
+            t.accent_fill_hover,
+            t.accent_text,
+            t.accent_tint,
+            t.accent_border,
+        );
+        // Keep inactive switch tracks high-contrast in both light & dark modes
+        for sw in [
+            &mut self.sw_gesture,
+            &mut self.sw_keyecho,
+            &mut self.sw_findmouse,
+            &mut self.sw_autostart,
+        ] {
+            sw.active_color = accent_fill;
+            sw.inactive_color = t.border_strong;
+        }
+        self.sw_paused.inactive_color = t.border_strong;
 
         let window_rect = Rect::new(1.0, 1.0, size.width - 2.0, size.height - 2.0);
-        canvas.fill_rounded_rect(window_rect, CornerRadius::uniform(14.0), bg);
-        canvas.stroke_rounded_rect(window_rect, CornerRadius::uniform(14.0), border, 1.0);
+        canvas.fill_rounded_rect(window_rect, CornerRadius::uniform(ThemeRadii::SURFACE), bg);
+        canvas.stroke_rounded_rect(window_rect, CornerRadius::uniform(ThemeRadii::SURFACE), border, 1.0);
 
-        // Native vector Aitiy-RS app logo badge in the title bar + live status dot
+        // Native vector Bean-RS brand emblem in the title bar
         let logo_rect = Rect::new(20.0, 14.0, 26.0, 26.0);
-        canvas.fill_rounded_rect(
+        canvas.fill_rounded_rect(logo_rect, CornerRadius::uniform(ThemeRadii::CONTROL), accent_fill);
+        canvas.stroke_rounded_rect(logo_rect, CornerRadius::uniform(ThemeRadii::CONTROL), accent_border, 1.0);
+        canvas.draw_text(
+            "B",
             logo_rect,
-            CornerRadius::uniform(7.0),
-            Color::from_hex(0x0284C7),
+            &TextStyle {
+                font_family: ThemeFonts::MONO.into(),
+                font_size: TypeScale::TITLE,
+                weight: FontWeight::SemiBold,
+                color: Color::WHITE,
+                align: TextAlign::Center,
+                ..Default::default()
+            },
         );
-        canvas.stroke_rounded_rect(
-            logo_rect,
-            CornerRadius::uniform(7.0),
-            Color::from_hex(0x7DD3FC).with_alpha(0.75),
-            1.0,
-        );
-        // Geometric "A" + cyan swoop crossbar matching the embedded Windows .ico
-        canvas.draw_line(
-            Point::new(33.0, 19.5),
-            Point::new(26.5, 34.5),
-            Color::WHITE,
-            2.0,
-        );
-        canvas.draw_line(
-            Point::new(33.0, 19.5),
-            Point::new(39.5, 34.5),
-            Color::WHITE,
-            2.0,
-        );
-        canvas.draw_line(
-            Point::new(28.5, 30.0),
-            Point::new(39.0, 28.0),
-            Color::from_hex(0x7DD3FC),
-            1.6,
-        );
-        let status_dot = if state.config.paused {
-            Color::from_hex(0xF59E0B)
+        let (status_dot, status_text_col) = if state.config.paused {
+            (t.status_warn_dot, t.status_warn_text)
         } else {
-            Color::from_hex(0x10B981)
+            (t.status_ok_dot, t.status_ok_text)
         };
-        canvas.fill_circle(Point::new(44.0, 38.0), 4.0, bg);
-        canvas.fill_circle(Point::new(44.0, 38.0), 2.8, status_dot);
 
         canvas.draw_text(
-            "Aitiy-RS",
-            Rect::new(56.0, 11.0, 80.0, 32.0),
+            "Bean-RS",
+            Rect::new(56.0, 11.0, 76.0, 32.0),
             &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 15.0,
-                weight: FontWeight::Regular,
+                font_family: ThemeFonts::UI.into(),
+                font_size: TypeScale::TITLE,
+                weight: FontWeight::SemiBold,
                 color: text_primary,
                 ..Default::default()
             },
         );
-        // Clean live service state pill beside brand name (aligned on y = 27.0)
-        let st_pill = Rect::new(138.0, 16.0, 54.0, 22.0);
-        canvas.fill_rounded_rect(st_pill, CornerRadius::uniform(11.0), status_dot.with_alpha(0.16));
+        // Single accessible service state pill beside brand name (aligned on y = 27.0)
+        let st_pill = Rect::new(136.0, 16.0, 56.0, 22.0);
+        canvas.fill_rounded_rect(st_pill, CornerRadius::uniform(11.0), status_dot.with_alpha(0.15));
         canvas.stroke_rounded_rect(st_pill, CornerRadius::uniform(11.0), status_dot.with_alpha(0.45), 0.9);
         canvas.draw_text(
             if state.config.paused { "已暂停" } else { "运行中" },
             st_pill,
             &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.2,
-                weight: FontWeight::Regular,
-                color: status_dot,
-                align: TextAlign::Center,
-                ..Default::default()
-            },
-        );
-
-        // Clickable GitHub repository pill right beside status badge
-        let repo_hov = self.cursor_pos.is_some_and(|p| r.title_repo_pill.contains(p));
-        canvas.fill_rounded_rect(
-            r.title_repo_pill,
-            CornerRadius::uniform(11.0),
-            if repo_hov {
-                Color::from_hex(0x0284C7).with_alpha(0.22)
-            } else {
-                row_bg
-            },
-        );
-        canvas.stroke_rounded_rect(
-            r.title_repo_pill,
-            CornerRadius::uniform(11.0),
-            if repo_hov {
-                Color::from_hex(0x38BDF8).with_alpha(0.8)
-            } else {
-                border.with_alpha(0.65)
-            },
-            0.9,
-        );
-        canvas.draw_text(
-            "GitHub 源码 ↗",
-            r.title_repo_pill,
-            &TextStyle {
-                font_family: "Microsoft YaHei UI".into(),
-                font_size: 10.2,
-                weight: FontWeight::Regular,
-                color: if repo_hov {
-                    Color::from_hex(0x38BDF8)
-                } else {
-                    text_muted
-                },
+                font_family: ThemeFonts::UI.into(),
+                font_size: TypeScale::CAPTION,
+                weight: FontWeight::SemiBold,
+                color: status_text_col,
                 align: TextAlign::Center,
                 ..Default::default()
             },
@@ -3686,17 +3680,13 @@ impl WindowDelegate for SettingsWindowDelegate {
         canvas.fill_rounded_rect(
             r.title_mon_pill,
             CornerRadius::uniform(13.0),
-            if mon_pill_hov {
-                Color::from_hex(0x0284C7).with_alpha(0.20)
-            } else {
-                row_bg
-            },
+            if mon_pill_hov { accent_tint } else { row_bg },
         );
         canvas.stroke_rounded_rect(
             r.title_mon_pill,
             CornerRadius::uniform(13.0),
             if mon_pill_hov {
-                Color::from_hex(0x38BDF8).with_alpha(0.75)
+                accent_border
             } else {
                 border.with_alpha(0.65)
             },
@@ -3794,15 +3784,15 @@ impl WindowDelegate for SettingsWindowDelegate {
         );
 
         let label_style = TextStyle {
-            font_family: "Microsoft YaHei UI".into(),
-            font_size: 13.0,
+            font_family: ThemeFonts::UI.into(),
+            font_size: TypeScale::BODY,
             weight: FontWeight::Regular,
             color: text_primary,
             ..Default::default()
         };
         let sub_style = TextStyle {
-            font_family: "Microsoft YaHei UI".into(),
-            font_size: 10.6,
+            font_family: ThemeFonts::UI.into(),
+            font_size: TypeScale::CAPTION,
             weight: FontWeight::Regular,
             color: text_muted,
             ..Default::default()
@@ -3859,7 +3849,7 @@ impl WindowDelegate for SettingsWindowDelegate {
             r.btn_drawer_toggle,
             CornerRadius::uniform(10.0),
             if self.drawer_open || drawer_hov {
-                Color::from_hex(0x0284C7).with_alpha(if dark { 0.16 } else { 0.08 })
+                accent_tint
             } else {
                 row_bg
             },
@@ -3868,7 +3858,7 @@ impl WindowDelegate for SettingsWindowDelegate {
             r.btn_drawer_toggle,
             CornerRadius::uniform(10.0),
             if self.drawer_open || drawer_hov {
-                Color::from_hex(0x38BDF8).with_alpha(0.70)
+                accent_border
             } else {
                 border
             },
@@ -3919,7 +3909,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                 font_size: 16.0,
                 weight: FontWeight::Regular,
                 color: if self.drawer_open || drawer_hov {
-                    Color::from_hex(0x38BDF8)
+                    accent_text
                 } else {
                     text_muted
                 },
@@ -3975,14 +3965,9 @@ impl WindowDelegate for SettingsWindowDelegate {
         for (rect, label, active) in tab_items {
             let hovered = self.cursor_pos.is_some_and(|p| rect.contains(p));
             if active {
-                // Soft Morandi dusty slate-blue active pill (avoids harsh pure black in light mode)
-                let (fill, stroke) = if dark {
-                    (Color::from_hex(0x4A6B82), Color::from_hex(0x6E95B0).with_alpha(0.55))
-                } else {
-                    (Color::from_hex(0x6E8CA0), Color::from_hex(0x5B788C).with_alpha(0.45))
-                };
-                canvas.fill_rounded_rect(rect, CornerRadius::uniform(7.5), fill);
-                canvas.stroke_rounded_rect(rect, CornerRadius::uniform(7.5), stroke, 0.9);
+                // WCAG AA Morandi dusty slate-blue active pill (>= 5.07:1 white text contrast)
+                canvas.fill_rounded_rect(rect, CornerRadius::uniform(7.5), accent_fill);
+                canvas.stroke_rounded_rect(rect, CornerRadius::uniform(7.5), accent_border, 0.9);
             } else if hovered {
                 canvas.fill_rounded_rect(
                     rect,
@@ -4103,6 +4088,9 @@ impl WindowDelegate for SettingsWindowDelegate {
                 self.history_page,
             );
             let st = &mut *state;
+            let clear_confirming = self
+                .clear_confirm_until
+                .is_some_and(|until| Instant::now() < until);
             paint_unified_history(
                 canvas,
                 r.right_card,
@@ -4113,17 +4101,42 @@ impl WindowDelegate for SettingsWindowDelegate {
                 &mut st.history,
                 &mut st.clipboard_history,
                 dark,
+                clear_confirming,
             );
         }
 
+        // Keyboard focus ring for primary controls & tabs when navigating via Tab / Shift+Tab
+        if !self.drawer_open {
+            if let Some(fidx) = self.kbd_focus {
+                let (frect, frad) = match fidx {
+                    0 => (r.sw_rows[0], ThemeRadii::CONTROL),
+                    1 => (r.sw_rows[1], ThemeRadii::CONTROL),
+                    2 => (r.sw_rows[2], ThemeRadii::CONTROL),
+                    3 => (r.sw_rows[3], ThemeRadii::CONTROL),
+                    4 => (r.btn_screenshot, 10.0),
+                    5 => (r.btn_drawer_toggle, 10.0),
+                    6 => (r.btn_theme, 9.0),
+                    7 => (r.btn_quit, 9.0),
+                    8 => (r.tab_gestures, ThemeRadii::CONTROL),
+                    9 => (r.tab_rack, ThemeRadii::CONTROL),
+                    10 => (r.tab_monitor, ThemeRadii::CONTROL),
+                    11 => (r.tab_ruler, ThemeRadii::CONTROL),
+                    _ => (r.tab_history, ThemeRadii::CONTROL),
+                };
+                paint_focus_ring(canvas, &t, frect, frad);
+            }
+        }
+
         // Slide-Over Drawer for secondary preferences (Autostart, KeyEcho Pos, Scroll Key, OCR) & Extended Tools
-        if self.drawer_open {
+        if self.drawer_open || self.drawer_progress > 0.005 {
+            let dp = self.drawer_progress.clamp(0.0, 1.0);
+            let drawer_ease = 1.0 - (1.0 - dp).powi(3);
             let scrim = if dark {
-                Color::rgba(0.01, 0.02, 0.05, 0.50)
+                Color::rgba(0.01, 0.02, 0.05, 0.50 * drawer_ease)
             } else {
-                Color::rgba(0.06, 0.10, 0.18, 0.22)
+                Color::rgba(0.06, 0.10, 0.18, 0.22 * drawer_ease)
             };
-            canvas.fill_rounded_rect(window_rect, CornerRadius::uniform(14.0), scrim);
+            canvas.fill_rounded_rect(window_rect, CornerRadius::uniform(ThemeRadii::SURFACE), scrim);
 
             // Soft left drop shadow edge + Drawer card panel
             canvas.fill_rect(
@@ -4137,15 +4150,39 @@ impl WindowDelegate for SettingsWindowDelegate {
             let dx = r.drawer_panel.x + 24.0;
             let dw = r.drawer_panel.width - 48.0;
 
-            // Drawer Header
+            // Drawer Header (+ GitHub repository shortcut moved here from main titlebar)
             canvas.draw_text(
                 "更多设置与工具",
-                Rect::new(dx, 14.0, 220.0, 30.0),
+                Rect::new(dx, 14.0, 150.0, 30.0),
                 &TextStyle {
                     font_family: "Microsoft YaHei UI".into(),
                     font_size: 14.5,
-                    weight: FontWeight::Regular,
+                    weight: FontWeight::SemiBold,
                     color: text_primary,
+                    ..Default::default()
+                },
+            );
+            let repo_hov = self.cursor_pos.is_some_and(|p| r.drawer_repo_pill.contains(p));
+            canvas.fill_rounded_rect(
+                r.drawer_repo_pill,
+                CornerRadius::uniform(12.0),
+                if repo_hov { accent_tint } else { row_bg },
+            );
+            canvas.stroke_rounded_rect(
+                r.drawer_repo_pill,
+                CornerRadius::uniform(12.0),
+                if repo_hov { accent_border } else { border },
+                0.9,
+            );
+            canvas.draw_text(
+                "GitHub 源码",
+                r.drawer_repo_pill,
+                &TextStyle {
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: 10.6,
+                    weight: FontWeight::Regular,
+                    color: if repo_hov { accent_text } else { text_muted },
+                    align: TextAlign::Center,
                     ..Default::default()
                 },
             );
@@ -4187,8 +4224,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                     ..Default::default()
                 },
             );
-            canvas.fill_rounded_rect(r.drawer_pref_card, CornerRadius::uniform(12.0), row_bg);
-            canvas.stroke_rounded_rect(r.drawer_pref_card, CornerRadius::uniform(12.0), border, 1.0);
+            canvas.fill_rounded_rect(r.drawer_pref_card, CornerRadius::uniform(ThemeRadii::CARD), row_bg);
+            canvas.stroke_rounded_rect(r.drawer_pref_card, CornerRadius::uniform(ThemeRadii::CARD), border, 1.0);
 
             // Row 1.1: Autostart
             if self.cursor_pos.is_some_and(|p| r.autostart_row.contains(p)) {
@@ -4235,16 +4272,16 @@ impl WindowDelegate for SettingsWindowDelegate {
                 let active = state.config.key_echo_position == *pos;
                 let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
                 let pill_bg = if active {
-                    Color::from_hex(0x10B981).with_alpha(0.88 * pos_alpha)
+                    accent_fill.with_alpha(pos_alpha)
                 } else if hov {
-                    Color::from_hex(0x10B981).with_alpha(0.16 * pos_alpha)
+                    accent_tint.with_alpha(accent_tint.a * pos_alpha)
                 } else {
                     card_bg
                 };
                 let pill_border = if active {
-                    Color::from_hex(0x10B981).with_alpha(0.9 * pos_alpha)
+                    accent_border.with_alpha(pos_alpha)
                 } else if hov {
-                    Color::from_hex(0x10B981).with_alpha(0.45 * pos_alpha)
+                    accent_border.with_alpha(0.7 * pos_alpha)
                 } else {
                     border
                 };
@@ -4256,7 +4293,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                     &TextStyle {
                         font_family: "Microsoft YaHei UI".into(),
                         font_size: 11.2,
-                        weight: FontWeight::Regular,
+                        weight: if active {
+                            FontWeight::SemiBold
+                        } else {
+                            FontWeight::Regular
+                        },
                         color: if active {
                             Color::WHITE.with_alpha(pos_alpha)
                         } else {
@@ -4291,16 +4332,16 @@ impl WindowDelegate for SettingsWindowDelegate {
             let sk_name = format_vk_short_name(state.config.long_scroll_toggle_vk);
             let sk_hov = self.cursor_pos.is_some_and(|p| r.btn_scroll_key.contains(p));
             let sk_bg = if rebinding {
-                Color::from_hex(0xD97706)
+                Color::from_hex(0xB45309)
             } else if sk_hov {
-                Color::from_hex(0x0284C7).with_alpha(0.18)
+                accent_tint
             } else {
                 card_bg
             };
             let sk_border = if rebinding {
-                Color::from_hex(0xF59E0B)
+                Color::from_hex(0xD97706)
             } else if sk_hov {
-                Color::from_hex(0x38BDF8)
+                accent_border
             } else {
                 border
             };
@@ -4335,23 +4376,21 @@ impl WindowDelegate for SettingsWindowDelegate {
                     ..Default::default()
                 },
             );
-            canvas.fill_rounded_rect(r.ocr_card, CornerRadius::uniform(12.0), row_bg);
-            canvas.stroke_rounded_rect(r.ocr_card, CornerRadius::uniform(12.0), border, 1.0);
+            canvas.fill_rounded_rect(r.ocr_card, CornerRadius::uniform(ThemeRadii::CARD), row_bg);
+            canvas.stroke_rounded_rect(r.ocr_card, CornerRadius::uniform(ThemeRadii::CARD), border, 1.0);
             for (idx, mode) in OcrEngineMode::ALL.iter().enumerate() {
                 let pr = r.ocr_mode_pills[idx];
                 let active = state.config.ocr_engine == *mode;
                 let hov = self.cursor_pos.is_some_and(|p| pr.contains(p));
                 let bg = if active {
-                    Color::from_hex(0x7C3AED).with_alpha(0.88)
+                    accent_fill
                 } else if hov {
-                    Color::from_hex(0x8B5CF6).with_alpha(0.18)
+                    accent_tint
                 } else {
                     card_bg
                 };
-                let bd = if active {
-                    Color::from_hex(0x8B5CF6).with_alpha(0.9)
-                } else if hov {
-                    Color::from_hex(0x8B5CF6).with_alpha(0.5)
+                let bd = if active || hov {
+                    accent_border
                 } else {
                     border
                 };
@@ -4363,7 +4402,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                     &TextStyle {
                         font_family: "Microsoft YaHei UI".into(),
                         font_size: 11.2,
-                        weight: FontWeight::Regular,
+                        weight: if active {
+                            FontWeight::SemiBold
+                        } else {
+                            FontWeight::Regular
+                        },
                         color: if active { Color::WHITE } else { text_primary.with_alpha(0.88) },
                         align: TextAlign::Center,
                         ..Default::default()
@@ -4381,21 +4424,21 @@ impl WindowDelegate for SettingsWindowDelegate {
                     Color::from_hex(0xF59E0B),
                     "正在下载 PP-OCRv4 模型...",
                     "下载中...",
-                    Color::from_hex(0xD97706),
+                    Color::from_hex(0xB45309),
                 )
             } else if state.ocr_model_ready {
                 (
                     Color::from_hex(0x10B981),
                     "PP-OCRv4 本地模型已就绪",
                     "打开目录",
-                    Color::from_hex(0x059669),
+                    accent_fill,
                 )
             } else {
                 (
-                    Color::from_hex(0x94A3B8),
+                    text_muted,
                     "未下载模型 · 原生增强",
                     "下载模型 15M",
-                    Color::from_hex(0x7C3AED),
+                    accent_fill,
                 )
             };
             canvas.fill_circle(Point::new(dx + 18.0, 387.0), 3.2, ocr_dot);
@@ -4486,11 +4529,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                     font_size: 11.6,
                     weight: FontWeight::Regular,
                     color: if open_hov || pick_hov || (reset_hov && is_custom_dir) {
-                        if dark {
-                            Color::from_hex(0x7DD3FC)
-                        } else {
-                            Color::from_hex(0x5B788C)
-                        }
+                        accent_text
                     } else {
                         text_muted
                     },
@@ -4508,17 +4547,13 @@ impl WindowDelegate for SettingsWindowDelegate {
                     font_family: "Consolas".into(),
                     font_size: 10.8,
                     weight: FontWeight::SemiBold,
-                    color: if dark {
-                        Color::from_hex(0x7DD3FC)
-                    } else {
-                        Color::from_hex(0x5B788C)
-                    },
+                    color: accent_text,
                     align: TextAlign::Trailing,
                     ..Default::default()
                 },
             );
-            canvas.fill_rounded_rect(r.data_dir_card, CornerRadius::uniform(12.0), row_bg);
-            canvas.stroke_rounded_rect(r.data_dir_card, CornerRadius::uniform(12.0), border, 1.0);
+            canvas.fill_rounded_rect(r.data_dir_card, CornerRadius::uniform(ThemeRadii::CARD), row_bg);
+            canvas.stroke_rounded_rect(r.data_dir_card, CornerRadius::uniform(ThemeRadii::CARD), border, 1.0);
 
             // Clickable path area (left): subtle hover highlight + folder glyph + truncated path
             if open_hov {
@@ -4528,15 +4563,10 @@ impl WindowDelegate for SettingsWindowDelegate {
                     border.with_alpha(0.32),
                 );
             }
-            let morandi_fg = if dark {
-                Color::from_hex(0x7DD3FC)
-            } else {
-                Color::from_hex(0x5B788C)
-            };
             paint_folder_vector_icon(
                 canvas,
                 Rect::new(r.btn_dir_open.x + 6.0, r.btn_dir_open.y + 9.0, 18.0, 18.0),
-                if open_hov { morandi_fg } else { text_muted },
+                if open_hov { accent_text } else { text_muted },
                 false,
             );
             let cur_dir_str = state.config.resolved_data_dir().to_string_lossy().into_owned();
@@ -4553,24 +4583,22 @@ impl WindowDelegate for SettingsWindowDelegate {
                     font_family: "Consolas".into(),
                     font_size: 11.2,
                     weight: FontWeight::Regular,
-                    color: if open_hov { morandi_fg } else { text_primary },
+                    color: if open_hov { accent_text } else { text_primary },
                     ..Default::default()
                 },
             );
 
             // Icon button 1: Change directory (Morandi slate-blue fill + crisp white folder-switch icon)
             let pick_bg = if pick_hov {
-                Color::from_hex(0x5B788C)
-            } else if dark {
-                Color::from_hex(0x4A6B82)
+                accent_fill_hover
             } else {
-                Color::from_hex(0x6E8CA0)
+                accent_fill
             };
             canvas.fill_rounded_rect(r.btn_dir_pick, CornerRadius::uniform(7.5), pick_bg);
             canvas.stroke_rounded_rect(
                 r.btn_dir_pick,
                 CornerRadius::uniform(7.5),
-                Color::from_hex(0x6E95B0).with_alpha(0.55),
+                accent_border,
                 0.9,
             );
             paint_folder_vector_icon(
@@ -4597,6 +4625,27 @@ impl WindowDelegate for SettingsWindowDelegate {
                     text_muted.with_alpha(0.42)
                 },
             );
+
+            // Floating hover tooltip for icon-only storage buttons
+            let dir_tip = if pick_hov {
+                Some((r.btn_dir_pick, "更改存储目录"))
+            } else if reset_hov {
+                Some((
+                    r.btn_dir_reset,
+                    if is_custom_dir {
+                        "恢复默认目录"
+                    } else {
+                        "已是默认目录"
+                    },
+                ))
+            } else if open_hov {
+                Some((r.btn_dir_open, "在资源管理器打开"))
+            } else {
+                None
+            };
+            if let Some((anchor, tip_text)) = dir_tip {
+                paint_tooltip(canvas, &t, r.drawer_panel, anchor, tip_text);
+            }
         }
     }
 
@@ -4616,6 +4665,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                         .load(Ordering::Acquire);
                     if !rebinding {
                         self.drawer_open = false;
+                        let hwnd = *self.self_hwnd.borrow();
+                        self.sync_ui_anim_timer(hwnd);
                         return EventResponse::HANDLED;
                     }
                 }
@@ -4641,6 +4692,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                         show_toast(&self.shared, hwnd, e);
                     }
                 }
+                self.sync_ui_anim_timer(hwnd);
                 return EventResponse::HANDLED;
             }
 
@@ -4660,6 +4712,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                 self.find_mouse_win.set_timer(TIMER_FIND_MOUSE, 16);
                 self.find_mouse_win.invalidate();
                 self.drawer_open = false;
+                let hwnd = *self.self_hwnd.borrow();
+                self.sync_ui_anim_timer(hwnd);
                 return EventResponse::HANDLED;
             }
 
@@ -4724,6 +4778,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                     }
                 }
                 self.drawer_open = false;
+                let hwnd = *self.self_hwnd.borrow();
+                self.sync_ui_anim_timer(hwnd);
                 return EventResponse::HANDLED;
             }
 
@@ -4749,12 +4805,14 @@ impl WindowDelegate for SettingsWindowDelegate {
                     }
                 }
                 self.drawer_open = false;
+                self.sync_ui_anim_timer(hwnd);
                 return EventResponse::HANDLED;
             }
 
             if let Event::Mouse(m) = event {
                 let drawer_hot = |p: Point| {
                     r.btn_drawer_close.contains(p)
+                        || r.drawer_repo_pill.contains(p)
                         || r.autostart_row.contains(p)
                         || r.keyecho_pos_pills.iter().any(|x| x.contains(p))
                         || r.btn_scroll_key.contains(p)
@@ -4788,6 +4846,14 @@ impl WindowDelegate for SettingsWindowDelegate {
                     if !r.drawer_panel.contains(m.position) || r.btn_drawer_close.contains(m.position)
                     {
                         self.drawer_open = false;
+                        let hwnd = *self.self_hwnd.borrow();
+                        self.sync_ui_anim_timer(hwnd);
+                        return EventResponse::HANDLED;
+                    }
+                    if r.drawer_repo_pill.contains(m.position) {
+                        shell_open(REPO_URL);
+                        let hwnd = *self.self_hwnd.borrow();
+                        show_toast(&self.shared, hwnd, "已在浏览器打开 GitHub 源码仓库");
                         return EventResponse::HANDLED;
                     }
                     if r.autostart_row.contains(m.position) && !r.sw_autostart.contains(m.position) {
@@ -4811,6 +4877,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                                 show_toast(&self.shared, hwnd, e);
                             }
                         }
+                        self.sync_ui_anim_timer(hwnd);
                         return EventResponse::HANDLED;
                     }
                     for (idx, pos) in KeyEchoPosition::ALL.iter().enumerate() {
@@ -4990,6 +5057,130 @@ impl WindowDelegate for SettingsWindowDelegate {
             };
         }
 
+        // Clear keyboard focus ring on mouse click so mouse-only navigation stays clean
+        if let Event::Mouse(m) = event {
+            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) && self.kbd_focus.is_some()
+            {
+                self.kbd_focus = None;
+                repaint = true;
+            }
+        }
+
+        // Control Center keyboard navigation (Tab / Shift+Tab / Enter / Space / Esc) when not editing gesture text
+        if let Event::Key(k) = event {
+            if k.is_down && !self.gesture_tab.is_editing() {
+                const FOCUS_COUNT: usize = 13;
+                match k.vk_code {
+                    0x09 => {
+                        let shift = unsafe {
+                            (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x10)
+                                as u16
+                                & 0x8000)
+                                != 0
+                        };
+                        let next = match self.kbd_focus {
+                            None => {
+                                if shift {
+                                    FOCUS_COUNT - 1
+                                } else {
+                                    0
+                                }
+                            }
+                            Some(i) => {
+                                if shift {
+                                    (i + FOCUS_COUNT - 1) % FOCUS_COUNT
+                                } else {
+                                    (i + 1) % FOCUS_COUNT
+                                }
+                            }
+                        };
+                        self.kbd_focus = Some(next);
+                        return EventResponse::HANDLED;
+                    }
+                    0x1B if self.kbd_focus.is_some() => {
+                        self.kbd_focus = None;
+                        return EventResponse::HANDLED;
+                    }
+                    0x0D | 0x20 => {
+                        if let Some(fidx) = self.kbd_focus {
+                            let hwnd = *self.self_hwnd.borrow();
+                            match fidx {
+                                0 => {
+                                    let mut s = self.shared.borrow_mut();
+                                    s.config.gesture.enabled = !s.config.gesture.enabled;
+                                    self.sw_gesture.checked = s.config.gesture.enabled;
+                                    s.sync_hook_flags();
+                                    s.save_config();
+                                    drop(s);
+                                    self.sync_ui_anim_timer(hwnd);
+                                }
+                                1 => {
+                                    let mut s = self.shared.borrow_mut();
+                                    s.config.key_echo_enabled = !s.config.key_echo_enabled;
+                                    self.sw_keyecho.checked = s.config.key_echo_enabled;
+                                    s.sync_hook_flags();
+                                    s.save_config();
+                                    drop(s);
+                                    self.sync_ui_anim_timer(hwnd);
+                                }
+                                2 => {
+                                    let mut s = self.shared.borrow_mut();
+                                    s.config.find_mouse_enabled = !s.config.find_mouse_enabled;
+                                    self.sw_findmouse.checked = s.config.find_mouse_enabled;
+                                    s.sync_hook_flags();
+                                    s.save_config();
+                                    drop(s);
+                                    self.sync_ui_anim_timer(hwnd);
+                                }
+                                3 => {
+                                    let mut s = self.shared.borrow_mut();
+                                    s.config.paused = !s.config.paused;
+                                    self.sw_paused.checked = s.config.paused;
+                                    if s.config.paused {
+                                        s.abort_active_gesture(hwnd);
+                                    }
+                                    s.sync_hook_flags();
+                                    s.update_tray_tooltip();
+                                    s.save_config();
+                                    drop(s);
+                                    self.sync_ui_anim_timer(hwnd);
+                                }
+                                4 => launch_screenshot(Rc::clone(&self.shared), hwnd),
+                                5 => {
+                                    self.drawer_open = true;
+                                    self.refresh_data_dir_size(hwnd);
+                                    self.sync_ui_anim_timer(hwnd);
+                                }
+                                6 => {
+                                    let mut s = self.shared.borrow_mut();
+                                    s.config.dark_mode = !s.config.dark_mode;
+                                    let dm = s.config.dark_mode;
+                                    s.monitor_state.borrow_mut().dark_mode = dm;
+                                    if let Some(ref mwin) = s.monitor_win {
+                                        mwin.invalidate();
+                                    }
+                                    s.ruler_state.borrow_mut().dark_mode = dm;
+                                    if let Some(ref rwin) = s.ruler_win {
+                                        rwin.invalidate();
+                                    }
+                                    s.save_config();
+                                }
+                                7 => post_quit(),
+                                8 => self.right_tab = RightTab::Gestures,
+                                9 => self.right_tab = RightTab::Rack,
+                                10 => self.right_tab = RightTab::Monitor,
+                                11 => self.right_tab = RightTab::Ruler,
+                                _ => self.right_tab = RightTab::History,
+                            }
+                            self.clear_confirm_until = None;
+                            return EventResponse::HANDLED;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let (close_clicked, rp) = self.btn_close.handle_event(event, r.btn_close, ctx);
         repaint |= rp;
         if close_clicked {
@@ -5040,28 +5231,37 @@ impl WindowDelegate for SettingsWindowDelegate {
         let (gesture_toggled, rp) = self.sw_gesture.handle_event(event, r.sw_gesture, ctx);
         repaint |= rp;
         if gesture_toggled {
+            let hwnd = *self.self_hwnd.borrow();
             let mut s = self.shared.borrow_mut();
             s.config.gesture.enabled = self.sw_gesture.checked;
             s.sync_hook_flags();
             s.save_config();
+            drop(s);
+            self.sync_ui_anim_timer(hwnd);
         }
 
         let (keyecho_toggled, rp) = self.sw_keyecho.handle_event(event, r.sw_keyecho, ctx);
         repaint |= rp;
         if keyecho_toggled {
+            let hwnd = *self.self_hwnd.borrow();
             let mut s = self.shared.borrow_mut();
             s.config.key_echo_enabled = self.sw_keyecho.checked;
             s.sync_hook_flags();
             s.save_config();
+            drop(s);
+            self.sync_ui_anim_timer(hwnd);
         }
 
         let (findmouse_toggled, rp) = self.sw_findmouse.handle_event(event, r.sw_findmouse, ctx);
         repaint |= rp;
         if findmouse_toggled {
+            let hwnd = *self.self_hwnd.borrow();
             let mut s = self.shared.borrow_mut();
             s.config.find_mouse_enabled = self.sw_findmouse.checked;
             s.sync_hook_flags();
             s.save_config();
+            drop(s);
+            self.sync_ui_anim_timer(hwnd);
         }
 
         let (pause_toggled, rp) = self.sw_paused.handle_event(event, r.sw_paused, ctx);
@@ -5076,6 +5276,8 @@ impl WindowDelegate for SettingsWindowDelegate {
             s.sync_hook_flags();
             s.update_tray_tooltip();
             s.save_config();
+            drop(s);
+            self.sync_ui_anim_timer(hwnd);
         }
 
         // Mouse wheel turns pages smoothly inside unified History grid or tunes Monitor opacity
@@ -5181,9 +5383,6 @@ impl WindowDelegate for SettingsWindowDelegate {
                 }
                 if r.tab_ruler.contains(p) {
                     return 5;
-                }
-                if r.title_repo_pill.contains(p) {
-                    return 6;
                 }
                 if r.title_mon_pill.contains(p) {
                     return 7;
@@ -5291,26 +5490,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                         self.history_page,
                     );
                     let hit = hit_test_unified_history(&hlayout, m.position);
-                    let src_sig = |src: HistoryItemSource| -> u64 {
-                        match src {
-                            HistoryItemSource::Capture(id) => (id & 0x0FFF_FFFF) | 0x1000_0000,
-                            HistoryItemSource::Clipboard(id) => (id & 0x0FFF_FFFF) | 0x2000_0000,
-                        }
-                    };
-                    right_sig = match hit {
-                        None => 0,
-                        Some(HistoryClickAction::SwitchCategory(c)) => 100 + c as u64,
-                        Some(HistoryClickAction::TogglePinnedFilter) => 200,
-                        Some(HistoryClickAction::PrevPage) => 201,
-                        Some(HistoryClickAction::NextPage) => 202,
-                        Some(HistoryClickAction::ClearCurrent) => 203,
-                        Some(HistoryClickAction::Copy(s)) => (1u64 << 32) | src_sig(s),
-                        Some(HistoryClickAction::PinToScreen(s)) => (2u64 << 32) | src_sig(s),
-                        Some(HistoryClickAction::ToggleStar(s)) => (3u64 << 32) | src_sig(s),
-                        Some(HistoryClickAction::ShowQr(s)) => (4u64 << 32) | src_sig(s),
-                        Some(HistoryClickAction::HangOnRack(s)) => (5u64 << 32) | src_sig(s),
-                        Some(HistoryClickAction::Delete(s)) => (6u64 << 32) | src_sig(s),
-                    };
+                    right_sig = hover_signature_unified_history(&hlayout, m.position);
                     ctx.push_command(WindowCommand::SetCursor(if hit.is_some() {
                         zui_core::CursorIcon::Pointer
                     } else {
@@ -5367,12 +5547,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                     self.drawer_open = true;
                     let hwnd = *self.self_hwnd.borrow();
                     self.refresh_data_dir_size(hwnd);
-                    return EventResponse::HANDLED;
-                }
-                if r.title_repo_pill.contains(m.position) {
-                    shell_open(REPO_URL);
-                    let hwnd = *self.self_hwnd.borrow();
-                    show_toast(&self.shared, hwnd, "已在浏览器打开 GitHub 源码仓库");
+                    self.sync_ui_anim_timer(hwnd);
                     return EventResponse::HANDLED;
                 }
                 if r.title_mon_pill.contains(m.position) {
@@ -5382,40 +5557,56 @@ impl WindowDelegate for SettingsWindowDelegate {
                         s.clipboard_history.clear_thumbnails();
                     }
                     self.right_tab = RightTab::Monitor;
+                    self.clear_confirm_until = None;
                     return EventResponse::HANDLED;
                 }
                 // Click anywhere on a left-sidebar switch row to toggle (not just the tiny switch knob!)
                 if r.sw_rows[0].contains(m.position) && !r.sw_gesture.contains(m.position) {
+                    let hwnd = *self.self_hwnd.borrow();
                     let mut s = self.shared.borrow_mut();
                     s.config.gesture.enabled = !s.config.gesture.enabled;
+                    self.sw_gesture.checked = s.config.gesture.enabled;
                     s.sync_hook_flags();
                     s.save_config();
+                    drop(s);
+                    self.sync_ui_anim_timer(hwnd);
                     return EventResponse::HANDLED;
                 }
                 if r.sw_rows[1].contains(m.position) && !r.sw_keyecho.contains(m.position) {
+                    let hwnd = *self.self_hwnd.borrow();
                     let mut s = self.shared.borrow_mut();
                     s.config.key_echo_enabled = !s.config.key_echo_enabled;
+                    self.sw_keyecho.checked = s.config.key_echo_enabled;
                     s.sync_hook_flags();
                     s.save_config();
+                    drop(s);
+                    self.sync_ui_anim_timer(hwnd);
                     return EventResponse::HANDLED;
                 }
                 if r.sw_rows[2].contains(m.position) && !r.sw_findmouse.contains(m.position) {
+                    let hwnd = *self.self_hwnd.borrow();
                     let mut s = self.shared.borrow_mut();
                     s.config.find_mouse_enabled = !s.config.find_mouse_enabled;
+                    self.sw_findmouse.checked = s.config.find_mouse_enabled;
                     s.sync_hook_flags();
                     s.save_config();
+                    drop(s);
+                    self.sync_ui_anim_timer(hwnd);
                     return EventResponse::HANDLED;
                 }
                 if r.sw_rows[3].contains(m.position) && !r.sw_paused.contains(m.position) {
                     let hwnd = *self.self_hwnd.borrow();
                     let mut s = self.shared.borrow_mut();
                     s.config.paused = !s.config.paused;
+                    self.sw_paused.checked = s.config.paused;
                     if s.config.paused {
                         s.abort_active_gesture(hwnd);
                     }
                     s.sync_hook_flags();
                     s.update_tray_tooltip();
                     s.save_config();
+                    drop(s);
+                    self.sync_ui_anim_timer(hwnd);
                     return EventResponse::HANDLED;
                 }
                 if r.tab_gestures.contains(m.position) {
@@ -5669,35 +5860,51 @@ impl WindowDelegate for SettingsWindowDelegate {
                             HistoryClickAction::SwitchCategory(cat) => {
                                 self.history_category = cat;
                                 self.history_page = 0;
+                                self.clear_confirm_until = None;
                             }
                             HistoryClickAction::TogglePinnedFilter => {
                                 self.history_only_pinned = !self.history_only_pinned;
                                 self.history_page = 0;
+                                self.clear_confirm_until = None;
                             }
                             HistoryClickAction::PrevPage => {
                                 self.history_page = hlayout.page.saturating_sub(1);
+                                self.clear_confirm_until = None;
                             }
                             HistoryClickAction::NextPage => {
                                 self.history_page = (hlayout.page + 1).min(hlayout.total_pages - 1);
+                                self.clear_confirm_until = None;
                             }
                             HistoryClickAction::ClearCurrent => {
-                                let mut s = self.shared.borrow_mut();
-                                match self.history_category {
-                                    HistoryCategory::Clipboard => {
-                                        s.clipboard_history.clear_unpinned();
-                                        s.last_status = "已清空未固定的剪切板历史".into();
+                                let now = Instant::now();
+                                if self.clear_confirm_until.is_some_and(|until| now < until) {
+                                    self.clear_confirm_until = None;
+                                    let mut s = self.shared.borrow_mut();
+                                    match self.history_category {
+                                        HistoryCategory::Clipboard => {
+                                            s.clipboard_history.clear_unpinned();
+                                            s.last_status = "已清空未固定的剪切板历史".into();
+                                        }
+                                        HistoryCategory::All => {
+                                            s.history.clear();
+                                            s.clipboard_history.clear_unpinned();
+                                            s.last_status = "已清空全部未固定历史".into();
+                                        }
+                                        _ => {
+                                            s.history.clear();
+                                            s.last_status = "已清空截图 / 贴图历史".into();
+                                        }
                                     }
-                                    HistoryCategory::All => {
-                                        s.history.clear();
-                                        s.clipboard_history.clear_unpinned();
-                                        s.last_status = "已清空全部未固定历史".into();
-                                    }
-                                    _ => {
-                                        s.history.clear();
-                                        s.last_status = "已清空截图 / 贴图历史".into();
-                                    }
+                                    self.history_page = 0;
+                                } else {
+                                    self.clear_confirm_until =
+                                        Some(now + Duration::from_secs(4));
+                                    show_toast(
+                                        &self.shared,
+                                        hwnd,
+                                        "再次点击「确认清空？」以清空历史（4 秒内有效）",
+                                    );
                                 }
-                                self.history_page = 0;
                             }
                             HistoryClickAction::Delete(src) => {
                                 let mut s = self.shared.borrow_mut();
@@ -6058,6 +6265,31 @@ impl WindowDelegate for SettingsWindowDelegate {
             }
             self.shared.borrow_mut().flush_config_if_dirty();
             return false;
+        }
+        if timer_id == TIMER_UI_ANIM {
+            let now = Instant::now();
+            let dt = (now - self.ui_anim_last_tick).as_secs_f32().clamp(0.004, 0.05);
+            self.ui_anim_last_tick = now;
+
+            let drawer_target = if self.drawer_open { 1.0 } else { 0.0 };
+            let diff = drawer_target - self.drawer_progress;
+            if diff.abs() < 0.005 {
+                self.drawer_progress = drawer_target;
+            } else {
+                let step = (dt / 0.18).clamp(0.02, 1.0);
+                if diff > 0.0 {
+                    self.drawer_progress = (self.drawer_progress + step).min(1.0);
+                } else {
+                    self.drawer_progress = (self.drawer_progress - step).max(0.0);
+                }
+            }
+            let _ = self.sw_gesture.step_anim(dt);
+            let _ = self.sw_keyecho.step_anim(dt);
+            let _ = self.sw_findmouse.step_anim(dt);
+            let _ = self.sw_paused.step_anim(dt);
+            let _ = self.sw_autostart.step_anim(dt);
+            self.sync_ui_anim_timer(hwnd);
+            return true;
         }
         if timer_id == TIMER_IDLE_TRIM {
             unsafe {
@@ -6757,7 +6989,7 @@ fn main() {
     let settings_win = Rc::new(
         Win32Window::create(
             WindowConfig {
-                title: "Aitiy-RS 控制中心".into(),
+                title: "Bean-RS 控制中心".into(),
                 class_name: "AitiyRS.Settings".into(),
                 width: 1120,
                 height: 720,
@@ -7060,7 +7292,7 @@ fn main() {
 
     if let Ok(tray) = Win32TrayIcon::new(
         settings_win.hwnd(),
-        "Aitiy-RS (运行中 · 手势 / 截图长图 / 悬浮晾衣架 / 硬件监控)",
+        "Bean-RS (运行中 · 手势 / 截图长图 / 悬浮晾衣架 / 硬件监控)",
     ) {
         shared.borrow_mut().tray = Some(tray);
     }
@@ -7087,6 +7319,7 @@ fn main() {
     settings_win.kill_timer(TIMER_RACK_EDGE);
     settings_win.kill_timer(TIMER_CONFIG_SAVE);
     settings_win.kill_timer(TIMER_IDLE_TRIM);
+    settings_win.kill_timer(TIMER_UI_ANIM);
     shared.borrow_mut().flush_config_if_dirty();
     remove_clipboard_listener(settings_win.hwnd());
     unsafe {
