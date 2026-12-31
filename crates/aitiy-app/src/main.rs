@@ -2102,15 +2102,16 @@ fn paint_monitor_settings(
         );
     }
 
-    // Card 3: CPU & GPU Temperatures + Dual Thermal Sparkline
+    // Card 3: CPU Utilization & CPU/GPU Temperatures + Sparklines
     {
         let rc = mr.cards[3];
+        let cpu_load_col = load_color(snap.cpu_usage_pct);
         let cpu_col = temp_color(snap.cpu_temp_c);
         let gpu_col = temp_color(snap.gpu_temp_c);
         canvas.fill_rounded_rect(rc, CornerRadius::uniform(11.0), row_bg);
         canvas.stroke_rounded_rect(rc, CornerRadius::uniform(11.0), border.with_alpha(0.65), 1.0);
         canvas.draw_text(
-            "CPU / GPU 温度",
+            "CPU 利用率 & 温度",
             Rect::new(rc.x + 14.0, rc.y + 10.0, 150.0, 20.0),
             &TextStyle {
                 font_family: "Microsoft YaHei UI".into(),
@@ -2120,8 +2121,20 @@ fn paint_monitor_settings(
                 ..Default::default()
             },
         );
+        canvas.draw_text(
+            &format!("CPU {:.1}%", snap.cpu_usage_pct),
+            Rect::new(rc.right() - 146.0, rc.y + 9.0, 132.0, 24.0),
+            &TextStyle {
+                font_family: "Consolas".into(),
+                font_size: 15.5,
+                weight: FontWeight::Regular,
+                color: cpu_load_col,
+                align: TextAlign::Trailing,
+                ..Default::default()
+            },
+        );
         let cpu_tag = if snap.cpu_temp_source.is_empty() {
-            format!("CPU {} ({:.0}%)", format_temp_short(snap.cpu_temp_c), snap.cpu_usage_pct)
+            format!("CPU 温度 {}", format_temp_short(snap.cpu_temp_c))
         } else {
             format!(
                 "CPU {} ({})",
@@ -2138,7 +2151,7 @@ fn paint_monitor_settings(
             Rect::new(rc.x + 14.0, rc.y + 34.0, rc.width * 0.52, 20.0),
             &TextStyle {
                 font_family: "Consolas".into(),
-                font_size: 12.5,
+                font_size: 12.0,
                 weight: FontWeight::Regular,
                 color: cpu_col,
                 ..Default::default()
@@ -2149,7 +2162,7 @@ fn paint_monitor_settings(
             Rect::new(rc.x + rc.width * 0.50, rc.y + 34.0, rc.width * 0.50 - 12.0, 20.0),
             &TextStyle {
                 font_family: "Consolas".into(),
-                font_size: 12.5,
+                font_size: 12.0,
                 weight: FontWeight::Regular,
                 color: gpu_col,
                 align: TextAlign::Trailing,
@@ -2162,9 +2175,16 @@ fn paint_monitor_settings(
             chart_r,
             chart_bg,
             border.with_alpha(0.35),
-            "105°C",
-            "橙:CPU  蓝:GPU",
+            "100% / °C",
+            "蓝:CPU%  橙:CPU°C  青:GPU°C",
             text_muted,
+        );
+        paint_sparkline(
+            canvas,
+            chart_r.inset(zui_core::EdgeInsets::all(6.0)),
+            &st.history_cpu_usage,
+            100.0,
+            Color::from_hex(0x2563EB),
         );
         paint_sparkline(
             canvas,
@@ -3400,9 +3420,9 @@ fn format_title_mon_pill(sn: &HardwareSnapshot) -> String {
         "--".into()
     };
     format!(
-        "内存 {} · CPU {} · GPU {}",
+        "CPU {:.0}% · 内存 {} · GPU {}",
+        sn.cpu_usage_pct,
         ram_s,
-        format_temp_short(sn.cpu_temp_c),
         format_temp_short(sn.gpu_temp_c),
     )
 }

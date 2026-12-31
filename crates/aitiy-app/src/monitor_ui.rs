@@ -28,10 +28,10 @@ use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle, WindowConfig};
 
 pub const MONITOR_HISTORY_CAP: usize = 60;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
-const COMPACT_W: u32 = 646;
+const COMPACT_W: u32 = 732;
 const COMPACT_H: u32 = 40;
 const CARD_W: u32 = 300;
-const CARD_H: u32 = 242;
+const CARD_H: u32 = 278;
 
 pub enum MonitorHostAction {
     ConfigChanged(MonitorConfig),
@@ -44,6 +44,7 @@ pub struct MonitorSharedState {
     pub config: MonitorConfig,
     pub dark_mode: bool,
     pub latest: HardwareSnapshot,
+    pub history_cpu_usage: VecDeque<f32>,
     pub history_ram: VecDeque<f32>,
     pub history_vram: VecDeque<f32>,
     pub history_down_kbs: VecDeque<f32>,
@@ -58,6 +59,7 @@ impl MonitorSharedState {
             config,
             dark_mode,
             latest: HardwareSnapshot::default(),
+            history_cpu_usage: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             history_ram: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             history_vram: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             history_down_kbs: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
@@ -68,6 +70,7 @@ impl MonitorSharedState {
     }
 
     pub fn push_snapshot(&mut self, snap: HardwareSnapshot) {
+        push_ring(&mut self.history_cpu_usage, snap.cpu_usage_pct);
         push_ring(&mut self.history_ram, snap.ram_usage_pct);
         push_ring(&mut self.history_vram, snap.vram_usage_pct);
         push_ring(&mut self.history_down_kbs, (snap.net_down_bps / 1024.0) as f32);
@@ -428,6 +431,27 @@ impl MonitorWindowDelegate {
             ..Default::default()
         };
 
+        // 0. CPU Utilization % + sleek micro fill bar
+        let cpu_load_col = load_color(snap.cpu_usage_pct);
+        canvas.fill_circle(Point::new(x + 3.0, cy), 3.2, cpu_load_col);
+        canvas.draw_text("CPU", Rect::new(x + 10.0, 0.0, 26.0, size.height), &lbl_st);
+        canvas.draw_text(
+            &format!("{:.0}%", snap.cpu_usage_pct),
+            Rect::new(x + 36.0, 4.0, 40.0, 22.0),
+            &val_st(text_pri),
+        );
+        let cpu_bar = Rect::new(x + 36.0, size.height - 9.0, 36.0, 3.0);
+        canvas.fill_rounded_rect(cpu_bar, CornerRadius::uniform(1.5), track);
+        let cpu_fw = (cpu_bar.width * (snap.cpu_usage_pct / 100.0).clamp(0.0, 1.0)).max(3.0);
+        canvas.fill_rounded_rect(
+            Rect::new(cpu_bar.x, cpu_bar.y, cpu_fw, cpu_bar.height),
+            CornerRadius::uniform(1.5),
+            cpu_load_col,
+        );
+        x += 78.0;
+        canvas.draw_line(Point::new(x, 10.0), Point::new(x, size.height - 10.0), sep, 1.0);
+        x += 9.0;
+
         // 1. RAM (Used / Total GB + sleek micro fill bar)
         let ram_col = load_color(snap.ram_usage_pct);
         canvas.fill_circle(Point::new(x + 3.0, cy), 3.2, ram_col);
@@ -688,8 +712,23 @@ impl MonitorWindowDelegate {
         let pad = 14.0;
         let inner_w = size.width - pad * 2.0;
 
+        // 0. CPU Utilization progress row
+        let cpu_y = 38.0;
+        let cpu_load_col = load_color(snap.cpu_usage_pct);
+        draw_metric_bar(
+            canvas,
+            Rect::new(pad, cpu_y, inner_w, 30.0),
+            "CPU 利用率",
+            &format!("{:.1}%", snap.cpu_usage_pct),
+            snap.cpu_usage_pct / 100.0,
+            cpu_load_col,
+            track,
+            text_pri,
+            text_mut,
+        );
+
         // 1. RAM usage progress row
-        let ram_y = 38.0;
+        let ram_y = 74.0;
         let ram_col = load_color(snap.ram_usage_pct);
         draw_metric_bar(
             canvas,
@@ -708,7 +747,7 @@ impl MonitorWindowDelegate {
         );
 
         // 2. VRAM usage progress row
-        let vram_y = 74.0;
+        let vram_y = 110.0;
         let vram_col = if snap.vram_usage_pct >= 85.0 {
             Color::from_hex(0xEF4444)
         } else if snap.vram_usage_pct >= 70.0 {
@@ -738,7 +777,7 @@ impl MonitorWindowDelegate {
         );
 
         // 3. Network Upload & Download card with live sparkline
-        let net_r = Rect::new(pad, 112.0, inner_w, 50.0);
+        let net_r = Rect::new(pad, 148.0, inner_w, 50.0);
         canvas.fill_rounded_rect(net_r, CornerRadius::uniform(9.0), sub_bg);
         canvas.draw_text(
             &format!("↓ 下载  {}", format_net_speed(snap.net_down_bps)),
@@ -779,7 +818,7 @@ impl MonitorWindowDelegate {
         paint_sparkline(canvas, spark_r, &st.history_up_kbs, max_net, Color::from_hex(0x38BDF8));
 
         // 4. Dual Thermal Cards (CPU Temp + GPU Temp)
-        let therm_y = 170.0;
+        let therm_y = 206.0;
         let gap = 8.0;
         let half_w = (inner_w - gap) * 0.5;
         let cpu_tile = Rect::new(pad, therm_y, half_w, 46.0);
