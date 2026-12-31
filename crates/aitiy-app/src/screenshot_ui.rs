@@ -637,7 +637,7 @@ impl ScreenshotOverlayDelegate {
         let cy_cell = gy + HALF as f32 * cell;
         canvas.stroke_rect(
             Rect::new(cx_cell, cy_cell, cell, cell),
-            Color::from_hex(0x38BDF8),
+            Color::from_hex(0x3B82F6),
             1.6,
         );
 
@@ -850,56 +850,13 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
             }
             canvas.pop_clip();
 
-            // 4. Crisp selection frame + 8 corner/edge handles + size pill
-            canvas.stroke_rect(sel, Color::from_hex(0x38BDF8), 2.0);
-            let hs = 6.0;
-            let mx = sel.x + sel.width * 0.5;
-            let my = sel.y + sel.height * 0.5;
-            for (hx, hy) in [
-                (sel.x, sel.y),
-                (mx, sel.y),
-                (sel.right(), sel.y),
-                (sel.right(), my),
-                (sel.right(), sel.bottom()),
-                (mx, sel.bottom()),
-                (sel.x, sel.bottom()),
-                (sel.x, my),
-            ] {
-                let hr = Rect::new(hx - hs * 0.5, hy - hs * 0.5, hs, hs);
-                canvas.fill_rect(hr, Color::WHITE);
-                canvas.stroke_rect(hr, Color::from_hex(0x38BDF8), 1.2);
-            }
+            // 4. Unified Fluent Tech Blue selection frame + 8 rounded handles + info badge
+            paint_region_frame(canvas, sel, true);
             let px = (self.virtual_origin.x + sel.x * dpi_scale).round() as i32;
             let py = (self.virtual_origin.y + sel.y * dpi_scale).round() as i32;
             let pw = (sel.width * dpi_scale).round() as u32;
             let ph = (sel.height * dpi_scale).round() as u32;
-            let badge_w = 216.0;
-            let badge_x = sel.x.clamp(6.0, (size.width - badge_w - 6.0).max(6.0));
-            let badge_y = if sel.y >= 30.0 { sel.y - 28.0 } else { sel.y + 6.0 };
-            let badge = Rect::new(badge_x, badge_y, badge_w, 22.0);
-            canvas.fill_rounded_rect(
-                badge,
-                CornerRadius::uniform(5.0),
-                Color::from_hex(0x0F172A).with_alpha(0.90),
-            );
-            canvas.stroke_rounded_rect(
-                badge,
-                CornerRadius::uniform(5.0),
-                Color::from_hex(0x38BDF8).with_alpha(0.6),
-                1.0,
-            );
-            canvas.draw_text(
-                &format!("({px}, {py}) · {pw} × {ph} px"),
-                badge,
-                &TextStyle {
-                    font_family: "Consolas".into(),
-                    font_size: 11.5,
-                    weight: FontWeight::SemiBold,
-                    color: Color::WHITE,
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
+            paint_region_badge(canvas, sel, size, &format!("{pw} × {ph} · ({px}, {py})"));
 
             // 5. Floating annotation & action toolbar
             if !self.is_dragging_selection() && sel.width >= 10.0 && sel.height >= 10.0 {
@@ -912,7 +869,7 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                 canvas.stroke_rounded_rect(
                     tb.bar,
                     CornerRadius::uniform(11.0),
-                    Color::from_hex(0x38BDF8).with_alpha(0.45),
+                    Color::from_hex(0x3B82F6).with_alpha(0.55),
                     1.1,
                 );
                 // Crisp vertical group dividers between tool clusters
@@ -1071,32 +1028,10 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                     mask,
                 );
 
-                // Soft glowing outer halo + crisp vibrant primary highlight border
-                let glow_color = if is_subregion {
-                    Color::from_hex(0x34D399)
-                } else {
-                    Color::from_hex(0x38BDF8)
-                };
-                canvas.stroke_rect(win_rect, glow_color.with_alpha(0.35), 6.5);
-                canvas.stroke_rect(win_rect, glow_color, 2.6);
+                // Unified Fluent Tech Blue preview frame (same visual DNA as locked selection, without handles)
+                paint_region_frame(canvas, win_rect, false);
 
-                // Crisp white L-shaped corner accents
-                let arm = 16.0f32.min(win_rect.width * 0.25).min(win_rect.height * 0.25);
-                let (l, t, r, b) = (win_rect.x, win_rect.y, win_rect.right(), win_rect.bottom());
-                for (p1, p2) in [
-                    (Point::new(l, t), Point::new(l + arm, t)),
-                    (Point::new(l, t), Point::new(l, t + arm)),
-                    (Point::new(r, t), Point::new(r - arm, t)),
-                    (Point::new(r, t), Point::new(r, t + arm)),
-                    (Point::new(l, b), Point::new(l + arm, b)),
-                    (Point::new(l, b), Point::new(l, b - arm)),
-                    (Point::new(r, b), Point::new(r - arm, b)),
-                    (Point::new(r, b), Point::new(r, b - arm)),
-                ] {
-                    canvas.draw_line(p1, p2, Color::WHITE.with_alpha(0.95), 2.8);
-                }
-
-                // Floating badge showing window title, hierarchy level, exact size, and hint
+                // Unified top-left info badge (concise size + title, hierarchy hint only when multi-level)
                 let short_title: String = if chain.title.chars().count() > 20 {
                     format!("{}…", chain.title.chars().take(19).collect::<String>())
                 } else {
@@ -1107,42 +1042,15 @@ impl WindowDelegate for ScreenshotOverlayDelegate {
                 let label = if total_levels > 1 {
                     let scope = if is_subregion { "子区域" } else { "整窗" };
                     format!(
-                        "{short_title} [{scope} {}/{total_levels}] · {pw}×{ph} px · 单击选中 · 滚轮/Tab 切层级",
+                        "{pw} × {ph} · {short_title} [{scope} {}/{total_levels} · 滚轮切层级]",
                         idx + 1
                     )
+                } else if !short_title.is_empty() {
+                    format!("{pw} × {ph} · {short_title}")
                 } else {
-                    format!("{short_title} · {pw}×{ph} px · 单击选中 / 拖动自选")
+                    format!("{pw} × {ph}")
                 };
-                let badge_style = TextStyle {
-                    font_family: "Microsoft YaHei UI".into(),
-                    font_size: 12.0,
-                    weight: FontWeight::SemiBold,
-                    color: Color::WHITE,
-                    align: TextAlign::Center,
-                    ..Default::default()
-                };
-                let measured = canvas.measure_text(&label, 680.0, &badge_style);
-                let badge_w = (measured.width + 22.0).clamp(220.0, (size.width - 16.0).max(220.0));
-                let badge_h = 26.0;
-                let badge_x = win_rect.x.clamp(8.0, (size.width - badge_w - 8.0).max(8.0));
-                let badge_y = if win_rect.y >= badge_h + 8.0 {
-                    win_rect.y - badge_h - 6.0
-                } else {
-                    (win_rect.y + 8.0).min(size.height - badge_h - 8.0)
-                };
-                let badge = Rect::new(badge_x, badge_y, badge_w, badge_h);
-                canvas.fill_rounded_rect(
-                    badge,
-                    CornerRadius::uniform(6.0),
-                    Color::from_hex(0x0F172A).with_alpha(0.92),
-                );
-                canvas.stroke_rounded_rect(
-                    badge,
-                    CornerRadius::uniform(6.0),
-                    glow_color.with_alpha(0.85),
-                    1.2,
-                );
-                canvas.draw_text(&label, badge, &badge_style);
+                paint_region_badge(canvas, win_rect, size, &label);
             } else {
                 // Fallback dimmed hint when cursor is over empty desktop background
                 canvas.fill_rect(Rect::new(0.0, 0.0, size.width, size.height), mask);
@@ -2099,4 +2007,69 @@ fn apply_resize_handle(orig: Rect, handle: ResizeHandle, pos: Point, viewport: S
     let w = (right - left).abs().max(8.0).min(viewport.width - x0);
     let h = (bottom - top).abs().max(8.0).min(viewport.height - y0);
     Rect::new(x0, y0, w, h)
+}
+
+/// Paints the unified Fluent Tech Blue selection border shared by auto-detect preview and locked selection.
+/// State progression is communicated purely by the presence of the 8 rounded resize handles when locked.
+fn paint_region_frame(canvas: &mut D2DCanvas<'_>, rect: Rect, show_handles: bool) {
+    let accent = Color::from_hex(0x3B82F6);
+    let accent_strong = Color::from_hex(0x2563EB);
+    // Subtle 1px dark outer hairline keeps the blue border crisp over both pure white and pure black wallpapers
+    let outer = Rect::new(rect.x - 1.0, rect.y - 1.0, rect.width + 2.0, rect.height + 2.0);
+    canvas.stroke_rect(outer, Color::from_hex(0x0F172A).with_alpha(0.45), 1.0);
+    canvas.stroke_rect(rect, accent, 2.0);
+
+    if show_handles {
+        let hs = 7.0;
+        let mx = rect.x + rect.width * 0.5;
+        let my = rect.y + rect.height * 0.5;
+        for (hx, hy) in [
+            (rect.x, rect.y),
+            (mx, rect.y),
+            (rect.right(), rect.y),
+            (rect.right(), my),
+            (rect.right(), rect.bottom()),
+            (mx, rect.bottom()),
+            (rect.x, rect.bottom()),
+            (rect.x, my),
+        ] {
+            let hr = Rect::new(hx - hs * 0.5, hy - hs * 0.5, hs, hs);
+            canvas.fill_rounded_rect(hr, CornerRadius::uniform(2.0), Color::WHITE);
+            canvas.stroke_rounded_rect(hr, CornerRadius::uniform(2.0), accent_strong, 1.3);
+        }
+    }
+}
+
+/// Paints the unified top-left floating info pill shared by auto-detect preview and locked selection.
+fn paint_region_badge(canvas: &mut D2DCanvas<'_>, rect: Rect, screen_size: Size, text: &str) {
+    let style = TextStyle {
+        font_family: "Microsoft YaHei UI".into(),
+        font_size: 11.5,
+        weight: FontWeight::SemiBold,
+        color: Color::WHITE,
+        align: TextAlign::Center,
+        ..Default::default()
+    };
+    let measured = canvas.measure_text(text, 640.0, &style);
+    let badge_w = (measured.width + 20.0).clamp(120.0, (screen_size.width - 16.0).max(120.0));
+    let badge_h = 24.0;
+    let badge_x = rect.x.clamp(8.0, (screen_size.width - badge_w - 8.0).max(8.0));
+    let badge_y = if rect.y >= badge_h + 8.0 {
+        rect.y - badge_h - 6.0
+    } else {
+        (rect.y + 6.0).min(screen_size.height - badge_h - 8.0)
+    };
+    let badge = Rect::new(badge_x, badge_y, badge_w, badge_h);
+    canvas.fill_rounded_rect(
+        badge,
+        CornerRadius::uniform(6.0),
+        Color::from_hex(0x0F172A).with_alpha(0.92),
+    );
+    canvas.stroke_rounded_rect(
+        badge,
+        CornerRadius::uniform(6.0),
+        Color::from_hex(0x3B82F6).with_alpha(0.55),
+        1.0,
+    );
+    canvas.draw_text(text, badge, &style);
 }
