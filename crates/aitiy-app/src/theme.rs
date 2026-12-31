@@ -87,24 +87,24 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Returns the WCAG 2.2 AA verified palette for the active light/dark mode.
+    /// Returns the WCAG 2.2 AA verified Fluent Tech Blue palette for the active light/dark mode.
     pub fn for_mode(dark: bool) -> Self {
         if dark {
             Self {
                 dark: true,
-                canvas: Color::from_hex(0x0B1120).with_alpha(0.97),
-                surface: Color::from_hex(0x111827).with_alpha(0.94),
-                surface_subtle: Color::from_hex(0x1A2333).with_alpha(0.72),
-                surface_hover: Color::from_hex(0x243147),
-                border: Color::from_hex(0x334155).with_alpha(0.55),
+                canvas: Color::from_hex(0x0F172A).with_alpha(0.97),
+                surface: Color::from_hex(0x131C2E).with_alpha(0.95),
+                surface_subtle: Color::from_hex(0x1E293B).with_alpha(0.78),
+                surface_hover: Color::from_hex(0x263449),
+                border: Color::from_hex(0x334155).with_alpha(0.65),
                 border_strong: Color::from_hex(0x475569),
                 text_primary: Color::from_hex(0xF1F5F9),
                 text_muted: Color::from_hex(0x94A3B8),
-                accent_fill: Color::from_hex(0x4A6B82),
-                accent_fill_hover: Color::from_hex(0x597D96),
-                accent_text: Color::from_hex(0x8EB4CC),
-                accent_tint: Color::from_hex(0x4A6B82).with_alpha(0.24),
-                accent_border: Color::from_hex(0x6E95B0).with_alpha(0.62),
+                accent_fill: Color::from_hex(0x2563EB),
+                accent_fill_hover: Color::from_hex(0x3B82F6),
+                accent_text: Color::from_hex(0x60A5FA),
+                accent_tint: Color::from_hex(0x2563EB).with_alpha(0.22),
+                accent_border: Color::from_hex(0x60A5FA).with_alpha(0.55),
                 status_ok_dot: Color::from_hex(0x10B981),
                 status_ok_text: Color::from_hex(0x34D399),
                 status_warn_dot: Color::from_hex(0xF59E0B),
@@ -118,19 +118,19 @@ impl ThemeTokens {
         } else {
             Self {
                 dark: false,
-                canvas: Color::from_hex(0xF4F6F9).with_alpha(0.98),
+                canvas: Color::from_hex(0xF8FAFC).with_alpha(0.98),
                 surface: Color::from_hex(0xFFFFFF).with_alpha(0.98),
                 surface_subtle: Color::from_hex(0xF1F5F9),
-                surface_hover: Color::from_hex(0xE8EEF5),
-                border: Color::from_hex(0xCBD5E1).with_alpha(0.78),
+                surface_hover: Color::from_hex(0xE2E8F0),
+                border: Color::from_hex(0xCBD5E1).with_alpha(0.80),
                 border_strong: Color::from_hex(0x94A3B8),
                 text_primary: Color::from_hex(0x0F172A),
                 text_muted: Color::from_hex(0x475569),
-                accent_fill: Color::from_hex(0x557287),
-                accent_fill_hover: Color::from_hex(0x466175),
-                accent_text: Color::from_hex(0x3E5C70),
-                accent_tint: Color::from_hex(0x557287).with_alpha(0.14),
-                accent_border: Color::from_hex(0x557287).with_alpha(0.55),
+                accent_fill: Color::from_hex(0x2563EB),
+                accent_fill_hover: Color::from_hex(0x1D4ED8),
+                accent_text: Color::from_hex(0x1D4ED8),
+                accent_tint: Color::from_hex(0x2563EB).with_alpha(0.10),
+                accent_border: Color::from_hex(0x2563EB).with_alpha(0.55),
                 status_ok_dot: Color::from_hex(0x10B981),
                 status_ok_text: Color::from_hex(0x047857),
                 status_warn_dot: Color::from_hex(0xF59E0B),

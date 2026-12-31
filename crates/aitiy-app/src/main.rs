@@ -2718,7 +2718,7 @@ impl SettingsWindowDelegate {
                 s.config.paused,
             )
         };
-        let morandi = Color::from_hex(0x557287);
+        let accent = Color::from_hex(0x2563EB);
         let amber = Color::from_hex(0xD97706);
         let muted = Color::from_hex(0x475569);
         Self {
@@ -2749,11 +2749,11 @@ impl SettingsWindowDelegate {
             history_only_pinned: false,
             history_page: 0,
             cursor_pos: None,
-            sw_gesture: Switch::new(gesture_on, morandi, muted),
-            sw_keyecho: Switch::new(keyecho_on, morandi, muted),
-            sw_findmouse: Switch::new(findmouse_on, morandi, muted),
+            sw_gesture: Switch::new(gesture_on, accent, muted),
+            sw_keyecho: Switch::new(keyecho_on, accent, muted),
+            sw_findmouse: Switch::new(findmouse_on, accent, muted),
             sw_paused: Switch::new(paused, amber, muted),
-            sw_autostart: Switch::new(is_autostart_enabled(), morandi, muted),
+            sw_autostart: Switch::new(is_autostart_enabled(), accent, muted),
             btn_screenshot: Button::new(
                 "屏幕截图",
                 Color::from_hex(0x0F172A),
@@ -2761,7 +2761,7 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::Camera)
-            .with_icon_badge(Color::from_hex(0x557287))
+            .with_icon_badge(Color::from_hex(0x2563EB))
             .with_subtitle("Ctrl+Alt+A")
             .with_radius(10.0),
             btn_lua_demo: Button::new(
@@ -2771,7 +2771,7 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::Code)
-            .with_icon_badge(Color::from_hex(0x64748B))
+            .with_icon_badge(Color::from_hex(0x475569))
             .with_subtitle("运行扩展")
             .with_radius(10.0),
             btn_remote_host: Button::new(
@@ -2781,7 +2781,7 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::ScreenShare)
-            .with_icon_badge(Color::from_hex(0x557287))
+            .with_icon_badge(Color::from_hex(0x2563EB))
             .with_subtitle("局域网共享")
             .with_radius(10.0),
             btn_test_find: Button::new(
@@ -2791,13 +2791,13 @@ impl SettingsWindowDelegate {
                 Color::WHITE,
             )
             .with_icon(IconKind::Spotlight)
-            .with_icon_badge(Color::from_hex(0x64748B))
+            .with_icon_badge(Color::from_hex(0x475569))
             .with_subtitle("聚光灯高亮")
             .with_radius(10.0),
             btn_theme: Button::new(
                 "深浅主题",
                 Color::from_hex(0x1E293B),
-                Color::from_hex(0x557287),
+                Color::from_hex(0x2563EB),
                 Color::WHITE,
             )
             .with_icon(IconKind::Theme)

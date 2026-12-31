@@ -149,8 +149,8 @@ pub fn resolved_zero_px_with_padding(
 }
 
 /// Returns `true` when `px` falls in the tick-free blank zone before `0`.
-/// Only `Start` and `End` origins have a single-sided front lead margin; `Center` and `Custom`
-/// stay bidirectional so setting a custom zero never blanks out half the ruler.
+/// `Start` and `Custom` blank everything before `0` (`px < zero_px`), `End` blanks after `0`
+/// (`px > zero_px`), and `Center` stays bidirectional.
 pub fn is_in_lead_blank_zone(
     zero_origin: RulerZeroOrigin,
     px: i32,
@@ -161,9 +161,9 @@ pub fn is_in_lead_blank_zone(
         return false;
     }
     match zero_origin {
-        RulerZeroOrigin::Start => px < zero_px,
+        RulerZeroOrigin::Start | RulerZeroOrigin::Custom(_) => px < zero_px,
         RulerZeroOrigin::End => px > zero_px,
-        RulerZeroOrigin::Center | RulerZeroOrigin::Custom(_) => false,
+        RulerZeroOrigin::Center => false,
     }
 }
 
@@ -1141,7 +1141,10 @@ impl RulerWindowDelegate {
                 use std::fmt::Write as _;
                 let mm_px = cm_px / 10.0;
                 let allow_neg = !cfg.zero_lead_padding
-                    || !matches!(cfg.zero_origin, RulerZeroOrigin::Start);
+                    || !matches!(
+                        cfg.zero_origin,
+                        RulerZeroOrigin::Start | RulerZeroOrigin::Custom(_)
+                    );
                 let allow_pos = !cfg.zero_lead_padding
                     || !matches!(cfg.zero_origin, RulerZeroOrigin::End);
                 let neg_mm = if allow_neg {
@@ -1666,14 +1669,7 @@ impl RulerWindowDelegate {
                 zm,
             )
         };
-        let (here_px, total_px) = self.pointer_axis_px(pos, size, orient);
-        let in_blank = {
-            let c = &self.state.borrow().config;
-            let cm_px = px_per_cm(self.cached_raw_dpi_for(orient), c.cm_scale_factor);
-            let lead_px = zero_lead_padding_px(c.unit, cm_px, c.zero_lead_padding);
-            let zpx = resolved_zero_px_with_padding(c.zero_origin, total_px, lead_px);
-            is_in_lead_blank_zone(c.zero_origin, here_px, zpx, c.zero_lead_padding)
-        };
+        let (here_px, _total_px) = self.pointer_axis_px(pos, size, orient);
 
         // Guard against host GC dropping `Win32Window` (and thus `self`) while `TrackPopupMenu`
         // runs a re-entrant modal message loop on the UI thread.
@@ -1717,11 +1713,9 @@ impl RulerWindowDelegate {
                     self.emit_config_changed();
                 }
                 RulerMenuCommand::SetZeroHere => {
-                    if !in_blank {
-                        self.state.borrow_mut().config.zero_origin =
-                            RulerZeroOrigin::Custom(here_px);
-                        self.emit_config_changed();
-                    }
+                    self.state.borrow_mut().config.zero_origin =
+                        RulerZeroOrigin::Custom(here_px);
+                    self.emit_config_changed();
                 }
                 RulerMenuCommand::ResetLength => {
                     let cfg = {
@@ -1960,32 +1954,16 @@ impl WindowDelegate for RulerWindowDelegate {
                         return EventResponse::HANDLED;
                     }
 
-                    // Double-click anywhere on the active tick area snaps 0-tick to that pixel.
+                    // Double-click anywhere on the ruler snaps 0-tick to that pixel (even inside lead blank zone).
                     let now = Instant::now();
                     if let Some((prev_t, prev_p)) = self.last_click {
                         let dist = (m.position.x - prev_p.x).hypot(m.position.y - prev_p.y);
                         if now.duration_since(prev_t) <= Duration::from_millis(360) && dist <= 8.0 {
                             self.last_click = None;
-                            let (click_px, total_px) = self.pointer_axis_px(m.position, size, orient);
-                            let in_blank = {
-                                let c = &self.state.borrow().config;
-                                let cm_px =
-                                    px_per_cm(self.cached_raw_dpi_for(orient), c.cm_scale_factor);
-                                let lead_px = zero_lead_padding_px(c.unit, cm_px, c.zero_lead_padding);
-                                let zpx =
-                                    resolved_zero_px_with_padding(c.zero_origin, total_px, lead_px);
-                                is_in_lead_blank_zone(
-                                    c.zero_origin,
-                                    click_px,
-                                    zpx,
-                                    c.zero_lead_padding,
-                                )
-                            };
-                            if !in_blank {
-                                self.state.borrow_mut().config.zero_origin =
-                                    RulerZeroOrigin::Custom(click_px);
-                                self.emit_config_changed();
-                            }
+                            let (click_px, _total_px) = self.pointer_axis_px(m.position, size, orient);
+                            self.state.borrow_mut().config.zero_origin =
+                                RulerZeroOrigin::Custom(click_px);
+                            self.emit_config_changed();
                             return EventResponse::HANDLED;
                         }
                     }
@@ -3105,9 +3083,11 @@ mod tests {
         assert!(!is_in_lead_blank_zone(RulerZeroOrigin::End, 699, z_end, true));
         assert!(!is_in_lead_blank_zone(RulerZeroOrigin::End, 500, z_end, true));
 
-        // Center and Custom stay bidirectional
+        // Center stays bidirectional; Custom blanks everything before custom 0 when enabled
         assert!(!is_in_lead_blank_zone(RulerZeroOrigin::Center, 10, 360, true));
-        assert!(!is_in_lead_blank_zone(RulerZeroOrigin::Custom(200), 10, 200, true));
+        assert!(is_in_lead_blank_zone(RulerZeroOrigin::Custom(200), 10, 200, true));
+        assert!(!is_in_lead_blank_zone(RulerZeroOrigin::Custom(200), 200, 200, true));
+        assert!(!is_in_lead_blank_zone(RulerZeroOrigin::Custom(200), 10, 200, false));
     }
 
     #[test]

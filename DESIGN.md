@@ -8,12 +8,12 @@ Updated: 2026-12-30
 
 ## Direction
 
-- **Concept:** A calm, high-precision drafting desk — matte slate surfaces paired with restrained Morandi slate-blue indicators so tools stay legible all day without competing with the user's screen content.
-- **Qualities:** Quiet precision, crisp contrast, zero-idle overhead.
+- **Concept:** A crisp, mainstream Windows desktop workstation (Fluent / macOS aesthetic) — clean white/slate surfaces paired with decisive Tech Blue (`#2563EB`) indicators so controls stay instantly recognizable and effortless to scan all day.
+- **Qualities:** Crisp clarity, mainstream familiarity, zero-idle overhead.
 - **Avoid:** Saturated multi-color accent clashes (cyan + neon green + bright purple on one panel), duplicate status indicators, unlabelled icon-only controls.
 - **Motion:** Crisp, minimal, and strictly on-demand (0 Hz timer wakeups when idle). Interactive transitions: `140ms` smoothstep on `Switch` thumbs, `180ms` cubic ease-out on the Settings Slide-Over Drawer, and `1px` inward tactile press compression on `Button`.
-- **Keyboard & Recovery:** Full `Tab` / `Shift+Tab` keyboard focus navigation with a 2 DIP `theme::paint_focus_ring` (`>= 7:1` contrast) across primary controls and tabs; `Enter`/`Space` activates the focused control; `Esc` closes the drawer; destructive History clear requires an inline two-step confirmation (`4s` window).
-- **Signature details:** Unified Morandi slate-blue active pills and crisp 1px hairline separation; optional pool effects: none.
+- **Keyboard & Recovery:** Full `Tab` / `Shift+Tab` keyboard focus navigation with a 2 DIP `theme::paint_focus_ring` (`>= 6:1` contrast) across primary controls and tabs; `Enter`/`Space` activates the focused control; `Esc` closes the drawer; destructive History clear requires an inline two-step confirmation (`4s` window).
+- **Signature details:** Unified Tech Blue (`#2563EB`) active pills and crisp 1px hairline separation; optional pool effects: none.
 
 ## Code tokens
 
@@ -47,19 +47,19 @@ Four stepped roles replace legacy ad-hoc sizes:
 
 | Role | Token | Light | Dark | Usage |
 | --- | --- | --- | --- | --- |
-| canvas | `t.canvas` | `#F4F6F9` (98%) | `#0B1120` (97%) | Window frame background |
-| surface | `t.surface` | `#FFFFFF` (98%) | `#111827` (94%) | Main cards, panels, drawer |
-| surface-subtle | `t.surface_subtle` | `#F1F5F9` | `#1A2333` (72%) | Row hover, pill tracks, inner preview wells |
-| surface-hover | `t.surface_hover` | `#E8EEF5` | `#243147` | Action card hover fill |
-| border | `t.border` | `#CBD5E1` (78%) | `#334155` (55%) | 1px card/control hairlines |
+| canvas | `t.canvas` | `#F8FAFC` (98%) | `#0F172A` (97%) | Left navigation rail & window shell |
+| surface | `t.surface` | `#FFFFFF` (98%) | `#131C2E` (95%) | Main workspace, cards, drawer |
+| surface-subtle | `t.surface_subtle` | `#F1F5F9` | `#1E293B` (78%) | Row hover, pill tracks, inner preview wells |
+| surface-hover | `t.surface_hover` | `#E2E8F0` | `#263449` | Action card hover fill |
+| border | `t.border` | `#CBD5E1` (80%) | `#334155` (65%) | 1px card/control hairlines |
 | border-strong | `t.border_strong` | `#94A3B8` | `#475569` | Inactive switch track, stronger dividers |
 | text | `t.text_primary` | `#0F172A` | `#F1F5F9` | Primary headings, labels, values |
 | text-muted | `t.text_muted` | `#475569` | `#94A3B8` | Subtitles, metadata, inactive icons |
-| accent-fill | `t.accent_fill` | `#557287` | `#4A6B82` | Active tabs/pills, active switches, primary Morandi fill |
-| accent-fill-hover | `t.accent_fill_hover` | `#466175` | `#597D96` | Hover state of Morandi filled buttons |
-| accent-text | `t.accent_text` | `#3E5C70` | `#8EB4CC` | Accent text/icons on surface or tinted backgrounds |
-| accent-tint | `t.accent_tint` | `#557287` (14%) | `#4A6B82` (24%) | Subtle interactive hover fill |
-| accent-border | `t.accent_border` | `#557287` (55%) | `#6E95B0` (62%) | Active/hover Morandi outline |
+| accent-fill | `t.accent_fill` | `#2563EB` | `#2563EB` | Active tabs/pills, active switches, primary CTA |
+| accent-fill-hover | `t.accent_fill_hover` | `#1D4ED8` | `#3B82F6` | Hover state of Tech Blue filled buttons |
+| accent-text | `t.accent_text` | `#1D4ED8` | `#60A5FA` | Accent text/icons on surface or tinted backgrounds |
+| accent-tint | `t.accent_tint` | `#2563EB` (10%) | `#2563EB` (22%) | Subtle interactive hover fill |
+| accent-border | `t.accent_border` | `#2563EB` (55%) | `#60A5FA` (55%) | Active/hover Tech Blue outline |
 | status-ok | `t.status_ok_dot` / `t.status_ok_text` | `#10B981` / `#047857` | `#10B981` / `#34D399` | Running state (always paired with text) |
 | status-warn | `t.status_warn_dot` / `t.status_warn_text` | `#F59E0B` / `#92400E` | `#F59E0B` / `#FBBF24` | Paused / pinned / rebinding state |
 | danger | `t.danger_fill` / `t.danger_fill_hover` | `#DC2626` / `#B91C1C` | `#DC2626` / `#B91C1C` | Destructive clear/delete actions |
@@ -69,10 +69,10 @@ Measured WCAG 2.2 contrast pairs:
 
 | Pair | Theme | Ratio | Requirement |
 | --- | --- | --- | --- |
-| `#FFFFFF` on `accent_fill` (`#557287`) | Light | 5.07:1 | >= 4.5:1 (PASS) |
-| `#FFFFFF` on `accent_fill` (`#4A6B82`) | Dark | 5.65:1 | >= 4.5:1 (PASS) |
-| `accent_text` (`#3E5C70`) on `accent_tint` | Light | 5.86:1 | >= 4.5:1 (PASS) |
-| `accent_text` (`#8EB4CC`) on `surface_subtle` | Dark | 7.17:1 | >= 4.5:1 (PASS) |
+| `#FFFFFF` on `accent_fill` (`#2563EB`) | Both | 5.17:1 | >= 4.5:1 (PASS) |
+| `#FFFFFF` on `accent_fill_hover` (`#1D4ED8`) | Light | 6.70:1 | >= 4.5:1 (PASS) |
+| `accent_text` (`#1D4ED8`) on `#EFF6FF` tint | Light | 6.16:1 | >= 4.5:1 (PASS) |
+| `accent_text` (`#60A5FA`) on `#111827` surface | Dark | 6.98:1 | >= 4.5:1 (PASS) |
 | `text_muted` (`#475569`) on `surface_subtle` | Light | 6.92:1 | >= 4.5:1 (PASS) |
 | `status_ok_text` (`#047857`) on 15% ok tint | Light | 4.72:1 | >= 4.5:1 (PASS) |
 | `status_warn_text` (`#92400E`) on 16% warn tint | Light | > 6.5:1 | >= 4.5:1 (PASS) |
