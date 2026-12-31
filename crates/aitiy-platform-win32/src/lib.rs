@@ -1,6 +1,8 @@
 #[cfg(windows)]
 pub mod actions;
 #[cfg(windows)]
+pub mod auto_fill;
+#[cfg(windows)]
 pub mod autostart;
 #[cfg(windows)]
 pub mod capture;
@@ -35,6 +37,11 @@ pub mod window_mgr;
 pub use actions::{
     focus_scroll_target_root, focus_window_at_point, post_scroll_step, post_wheel_to_window,
     resolve_scroll_targets, window_at_point, ScrollTargetChain, Win32ActionExecutor,
+};
+#[cfg(windows)]
+pub use auto_fill::{
+    activate_window_foreground, execute_quick_fill_async, grant_foreground_to_window,
+    QuickFillFallbackReason, QuickFillOutcome, QuickFillRequest,
 };
 #[cfg(windows)]
 pub use autostart::{is_autostart_enabled, set_autostart_enabled};
@@ -81,7 +88,7 @@ pub use tray::{
 pub use uia_probe::{AsyncUiaScanner, WM_AITIY_UIA_UPDATED};
 #[cfg(windows)]
 pub use window_mgr::{
-    enumerate_visible_windows, hit_test_window_chain, is_point_on_elevated_window,
-    is_point_on_own_window, is_point_on_taskbar, DetectedWindow, Win32WindowManager,
-    WindowHitChain,
+    enumerate_target_apps, enumerate_visible_windows, hit_test_window_chain,
+    is_point_on_elevated_window, is_point_on_own_window, is_point_on_taskbar, DetectedWindow,
+    TargetAppWindow, Win32WindowManager, WindowHitChain,
 };

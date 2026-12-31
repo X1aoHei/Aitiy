@@ -16,10 +16,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SystemParametersInfoW, WindowFromPoint,
-    GA_ROOT, GWL_EXSTYLE, LWA_ALPHA, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED,
+    GetLayeredWindowAttributes, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SystemParametersInfoW,
+    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER, LWA_ALPHA, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use zui_core::{Point, Rect};
@@ -68,28 +69,8 @@ impl WindowManager for Win32WindowManager {
 
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 {
-                return Ok(None);
-            }
-            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return Ok(None);
-            };
-            let mut buf = [0u16; 512];
-            let mut size = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &mut size,
-            )
-            .is_ok();
-            let _ = CloseHandle(handle);
-            let result = if ok && size > 0 {
-                let full = String::from_utf16_lossy(&buf[..size as usize]);
-                Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
-            } else {
-                None
-            };
+            let name = process_name_for_pid(pid);
+            let result = (!name.is_empty()).then_some(name);
 
             FG_PROC_CACHE.with(|c| {
                 *c.borrow_mut() = (hwnd_key, result.clone());
@@ -185,7 +166,7 @@ pub fn is_point_on_own_window(pt: Point) -> bool {
     }
 }
 
-fn is_current_process_elevated() -> bool {
+pub(crate) fn is_current_process_elevated() -> bool {
     static SELF_ELEVATED: OnceLock<bool> = OnceLock::new();
     *SELF_ELEVATED.get_or_init(|| unsafe {
         let mut token = HANDLE::default();
@@ -205,6 +186,42 @@ fn is_current_process_elevated() -> bool {
         let _ = CloseHandle(token);
         ok && elev.TokenIsElevated != 0
     })
+}
+
+/// Returns `true` when the current process is non-elevated and `pid` belongs to an
+/// elevated/protected process (where UIPI would block cross-process input/UIA writes).
+pub(crate) fn is_pid_higher_privilege(pid: u32) -> bool {
+    if is_current_process_elevated() || pid == 0 {
+        return false;
+    }
+    unsafe {
+        if pid == GetCurrentProcessId() {
+            return false;
+        }
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
+        let mut token = HANDLE::default();
+        let elevated = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token).is_ok() {
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elev as *mut TOKEN_ELEVATION as *mut std::ffi::c_void),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && elev.TokenIsElevated != 0
+        } else {
+            // Non-elevated process cannot query token of an elevated/protected process.
+            true
+        };
+        let _ = CloseHandle(hproc);
+        elevated
+    }
 }
 
 /// Returns `true` when the current process is non-elevated and the window directly under `pt`
@@ -236,28 +253,7 @@ pub fn is_point_on_elevated_window(pt: Point) -> bool {
         }) {
             return cached;
         }
-        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return true;
-        };
-        let mut token = HANDLE::default();
-        let elevated = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token).is_ok() {
-            let mut elev = TOKEN_ELEVATION::default();
-            let mut ret_len = 0u32;
-            let ok = GetTokenInformation(
-                token,
-                TokenElevation,
-                Some(&mut elev as *mut TOKEN_ELEVATION as *mut std::ffi::c_void),
-                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                &mut ret_len,
-            )
-            .is_ok();
-            let _ = CloseHandle(token);
-            ok && elev.TokenIsElevated != 0
-        } else {
-            // Non-elevated process cannot query token of an elevated/protected process.
-            true
-        };
-        let _ = CloseHandle(hproc);
+        let elevated = is_pid_higher_privilege(pid);
         ELEVATED_PID_CACHE.with(|c| {
             let idx = ELEVATED_CACHE_NEXT.with(|n| {
                 let i = n.get();
@@ -553,6 +549,260 @@ pub fn hit_test_window_chain(
         title: win.title.clone(),
         levels_phys,
     })
+}
+
+/// Target desktop application window shown in the Double-Copy Quick Fill picker.
+#[derive(Debug, Clone)]
+pub struct TargetAppWindow {
+    pub hwnd: isize,
+    /// Real application process ID (for UWP `ApplicationFrameWindow`, resolved from its child `CoreWindow`).
+    pub pid: u32,
+    pub title: String,
+    pub process_name: String,
+    pub is_minimized: bool,
+    pub is_foreground: bool,
+}
+
+impl TargetAppWindow {
+    /// Human-friendly application label without `.exe` suffix, falling back to window title.
+    pub fn display_app_label(&self) -> String {
+        let trimmed = self.process_name.trim();
+        if trimmed.is_empty() {
+            return if self.title.is_empty() {
+                "应用".into()
+            } else {
+                self.title.clone()
+            };
+        }
+        trimmed
+            .strip_suffix(".exe")
+            .or_else(|| trimmed.strip_suffix(".EXE"))
+            .unwrap_or(trimmed)
+            .to_string()
+    }
+}
+
+/// Resolves the real UWP app PID hosted inside an `ApplicationFrameWindow` by inspecting
+/// its child `Windows.UI.Core.CoreWindow`. Falls back to `host_pid` for non-UWP windows.
+pub(crate) fn resolve_real_window_pid(hwnd: HWND, host_pid: u32) -> u32 {
+    struct UwpChildCtx {
+        host_pid: u32,
+        real_pid: u32,
+    }
+    unsafe extern "system" fn uwp_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut UwpChildCtx) };
+        let mut cpid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(child, Some(&mut cpid));
+        }
+        if cpid != 0 && cpid != ctx.host_pid {
+            ctx.real_pid = cpid;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = UwpChildCtx {
+        host_pid,
+        real_pid: host_pid,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd),
+            Some(uwp_child_proc),
+            LPARAM(&mut ctx as *mut UwpChildCtx as isize),
+        );
+    }
+    ctx.real_pid
+}
+
+fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
+    slice.len() == ascii.len()
+        && slice
+            .iter()
+            .zip(ascii.bytes())
+            .all(|(&u, b)| u == b as u16)
+}
+
+fn process_name_for_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if ok && size > 0 {
+            let slice = &buf[..size as usize];
+            let start = slice
+                .iter()
+                .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            String::from_utf16_lossy(&slice[start..])
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Enumerates open desktop application windows (including windows minimized to the taskbar),
+/// ordered by Z-order, excluding Aitiy's own windows, tool windows, and cloaked/system shells.
+pub fn enumerate_target_apps() -> Vec<TargetAppWindow> {
+    struct TargetEnumCtx {
+        own_pid: u32,
+        fg_hwnd: isize,
+        pid_name_cache: Vec<(u32, String)>,
+        out: Vec<TargetAppWindow>,
+    }
+
+    impl TargetEnumCtx {
+        fn cached_process_name(&mut self, pid: u32) -> String {
+            if let Some((_, name)) = self.pid_name_cache.iter().find(|(p, _)| *p == pid) {
+                return name.clone();
+            }
+            let name = process_name_for_pid(pid);
+            self.pid_name_cache.push((pid, name.clone()));
+            name
+        }
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut TargetEnumCtx) };
+        if ctx.out.len() >= 64 {
+            return BOOL(0);
+        }
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+
+        let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+        if (ex & WS_EX_TOOLWINDOW.0) != 0
+            || (ex & WS_EX_TRANSPARENT.0) != 0
+            || (ex & WS_EX_NOACTIVATE.0) != 0
+        {
+            return BOOL(1);
+        }
+        // Skip fully invisible layered helper overlays
+        if (ex & WS_EX_LAYERED.0) != 0 {
+            let mut alpha: u8 = 255;
+            let mut flags =
+                windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok() }
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha < 12
+            {
+                return BOOL(1);
+            }
+        }
+        // Skip owned popups unless explicitly marked WS_EX_APPWINDOW
+        let owner = unsafe { GetWindow(hwnd, GW_OWNER).unwrap_or_default() };
+        if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+
+        // Filter system shell classes BEFORE fetching window title / process name (zero allocation)
+        let mut cls_buf = [0u16; 128];
+        let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) }.max(0) as usize;
+        let cls_slice = &cls_buf[..cls_len];
+        const SKIP_CLASSES: [&str; 8] = [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "IME",
+            "MSCTFIME UI",
+            "tooltips_class32",
+            "Windows.UI.Core.CoreWindow",
+        ];
+        if SKIP_CLASSES.iter().any(|&c| utf16_eq_ascii(cls_slice, c)) {
+            return BOOL(1);
+        }
+        let is_uwp_frame = utf16_eq_ascii(cls_slice, "ApplicationFrameWindow");
+        let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
+
+        // Skip cloaked background/virtual-desktop windows, EXCEPT current-desktop minimized UWP
+        // apps suspended by Windows (`DWM_CLOAKED_APP = 0x1`; other virtual desktops set `0x2`).
+        const DWM_CLOAKED_APP: u32 = 0x1;
+        let mut cloaked: u32 = 0;
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if cloaked != 0 && !(is_minimized && is_uwp_frame && cloaked == DWM_CLOAKED_APP) {
+            return BOOL(1);
+        }
+
+        let mut title_buf = [0u16; 256];
+        let tlen = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+        if tlen <= 0 {
+            return BOOL(1);
+        }
+        let raw_title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+        let trimmed_title = raw_title.trim();
+        if trimmed_title.is_empty() {
+            return BOOL(1);
+        }
+        let title = if trimmed_title.len() == raw_title.len() {
+            raw_title
+        } else {
+            trimmed_title.to_string()
+        };
+
+        let real_pid = if is_uwp_frame {
+            resolve_real_window_pid(hwnd, pid)
+        } else {
+            pid
+        };
+        let process_name = ctx.cached_process_name(real_pid);
+        let hwnd_raw = hwnd.0 as isize;
+        ctx.out.push(TargetAppWindow {
+            hwnd: hwnd_raw,
+            pid: real_pid,
+            title,
+            process_name,
+            is_minimized,
+            is_foreground: hwnd_raw == ctx.fg_hwnd,
+        });
+        BOOL(1)
+    }
+
+    let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+    let mut ctx = TargetEnumCtx {
+        own_pid: unsafe { GetCurrentProcessId() },
+        fg_hwnd,
+        pid_name_cache: Vec::with_capacity(16),
+        out: Vec::with_capacity(24),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut ctx as *mut TargetEnumCtx as isize),
+        );
+    }
+    ctx.out
 }
 
 /// Finds the deepest (smallest-area) visible child HWND under `phys_pt` inside `win`,

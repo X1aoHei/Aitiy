@@ -1,24 +1,30 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect, PostMessageW,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
+    MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use zui_core::Point;
 
+use crate::clipboard::clipboard_sequence_number;
 use crate::window_mgr::{
     is_point_on_elevated_window, is_point_on_own_window, is_point_on_taskbar,
 };
+
+const VK_C_CODE: u32 = 0x43;
+const QUICK_FILL_HELD_STALE_MS: u64 = 1500;
 
 pub const AITIY_INJECTED_TAG: usize = 0x4149_5449;
 /// Posted directly to the active Long Screenshot panel HWND when the global scroll toggle key is pressed.
@@ -75,6 +81,12 @@ pub struct HookSharedFlags {
     pub rack_edge_right_x: AtomicI32,
     pub rack_edge_top_y: AtomicI32,
     pub rack_edge_last_emit_ms: AtomicU64,
+    /// `true` when Double-Copy Quick Fill (2x Ctrl+C) is enabled.
+    pub quick_fill_enabled: AtomicBool,
+    /// Maximum interval (ms) between two Ctrl+C presses to trigger Quick Fill.
+    pub quick_fill_window_ms: AtomicU64,
+    /// Active Quick Fill picker HWND (raw `isize`, 0 when closed) for reliable global Esc exit.
+    pub quick_fill_hwnd: AtomicIsize,
 }
 
 impl HookSharedFlags {
@@ -108,6 +120,9 @@ impl Default for HookSharedFlags {
             rack_edge_right_x: AtomicI32::new(0),
             rack_edge_top_y: AtomicI32::new(4),
             rack_edge_last_emit_ms: AtomicU64::new(0),
+            quick_fill_enabled: AtomicBool::new(true),
+            quick_fill_window_ms: AtomicU64::new(450),
+            quick_fill_hwnd: AtomicIsize::new(0),
         }
     }
 }
@@ -129,6 +144,10 @@ pub enum HookInputMessage {
     ScrollKeyRebound(u32),
     /// Emitted when `Ctrl + cursor at top work-area edge` requests expanding the hidden Rack.
     RackEdgeReveal,
+    /// Emitted when the user presses `Ctrl+C` twice within the configured time window.
+    /// Carries the clipboard sequence number observed before the first `Ctrl+C` so the UI
+    /// thread can verify that the clipboard actually changed (ignoring terminal `Ctrl+C` interrupts).
+    DoubleCopy { seq_before: u32 },
 }
 
 struct HookThreadContext {
@@ -137,6 +156,11 @@ struct HookThreadContext {
     notify_hwnd: isize,
     notify_msg: u32,
     exclude_check: Box<dyn Fn() -> bool + Send>,
+    /// Hook-thread-local state for Double-Copy detection (zero cross-thread atomics / false sharing).
+    qf_c_held: Cell<bool>,
+    qf_c_held_since_ms: Cell<u64>,
+    qf_last_copy_ms: Cell<u64>,
+    qf_seq_before_first_copy: Cell<u32>,
 }
 
 thread_local! {
@@ -268,6 +292,10 @@ impl DedicatedHookThread {
                     notify_hwnd: hwnd_raw,
                     notify_msg,
                     exclude_check: Box::new(exclude_check),
+                    qf_c_held: Cell::new(false),
+                    qf_c_held_since_ms: Cell::new(0),
+                    qf_last_copy_ms: Cell::new(0),
+                    qf_seq_before_first_copy: Cell::new(0),
                 });
             });
 
@@ -369,6 +397,26 @@ unsafe extern "system" fn hook_thread_mouse_proc(
                 {
                     ctx.flags.right_button_captured.store(false, Ordering::Relaxed);
                     return false;
+                }
+
+                // Dismiss active Quick Fill picker immediately on any click outside its bounds,
+                // even when Windows foreground-lock prevented the popup from gaining focus.
+                if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                    let qf_raw = ctx.flags.quick_fill_hwnd.load(Ordering::Acquire);
+                    if qf_raw != 0 {
+                        let qf_hwnd = HWND(qf_raw as *mut std::ffi::c_void);
+                        let mut rc = RECT::default();
+                        if unsafe { GetWindowRect(qf_hwnd, &mut rc).is_ok() } {
+                            let inside = info.pt.x >= rc.left
+                                && info.pt.x < rc.right
+                                && info.pt.y >= rc.top
+                                && info.pt.y < rc.bottom;
+                            if !inside {
+                                ctx.flags.quick_fill_hwnd.store(0, Ordering::Release);
+                                notify_ui(qf_raw, WM_CLOSE);
+                            }
+                        }
+                    }
                 }
 
                 match msg {
@@ -554,12 +602,22 @@ unsafe extern "system" fn hook_thread_kb_proc(
                     return false;
                 }
 
-                // 2b. Global Esc cancel while Screenshot overlay is active (works even if
-                // Windows foreground-lock prevented SetForegroundWindow from granting focus!)
+                // 2b. Global Esc cancel while Screenshot overlay or Quick Fill picker is active
+                // (works even if Windows foreground-lock prevented SetForegroundWindow from granting focus!)
                 let shot_raw = ctx.flags.screenshot_hwnd.load(Ordering::Acquire);
                 if shot_raw != 0 && is_down && norm_vk == 0x1B {
                     notify_ui(shot_raw, WM_AITIY_SCREENSHOT_ESC);
                     return true;
+                }
+                if is_down
+                    && norm_vk == 0x1B
+                    && ctx.flags.quick_fill_hwnd.load(Ordering::Acquire) != 0
+                {
+                    let qf_raw = ctx.flags.quick_fill_hwnd.swap(0, Ordering::AcqRel);
+                    if qf_raw != 0 {
+                        notify_ui(qf_raw, WM_CLOSE);
+                        return true;
+                    }
                 }
 
                 // 2c. Rack edge-reveal when cursor is already parked at top edge and user presses Ctrl
@@ -583,6 +641,58 @@ unsafe extern "system" fn hook_thread_kb_proc(
                             notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
                         }
                     }
+                }
+
+                // 2d. Double-Copy Quick Fill detector (2x Ctrl+C within configured time window)
+                if raw_vk == VK_C_CODE {
+                    if is_up {
+                        ctx.qf_c_held.set(false);
+                    } else if is_down
+                        && !ctx.flags.paused.load(Ordering::Relaxed)
+                        && !ctx.flags.overlay_busy.load(Ordering::Relaxed)
+                        && ctx.flags.quick_fill_enabled.load(Ordering::Relaxed)
+                    {
+                        let pure_ctrl_c = is_vk_down(VK_CONTROL.0)
+                            && !is_vk_down(VK_MENU.0)
+                            && !is_vk_down(VK_SHIFT.0)
+                            && !is_vk_down(VK_LWIN.0)
+                            && !is_vk_down(VK_RWIN.0);
+                        if pure_ctrl_c {
+                            let now_ms = now_epoch_ms();
+                            // Recover automatically if a prior WM_KEYUP was lost across UAC/lockscreen
+                            let stale_held = ctx.qf_c_held.get()
+                                && now_ms.saturating_sub(ctx.qf_c_held_since_ms.get())
+                                    > QUICK_FILL_HELD_STALE_MS;
+                            if !ctx.qf_c_held.get() || stale_held {
+                                ctx.qf_c_held.set(true);
+                                ctx.qf_c_held_since_ms.set(now_ms);
+                                let prev = ctx.qf_last_copy_ms.get();
+                                let window_ms = ctx
+                                    .flags
+                                    .quick_fill_window_ms
+                                    .load(Ordering::Relaxed)
+                                    .clamp(180, 1500);
+                                if prev > 0 && now_ms.saturating_sub(prev) <= window_ms {
+                                    ctx.qf_last_copy_ms.set(0);
+                                    let seq_before = ctx.qf_seq_before_first_copy.get();
+                                    let _ = ctx
+                                        .tx
+                                        .send(HookInputMessage::DoubleCopy { seq_before });
+                                    notify_ui_coalesced(&ctx.flags, ctx.notify_hwnd, ctx.notify_msg);
+                                } else {
+                                    ctx.qf_last_copy_ms.set(now_ms);
+                                    ctx.qf_seq_before_first_copy
+                                        .set(clipboard_sequence_number());
+                                }
+                            }
+                        } else if ctx.qf_last_copy_ms.get() != 0 {
+                            ctx.qf_last_copy_ms.set(0);
+                        }
+                    }
+                } else if is_down && ctx.qf_last_copy_ms.get() != 0 && !is_pure_modifier_vk(raw_vk)
+                {
+                    // Any other non-modifier key breaks the double-copy sequence
+                    ctx.qf_last_copy_ms.set(0);
                 }
 
                 // 3. Normal KeyEcho HUD tracking

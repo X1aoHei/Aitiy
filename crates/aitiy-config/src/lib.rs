@@ -628,6 +628,58 @@ impl Default for RulerConfig {
     }
 }
 
+/// Fill delivery mode for Double-Copy Quick Fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickFillMode {
+    /// Default: background UIA ValuePattern write without stealing foreground focus.
+    #[default]
+    Silent,
+    /// Activate target window, focus its input box, and send Ctrl+V.
+    ForegroundPaste,
+}
+
+impl QuickFillMode {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            QuickFillMode::Silent => "后台静默",
+            QuickFillMode::ForegroundPaste => "切前台粘贴",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            QuickFillMode::Silent => QuickFillMode::ForegroundPaste,
+            QuickFillMode::ForegroundPaste => QuickFillMode::Silent,
+        }
+    }
+}
+
+/// Configuration for Double-Copy Quick Fill (2x Ctrl+C -> pick target app -> auto-fill).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickFillConfig {
+    /// Master switch for Double-Copy Quick Fill.
+    pub enabled: bool,
+    /// Maximum interval in milliseconds between two Ctrl+C presses to trigger the picker.
+    pub double_copy_window_ms: u64,
+    /// Default fill strategy shown in the picker.
+    pub default_mode: QuickFillMode,
+    /// When silent UIA write is unsupported by the target app, automatically fall back to foreground paste.
+    pub fallback_to_paste: bool,
+}
+
+impl Default for QuickFillConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            double_copy_window_ms: 450,
+            default_mode: QuickFillMode::Silent,
+            fallback_to_paste: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -650,6 +702,8 @@ pub struct AppConfig {
     pub monitor: MonitorConfig,
     #[serde(default)]
     pub ruler: RulerConfig,
+    #[serde(default)]
+    pub quick_fill: QuickFillConfig,
     /// Optional custom root directory for `history`, `clipboard`, and `rack` data.
     /// When `None` or blank, defaults to `%APPDATA%\Aitiy-RS`.
     #[serde(default)]
@@ -708,6 +762,7 @@ impl Default for AppConfig {
             rack: RackConfig::default(),
             monitor: MonitorConfig::default(),
             ruler: RulerConfig::default(),
+            quick_fill: QuickFillConfig::default(),
             data_dir: None,
             excluded_processes: vec![
                 "cs2.exe".into(),
@@ -829,6 +884,12 @@ mod tests {
         let legacy: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.key_echo_position, KeyEchoPosition::BottomLeft);
         assert_eq!(legacy.ocr_engine, OcrEngineMode::Auto);
+        assert!(legacy.quick_fill.enabled);
+        assert_eq!(legacy.quick_fill.double_copy_window_ms, 450);
+        assert_eq!(legacy.quick_fill.default_mode, QuickFillMode::Silent);
+        assert!(legacy.quick_fill.fallback_to_paste);
+        assert_eq!(QuickFillMode::Silent.toggle(), QuickFillMode::ForegroundPaste);
+        assert_eq!(QuickFillMode::ForegroundPaste.toggle(), QuickFillMode::Silent);
         assert!(!legacy.ruler.enabled);
         assert_eq!(legacy.ruler.orientation, RulerOrientation::Horizontal);
         assert_eq!(legacy.ruler.zero_origin, RulerZeroOrigin::Start);

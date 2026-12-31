@@ -6,6 +6,7 @@ mod long_preview_ui;
 mod long_screenshot_ui;
 mod monitor_ui;
 mod pin_ui;
+mod quick_fill_ui;
 mod rack_ui;
 mod remote_ui;
 mod ruler_ui;
@@ -34,14 +35,15 @@ use aitiy_ocr::OcrModelStore;
 use aitiy_platform::{ActionExecutor, ScreenCapture, WindowManager};
 use aitiy_platform_win32::{
     add_clipboard_listener, clipboard_sequence_number, copy_bgra_to_clipboard,
-    download_ppocr_models, enumerate_visible_windows, evict_ppocr_if_idle, focus_window_at_point,
-    format_gb_pair, format_net_speed, get_clipboard_bgra, get_clipboard_text, is_autostart_enabled,
-    pick_folder_dialog, recognize_with_mode, remove_clipboard_listener, replay_right_click_at,
-    set_autostart_enabled, set_clipboard_text, shell_open, show_tray_context_menu,
-    trim_process_working_set, DedicatedHookThread, HardwareSnapshot, HookInputMessage, HookSharedFlags,
-    ReusableScreenCapture, SingleInstanceGuard, SystemMonitorSampler, TrayCommand,
-    Win32ActionExecutor, Win32ScreenCapture, Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY,
-    WM_CLIPBOARDUPDATE,
+    download_ppocr_models, enumerate_target_apps, enumerate_visible_windows, evict_ppocr_if_idle,
+    execute_quick_fill_async, focus_window_at_point, format_gb_pair, format_net_speed,
+    get_clipboard_bgra, get_clipboard_text, is_autostart_enabled, pick_folder_dialog,
+    recognize_with_mode, remove_clipboard_listener, replay_right_click_at, set_autostart_enabled,
+    set_clipboard_text, shell_open, show_tray_context_menu, trim_process_working_set,
+    DedicatedHookThread, HardwareSnapshot, HookInputMessage, HookSharedFlags,
+    QuickFillFallbackReason, QuickFillOutcome, QuickFillRequest, ReusableScreenCapture,
+    SingleInstanceGuard, SystemMonitorSampler, TrayCommand, Win32ActionExecutor,
+    Win32ScreenCapture, Win32TrayIcon, Win32WindowManager, WM_AITIY_TRAY, WM_CLIPBOARDUPDATE,
 };
 use aitiy_qr::{decode_qr_from_bgra, generate_qr_bgra};
 use aitiy_remote_screen::{RemoteScreenServer, DEFAULT_PORT};
@@ -65,6 +67,7 @@ use monitor_ui::{
     temp_color, MonitorHostAction, MonitorSharedState, MonitorWindowDelegate,
 };
 use pin_ui::PinWindowDelegate;
+use quick_fill_ui::{QuickFillPickerDelegate, QuickFillPickerResult};
 use theme::{paint_focus_ring, paint_tooltip, ThemeFonts, ThemeRadii, ThemeTokens, TypeScale};
 use rack_ui::{resize_rack_window_height, RackController, RackHostAction, RackWindowDelegate};
 use remote_ui::RemoteViewerDelegate;
@@ -108,6 +111,7 @@ const TIMER_CONFIG_SAVE: usize = 6;
 const TIMER_IDLE_TRIM: usize = 7;
 const TIMER_UI_ANIM: usize = 8;
 const TIMER_CLEAR_CONFIRM: usize = 9;
+const TIMER_DOUBLE_COPY_POPUP: usize = 10;
 const HOTKEY_SCREENSHOT: i32 = 1;
 const HOTKEY_SELECTION: i32 = 2;
 const HOTKEY_CLIPBOARD: i32 = 3;
@@ -216,6 +220,7 @@ struct SharedAppState {
     active_long_screenshot: Option<Rc<Win32Window>>,
     active_long_preview: Option<Rc<Win32Window>>,
     active_selection: Option<Rc<Win32Window>>,
+    active_quick_fill: Option<Rc<Win32Window>>,
     remote_server: Option<RemoteScreenServer>,
     remote_viewer: Option<Rc<Win32Window>>,
     scripts: ScriptManager,
@@ -224,6 +229,7 @@ struct SharedAppState {
     gc_long_screenshot: bool,
     gc_long_preview: bool,
     gc_selection: bool,
+    gc_quick_fill: bool,
     gc_remote_viewer: bool,
     gc_ruler: bool,
     config_dirty: bool,
@@ -260,6 +266,13 @@ impl SharedAppState {
         self.hook_flags
             .find_mouse_enabled
             .store(self.config.find_mouse_enabled, Ordering::Relaxed);
+        self.hook_flags
+            .quick_fill_enabled
+            .store(self.config.quick_fill.enabled, Ordering::Relaxed);
+        self.hook_flags.quick_fill_window_ms.store(
+            self.config.quick_fill.double_copy_window_ms,
+            Ordering::Relaxed,
+        );
         self.hook_flags.long_scroll_toggle_vk.store(
             normalize_toggle_vk(self.config.long_scroll_toggle_vk),
             Ordering::Release,
@@ -396,6 +409,13 @@ impl SharedAppState {
                 to_drop.push(w);
             }
             self.gc_selection = false;
+        }
+        if self.gc_quick_fill {
+            if let Some(w) = self.active_quick_fill.take() {
+                to_drop.push(w);
+            }
+            self.hook_flags.quick_fill_hwnd.store(0, Ordering::Release);
+            self.gc_quick_fill = false;
         }
         if self.gc_remote_viewer {
             if let Some(w) = self.remote_viewer.take() {
@@ -1264,6 +1284,116 @@ fn launch_selection_toolbar(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: 
         }),
     ) {
         shared.borrow_mut().active_selection = Some(win);
+    }
+}
+
+fn open_quick_fill_picker(shared: Rc<RefCell<SharedAppState>>, settings_hwnd: HWND) {
+    let text_opt = get_clipboard_text().ok().flatten();
+    let clip_seq = clipboard_sequence_number();
+    let Some(text) = text_opt else {
+        show_toast(&shared, settings_hwnd, "剪贴板当前不是纯文本，无法快速填入");
+        return;
+    };
+    if text.trim().is_empty() {
+        show_toast(&shared, settings_hwnd, "剪贴板为空，无法快速填入");
+        return;
+    }
+
+    // Take previous picker out of `shared` and drop it OUTSIDE the borrow so window destroy
+    // callbacks cannot re-enter `shared.borrow_mut()`, and before enumerating windows so
+    // `GetForegroundWindow()` reflects the user's app.
+    let (prev_picker, dark_mode, default_mode, fallback_to_paste, bg_tx) = {
+        let mut s = shared.borrow_mut();
+        s.hook_flags.quick_fill_hwnd.store(0, Ordering::Release);
+        (
+            s.active_quick_fill.take(),
+            s.config.dark_mode,
+            s.config.quick_fill.default_mode,
+            s.config.quick_fill.fallback_to_paste,
+            s.bg_tx.clone(),
+        )
+    };
+    drop(prev_picker);
+
+    let apps = enumerate_target_apps();
+    if apps.is_empty() {
+        show_toast(&shared, settings_hwnd, "未检测到已打开的桌面应用");
+        return;
+    }
+
+    let anchor = Win32WindowManager
+        .cursor_position()
+        .unwrap_or(Point::new(700.0, 400.0));
+    let hwnd_raw = settings_hwnd.0 as isize;
+    let done_shared = Rc::clone(&shared);
+
+    let (clip_preview, clip_char_count) = QuickFillPickerDelegate::build_preview(&text);
+    if let Ok(win) = QuickFillPickerDelegate::spawn(
+        dark_mode,
+        clip_preview,
+        clip_char_count,
+        apps,
+        default_mode,
+        anchor,
+        Box::new(move |res| {
+            if let Ok(mut s) = done_shared.try_borrow_mut() {
+                s.hook_flags.quick_fill_hwnd.store(0, Ordering::Release);
+                s.gc_quick_fill = true;
+            }
+            if let QuickFillPickerResult::Selected { target, mode } = res {
+                let app_label = target.display_app_label();
+                let req = QuickFillRequest {
+                    hwnd: target.hwnd,
+                    pid: target.pid,
+                    app_label,
+                    text,
+                    clip_seq,
+                    mode,
+                    fallback_to_paste,
+                };
+                execute_quick_fill_async(req, move |outcome| {
+                    let msg = match outcome {
+                        QuickFillOutcome::SilentSuccess { app_label } => {
+                            format!("已静默填入 {app_label}")
+                        }
+                        QuickFillOutcome::PastedSuccess {
+                            app_label,
+                            fallback: Some(QuickFillFallbackReason::Minimized),
+                        } => format!("已还原 {app_label} 并粘贴"),
+                        QuickFillOutcome::PastedSuccess {
+                            app_label,
+                            fallback: Some(QuickFillFallbackReason::HasExistingText),
+                        } => format!("已切前台安全粘贴到 {app_label}（避免覆盖原内容）"),
+                        QuickFillOutcome::PastedSuccess {
+                            app_label,
+                            fallback: Some(QuickFillFallbackReason::Unsupported),
+                        } => format!("{app_label} 不支持后台写入，已切前台粘贴"),
+                        QuickFillOutcome::PastedSuccess {
+                            app_label,
+                            fallback: None,
+                        } => format!("已切前台粘贴到 {app_label}"),
+                        QuickFillOutcome::ElevatedDenied { app_label } => {
+                            format!("{app_label} 权限更高，请以管理员身份运行 Aitiy")
+                        }
+                        QuickFillOutcome::WindowClosed { app_label } => {
+                            format!("{app_label} 窗口已关闭")
+                        }
+                        QuickFillOutcome::Failed { app_label, reason } => {
+                            format!("填入 {app_label} 失败: {reason}")
+                        }
+                    };
+                    send_bg_completion(&bg_tx, hwnd_raw, BgCompletion::Toast(msg));
+                });
+            }
+            schedule_gc(settings_hwnd);
+        }),
+    ) {
+        let mut s = shared.borrow_mut();
+        s.gc_quick_fill = false;
+        s.hook_flags
+            .quick_fill_hwnd
+            .store(win.hwnd().0 as isize, Ordering::Release);
+        s.active_quick_fill = Some(win);
     }
 }
 
@@ -2755,6 +2885,8 @@ struct SettingsWindowDelegate {
     ui_anim_last_tick: Instant,
     kbd_focus: Option<usize>,
     clear_confirm_until: Option<Instant>,
+    /// `(seq_before_first_copy, remaining_polls)` waiting for the source app to commit clipboard data.
+    pending_double_copy: Option<(u32, u8)>,
     gesture_tab: GestureTabState,
     last_caret_phase: bool,
     caret_timer_armed: bool,
@@ -2821,6 +2953,7 @@ impl SettingsWindowDelegate {
             ui_anim_last_tick: Instant::now(),
             kbd_focus: None,
             clear_confirm_until: None,
+            pending_double_copy: None,
             gesture_tab: GestureTabState::new(),
             last_caret_phase: false,
             caret_timer_armed: false,
@@ -3336,6 +3469,16 @@ impl SettingsWindowDelegate {
                 }
                 HookInputMessage::RackEdgeReveal => {
                     need_rack_expand = true;
+                }
+                HookInputMessage::DoubleCopy { seq_before } => {
+                    let shwnd = *self.self_hwnd.borrow();
+                    if !shwnd.0.is_null() {
+                        // Up to 8 * 35ms = 280ms to accommodate delayed-render apps (Excel/RDP/large web pages)
+                        self.pending_double_copy = Some((seq_before, 8));
+                        unsafe {
+                            let _ = SetTimer(Some(shwnd), TIMER_DOUBLE_COPY_POPUP, 35, None);
+                        }
+                    }
                 }
             }
         }
@@ -6547,6 +6690,50 @@ impl WindowDelegate for SettingsWindowDelegate {
             }
             return false;
         }
+        if timer_id == TIMER_DOUBLE_COPY_POPUP {
+            let Some((seq_before, retries_left)) = self.pending_double_copy else {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_DOUBLE_COPY_POPUP);
+                }
+                return false;
+            };
+            let seq_now = clipboard_sequence_number();
+            if seq_now == seq_before {
+                if retries_left > 1 {
+                    self.pending_double_copy = Some((seq_before, retries_left - 1));
+                    return false;
+                }
+                // Clipboard never updated (e.g. Ctrl+C interrupt in terminal): ignore silently.
+                self.pending_double_copy = None;
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_DOUBLE_COPY_POPUP);
+                }
+                return false;
+            }
+            self.pending_double_copy = None;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_DOUBLE_COPY_POPUP);
+            }
+            let can_open = {
+                let s = self.shared.borrow();
+                let excluded = Win32WindowManager
+                    .foreground_process_name()
+                    .ok()
+                    .flatten()
+                    .map(|p| s.config.is_process_excluded(&p))
+                    .unwrap_or(false);
+                !s.config.paused
+                    && s.config.quick_fill.enabled
+                    && !excluded
+                    && !s.screenshot_active
+                    && s.active_long_screenshot.is_none()
+                    && s.active_long_preview.is_none()
+            };
+            if can_open {
+                open_quick_fill_picker(Rc::clone(&self.shared), hwnd);
+            }
+            return false;
+        }
         if timer_id == TIMER_UI_ANIM {
             let now = Instant::now();
             let dt = (now - self.ui_anim_last_tick).as_secs_f32().clamp(0.004, 0.05);
@@ -7145,6 +7332,7 @@ fn main() {
         active_long_screenshot: None,
         active_long_preview: None,
         active_selection: None,
+        active_quick_fill: None,
         remote_server: None,
         remote_viewer: None,
         scripts: ScriptManager::ensure_ready(),
@@ -7153,6 +7341,7 @@ fn main() {
         gc_long_screenshot: false,
         gc_long_preview: false,
         gc_selection: false,
+        gc_quick_fill: false,
         gc_remote_viewer: false,
         gc_ruler: false,
         config_dirty: false,
@@ -7602,6 +7791,7 @@ fn main() {
     settings_win.kill_timer(TIMER_IDLE_TRIM);
     settings_win.kill_timer(TIMER_UI_ANIM);
     settings_win.kill_timer(TIMER_CLEAR_CONFIRM);
+    settings_win.kill_timer(TIMER_DOUBLE_COPY_POPUP);
     shared.borrow_mut().flush_config_if_dirty();
     remove_clipboard_listener(settings_win.hwnd());
     unsafe {
@@ -7626,6 +7816,7 @@ fn main() {
         let active_long = s.active_long_screenshot.take();
         let active_prev = s.active_long_preview.take();
         let active_sel = s.active_selection.take();
+        let active_qf = s.active_quick_fill.take();
         let pins = std::mem::take(&mut s.pins);
         (
             tray,
@@ -7638,6 +7829,7 @@ fn main() {
             active_long,
             active_prev,
             active_sel,
+            active_qf,
             pins,
         )
     };
