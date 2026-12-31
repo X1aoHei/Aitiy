@@ -374,6 +374,41 @@ pub struct MonitorConfig {
     /// Saved floating widget screen Y position (`None` = auto bottom-right / top-right).
     #[serde(default)]
     pub pos_y: Option<i32>,
+    /// Show CPU utilization percentage in floating monitor & titlebar pill.
+    #[serde(default = "default_true")]
+    pub show_cpu_usage: bool,
+    /// Show physical RAM usage in floating monitor & titlebar pill.
+    #[serde(default = "default_true")]
+    pub show_ram: bool,
+    /// Show dedicated GPU VRAM usage in floating monitor.
+    #[serde(default = "default_true")]
+    pub show_vram: bool,
+    /// Show live network download/upload speeds in floating monitor.
+    #[serde(default = "default_true")]
+    pub show_net: bool,
+    /// Show CPU temperature in floating monitor.
+    #[serde(default = "default_true")]
+    pub show_cpu_temp: bool,
+    /// Show GPU temperature in floating monitor & titlebar pill.
+    #[serde(default = "default_true")]
+    pub show_gpu_temp: bool,
+}
+
+impl MonitorConfig {
+    /// Returns the number of currently enabled display metrics (`0..=6`).
+    pub fn visible_metric_count(&self) -> usize {
+        [
+            self.show_cpu_usage,
+            self.show_ram,
+            self.show_vram,
+            self.show_net,
+            self.show_cpu_temp,
+            self.show_gpu_temp,
+        ]
+        .into_iter()
+        .filter(|&v| v)
+        .count()
+    }
 }
 
 fn default_monitor_opacity() -> f32 {
@@ -390,6 +425,12 @@ impl Default for MonitorConfig {
             opacity: default_monitor_opacity(),
             pos_x: None,
             pos_y: None,
+            show_cpu_usage: true,
+            show_ram: true,
+            show_vram: true,
+            show_net: true,
+            show_cpu_temp: true,
+            show_gpu_temp: true,
         }
     }
 }

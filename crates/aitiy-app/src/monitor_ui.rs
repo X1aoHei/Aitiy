@@ -28,10 +28,63 @@ use zui_render::{CanvasBackend, FontWeight, TextAlign, TextStyle, WindowConfig};
 
 pub const MONITOR_HISTORY_CAP: usize = 60;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
-const COMPACT_W: u32 = 732;
 const COMPACT_H: u32 = 40;
 const CARD_W: u32 = 300;
-const CARD_H: u32 = 278;
+
+/// Computes the exact logical `(width, height)` in DIPs for the floating monitor window
+/// based on layout mode and the user's selected visible metrics.
+pub fn monitor_logical_size(cfg: &MonitorConfig) -> (u32, u32) {
+    if cfg.compact_mode {
+        let mut w = 15.0_f32;
+        let mut groups = 0usize;
+        let mut add_group = |seg_w: f32| {
+            if groups > 0 {
+                w += 9.0;
+            }
+            w += seg_w;
+            groups += 1;
+        };
+        if cfg.show_cpu_usage {
+            add_group(78.0);
+        }
+        if cfg.show_ram {
+            add_group(113.0);
+        }
+        if cfg.show_vram {
+            add_group(113.0);
+        }
+        if cfg.show_net {
+            add_group(172.0);
+        }
+        let temp_cnt = usize::from(cfg.show_cpu_temp) + usize::from(cfg.show_gpu_temp);
+        if temp_cnt > 0 {
+            let temp_w = if temp_cnt == 2 { 146.0 } else { 70.0 };
+            add_group(temp_w);
+        }
+        // Reserve space on the right for hover quick buttons (mode + close)
+        let total_w = (w + 56.0).ceil().clamp(180.0, 760.0) as u32;
+        (total_w, COMPACT_H)
+    } else {
+        let mut h = 38.0_f32; // header
+        if cfg.show_cpu_usage {
+            h += 36.0;
+        }
+        if cfg.show_ram {
+            h += 36.0;
+        }
+        if cfg.show_vram {
+            h += 36.0;
+        }
+        if cfg.show_net {
+            h += 58.0;
+        }
+        if cfg.show_cpu_temp || cfg.show_gpu_temp {
+            h += 54.0;
+        }
+        h += 24.0; // bottom hint
+        (CARD_W, h.ceil().clamp(120.0, 320.0) as u32)
+    }
+}
 
 pub enum MonitorHostAction {
     ConfigChanged(MonitorConfig),
@@ -150,11 +203,7 @@ pub fn sync_monitor_window(win: &Win32Window, cfg: &MonitorConfig) -> Option<(i3
 
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-        let (lw, lh) = if cfg.compact_mode {
-            (COMPACT_W, COMPACT_H)
-        } else {
-            (CARD_W, CARD_H)
-        };
+        let (lw, lh) = monitor_logical_size(cfg);
         let pw = (lw as f32 * scale).round() as i32;
         let ph = (lh as f32 * scale).round() as i32;
 
@@ -222,11 +271,7 @@ pub fn reset_monitor_position(win: &Win32Window, cfg: &mut MonitorConfig, work_a
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-        let (lw, lh) = if cfg.compact_mode {
-            (COMPACT_W, COMPACT_H)
-        } else {
-            (CARD_W, CARD_H)
-        };
+        let (lw, lh) = monitor_logical_size(cfg);
         let pw = (lw as f32 * scale).round() as i32;
         let ph = (lh as f32 * scale).round() as i32;
         let x = (work_area.right() - pw as f32 - 16.0).max(work_area.x + 12.0) as i32;
@@ -255,11 +300,7 @@ impl MonitorWindowDelegate {
         on_action: Box<dyn FnMut(MonitorHostAction)>,
     ) -> Result<Rc<Win32Window>, zui_render::SurfaceError> {
         let cfg = state.borrow().config.clone();
-        let (w, h) = if cfg.compact_mode {
-            (COMPACT_W, COMPACT_H)
-        } else {
-            (CARD_W, CARD_H)
-        };
+        let (w, h) = monitor_logical_size(&cfg);
         let sys_dpi = unsafe { GetDpiForSystem() };
         let dpi_scale = if sys_dpi == 0 {
             1.0
@@ -431,143 +472,168 @@ impl MonitorWindowDelegate {
             ..Default::default()
         };
 
+        let cfg = &st.config;
+        let mut drawn_any = false;
+        let draw_sep = |canvas: &mut D2DCanvas<'_>, x: &mut f32, drawn: &mut bool| {
+            if *drawn {
+                canvas.draw_line(
+                    Point::new(*x, 10.0),
+                    Point::new(*x, size.height - 10.0),
+                    sep,
+                    1.0,
+                );
+                *x += 9.0;
+            }
+            *drawn = true;
+        };
+
         // 0. CPU Utilization % + sleek micro fill bar
-        let cpu_load_col = load_color(snap.cpu_usage_pct);
-        canvas.fill_circle(Point::new(x + 3.0, cy), 3.2, cpu_load_col);
-        canvas.draw_text("CPU", Rect::new(x + 10.0, 0.0, 26.0, size.height), &lbl_st);
-        canvas.draw_text(
-            &format!("{:.0}%", snap.cpu_usage_pct),
-            Rect::new(x + 36.0, 4.0, 40.0, 22.0),
-            &val_st(text_pri),
-        );
-        let cpu_bar = Rect::new(x + 36.0, size.height - 9.0, 36.0, 3.0);
-        canvas.fill_rounded_rect(cpu_bar, CornerRadius::uniform(1.5), track);
-        let cpu_fw = (cpu_bar.width * (snap.cpu_usage_pct / 100.0).clamp(0.0, 1.0)).max(3.0);
-        canvas.fill_rounded_rect(
-            Rect::new(cpu_bar.x, cpu_bar.y, cpu_fw, cpu_bar.height),
-            CornerRadius::uniform(1.5),
-            cpu_load_col,
-        );
-        x += 78.0;
-        canvas.draw_line(Point::new(x, 10.0), Point::new(x, size.height - 10.0), sep, 1.0);
-        x += 9.0;
+        if cfg.show_cpu_usage {
+            draw_sep(canvas, &mut x, &mut drawn_any);
+            let cpu_load_col = load_color(snap.cpu_usage_pct);
+            canvas.fill_circle(Point::new(x + 3.0, cy), 3.2, cpu_load_col);
+            canvas.draw_text("CPU", Rect::new(x + 10.0, 0.0, 26.0, size.height), &lbl_st);
+            canvas.draw_text(
+                &format!("{:.0}%", snap.cpu_usage_pct),
+                Rect::new(x + 36.0, 4.0, 40.0, 22.0),
+                &val_st(text_pri),
+            );
+            let cpu_bar = Rect::new(x + 36.0, size.height - 9.0, 36.0, 3.0);
+            canvas.fill_rounded_rect(cpu_bar, CornerRadius::uniform(1.5), track);
+            let cpu_fw = (cpu_bar.width * (snap.cpu_usage_pct / 100.0).clamp(0.0, 1.0)).max(3.0);
+            canvas.fill_rounded_rect(
+                Rect::new(cpu_bar.x, cpu_bar.y, cpu_fw, cpu_bar.height),
+                CornerRadius::uniform(1.5),
+                cpu_load_col,
+            );
+            x += 78.0;
+        }
 
         // 1. RAM (Used / Total GB + sleek micro fill bar)
-        let ram_col = load_color(snap.ram_usage_pct);
-        canvas.fill_circle(Point::new(x + 3.0, cy), 3.2, ram_col);
-        canvas.draw_text("内存", Rect::new(x + 10.0, 0.0, 26.0, size.height), &lbl_st);
-        let ram_txt = if snap.ram_total_bytes > 0 {
-            format_gb_pair(snap.ram_used_bytes, snap.ram_total_bytes)
-        } else {
-            "--".into()
-        };
-        canvas.draw_text(
-            &ram_txt,
-            Rect::new(x + 36.0, 4.0, 76.0, 22.0),
-            &val_st(text_pri),
-        );
-        let ram_bar = Rect::new(x + 36.0, size.height - 9.0, 68.0, 3.0);
-        canvas.fill_rounded_rect(ram_bar, CornerRadius::uniform(1.5), track);
-        let ram_fw = (ram_bar.width * (snap.ram_usage_pct / 100.0).clamp(0.0, 1.0)).max(3.0);
-        canvas.fill_rounded_rect(
-            Rect::new(ram_bar.x, ram_bar.y, ram_fw, ram_bar.height),
-            CornerRadius::uniform(1.5),
-            ram_col,
-        );
-        x += 113.0;
-        canvas.draw_line(Point::new(x, 10.0), Point::new(x, size.height - 10.0), sep, 1.0);
-        x += 9.0;
+        if cfg.show_ram {
+            draw_sep(canvas, &mut x, &mut drawn_any);
+            let ram_col = load_color(snap.ram_usage_pct);
+            canvas.fill_circle(Point::new(x + 3.0, cy), 3.2, ram_col);
+            canvas.draw_text("内存", Rect::new(x + 10.0, 0.0, 26.0, size.height), &lbl_st);
+            let ram_txt = if snap.ram_total_bytes > 0 {
+                format_gb_pair(snap.ram_used_bytes, snap.ram_total_bytes)
+            } else {
+                "--".into()
+            };
+            canvas.draw_text(
+                &ram_txt,
+                Rect::new(x + 36.0, 4.0, 76.0, 22.0),
+                &val_st(text_pri),
+            );
+            let ram_bar = Rect::new(x + 36.0, size.height - 9.0, 68.0, 3.0);
+            canvas.fill_rounded_rect(ram_bar, CornerRadius::uniform(1.5), track);
+            let ram_fw = (ram_bar.width * (snap.ram_usage_pct / 100.0).clamp(0.0, 1.0)).max(3.0);
+            canvas.fill_rounded_rect(
+                Rect::new(ram_bar.x, ram_bar.y, ram_fw, ram_bar.height),
+                CornerRadius::uniform(1.5),
+                ram_col,
+            );
+            x += 113.0;
+        }
 
         // 2. VRAM (Used / Total GB + sleek micro fill bar)
-        let vram_col = if snap.vram_usage_pct >= 85.0 {
-            Color::from_hex(0xEF4444)
-        } else if snap.vram_usage_pct >= 70.0 {
-            Color::from_hex(0xF59E0B)
-        } else {
-            Color::from_hex(0xA855F7)
-        };
-        canvas.fill_circle(Point::new(x + 3.0, cy), 3.2, vram_col);
-        canvas.draw_text("显存", Rect::new(x + 10.0, 0.0, 26.0, size.height), &lbl_st);
-        let vram_txt = if snap.vram_total_bytes > 0 {
-            format_gb_pair(snap.vram_used_bytes, snap.vram_total_bytes)
-        } else {
-            "--".into()
-        };
-        canvas.draw_text(
-            &vram_txt,
-            Rect::new(x + 36.0, 4.0, 76.0, 22.0),
-            &val_st(text_pri),
-        );
-        let vram_bar = Rect::new(x + 36.0, size.height - 9.0, 68.0, 3.0);
-        canvas.fill_rounded_rect(vram_bar, CornerRadius::uniform(1.5), track);
-        if snap.vram_total_bytes > 0 {
-            let vram_fw = (vram_bar.width * (snap.vram_usage_pct / 100.0).clamp(0.0, 1.0)).max(3.0);
-            canvas.fill_rounded_rect(
-                Rect::new(vram_bar.x, vram_bar.y, vram_fw, vram_bar.height),
-                CornerRadius::uniform(1.5),
-                vram_col,
+        if cfg.show_vram {
+            draw_sep(canvas, &mut x, &mut drawn_any);
+            let vram_col = if snap.vram_usage_pct >= 85.0 {
+                Color::from_hex(0xEF4444)
+            } else if snap.vram_usage_pct >= 70.0 {
+                Color::from_hex(0xF59E0B)
+            } else {
+                Color::from_hex(0xA855F7)
+            };
+            canvas.fill_circle(Point::new(x + 3.0, cy), 3.2, vram_col);
+            canvas.draw_text("显存", Rect::new(x + 10.0, 0.0, 26.0, size.height), &lbl_st);
+            let vram_txt = if snap.vram_total_bytes > 0 {
+                format_gb_pair(snap.vram_used_bytes, snap.vram_total_bytes)
+            } else {
+                "--".into()
+            };
+            canvas.draw_text(
+                &vram_txt,
+                Rect::new(x + 36.0, 4.0, 76.0, 22.0),
+                &val_st(text_pri),
             );
+            let vram_bar = Rect::new(x + 36.0, size.height - 9.0, 68.0, 3.0);
+            canvas.fill_rounded_rect(vram_bar, CornerRadius::uniform(1.5), track);
+            if snap.vram_total_bytes > 0 {
+                let vram_fw =
+                    (vram_bar.width * (snap.vram_usage_pct / 100.0).clamp(0.0, 1.0)).max(3.0);
+                canvas.fill_rounded_rect(
+                    Rect::new(vram_bar.x, vram_bar.y, vram_fw, vram_bar.height),
+                    CornerRadius::uniform(1.5),
+                    vram_col,
+                );
+            }
+            x += 113.0;
         }
-        x += 113.0;
-        canvas.draw_line(Point::new(x, 10.0), Point::new(x, size.height - 10.0), sep, 1.0);
-        x += 9.0;
 
         // 3. Network Down & Up
-        let down_txt = format!("↓{}", format_net_speed(snap.net_down_bps));
-        let up_txt = format!("↑{}", format_net_speed(snap.net_up_bps));
-        canvas.draw_text(
-            &down_txt,
-            Rect::new(x, 0.0, 86.0, size.height),
-            &val_st(Color::from_hex(0x10B981)),
-        );
-        x += 86.0;
-        canvas.draw_text(
-            &up_txt,
-            Rect::new(x, 0.0, 86.0, size.height),
-            &val_st(Color::from_hex(0x38BDF8)),
-        );
-        x += 86.0;
-        canvas.draw_line(Point::new(x, 10.0), Point::new(x, size.height - 10.0), sep, 1.0);
-        x += 8.0;
+        if cfg.show_net {
+            draw_sep(canvas, &mut x, &mut drawn_any);
+            let down_txt = format!("↓{}", format_net_speed(snap.net_down_bps));
+            let up_txt = format!("↑{}", format_net_speed(snap.net_up_bps));
+            canvas.draw_text(
+                &down_txt,
+                Rect::new(x, 0.0, 86.0, size.height),
+                &val_st(Color::from_hex(0x10B981)),
+            );
+            x += 86.0;
+            canvas.draw_text(
+                &up_txt,
+                Rect::new(x, 0.0, 86.0, size.height),
+                &val_st(Color::from_hex(0x38BDF8)),
+            );
+            x += 86.0;
+        }
 
-        // 4. CPU Temp tinted badge
-        let cpu_col = temp_color(snap.cpu_temp_c);
-        let cpu_chip = Rect::new(x, 7.0, 70.0, size.height - 14.0);
-        canvas.fill_rounded_rect(
-            cpu_chip,
-            CornerRadius::uniform(7.0),
-            cpu_col.with_alpha(if st.dark_mode { 0.14 } else { 0.11 }),
-        );
-        canvas.draw_text(
-            "CPU",
-            Rect::new(cpu_chip.x + 6.0, cpu_chip.y, 24.0, cpu_chip.height),
-            &lbl_st,
-        );
-        canvas.draw_text(
-            &format_temp_short(snap.cpu_temp_c),
-            Rect::new(cpu_chip.x + 30.0, cpu_chip.y, 38.0, cpu_chip.height),
-            &val_st(cpu_col),
-        );
-        x += 76.0;
-
-        // 5. GPU Temp tinted badge
-        let gpu_col = temp_color(snap.gpu_temp_c);
-        let gpu_chip = Rect::new(x, 7.0, 70.0, size.height - 14.0);
-        canvas.fill_rounded_rect(
-            gpu_chip,
-            CornerRadius::uniform(7.0),
-            gpu_col.with_alpha(if st.dark_mode { 0.14 } else { 0.11 }),
-        );
-        canvas.draw_text(
-            "GPU",
-            Rect::new(gpu_chip.x + 6.0, gpu_chip.y, 24.0, gpu_chip.height),
-            &lbl_st,
-        );
-        canvas.draw_text(
-            &format_temp_short(snap.gpu_temp_c),
-            Rect::new(gpu_chip.x + 30.0, gpu_chip.y, 38.0, gpu_chip.height),
-            &val_st(gpu_col),
-        );
+        // 4. CPU / GPU Temp tinted badges
+        if cfg.show_cpu_temp || cfg.show_gpu_temp {
+            draw_sep(canvas, &mut x, &mut drawn_any);
+            if cfg.show_cpu_temp {
+                let cpu_col = temp_color(snap.cpu_temp_c);
+                let cpu_chip = Rect::new(x, 7.0, 70.0, size.height - 14.0);
+                canvas.fill_rounded_rect(
+                    cpu_chip,
+                    CornerRadius::uniform(7.0),
+                    cpu_col.with_alpha(if st.dark_mode { 0.14 } else { 0.11 }),
+                );
+                canvas.draw_text(
+                    "CPU",
+                    Rect::new(cpu_chip.x + 6.0, cpu_chip.y, 24.0, cpu_chip.height),
+                    &lbl_st,
+                );
+                canvas.draw_text(
+                    &format_temp_short(snap.cpu_temp_c),
+                    Rect::new(cpu_chip.x + 30.0, cpu_chip.y, 38.0, cpu_chip.height),
+                    &val_st(cpu_col),
+                );
+                x += 76.0;
+            }
+            if cfg.show_gpu_temp {
+                let gpu_col = temp_color(snap.gpu_temp_c);
+                let gpu_chip = Rect::new(x, 7.0, 70.0, size.height - 14.0);
+                canvas.fill_rounded_rect(
+                    gpu_chip,
+                    CornerRadius::uniform(7.0),
+                    gpu_col.with_alpha(if st.dark_mode { 0.14 } else { 0.11 }),
+                );
+                canvas.draw_text(
+                    "GPU",
+                    Rect::new(gpu_chip.x + 6.0, gpu_chip.y, 24.0, gpu_chip.height),
+                    &lbl_st,
+                );
+                canvas.draw_text(
+                    &format_temp_short(snap.gpu_temp_c),
+                    Rect::new(gpu_chip.x + 30.0, gpu_chip.y, 38.0, gpu_chip.height),
+                    &val_st(gpu_col),
+                );
+            }
+        }
 
         // Hover quick buttons (switch to Dashboard Card / Hide)
         if hovered {
@@ -711,147 +777,162 @@ impl MonitorWindowDelegate {
 
         let pad = 14.0;
         let inner_w = size.width - pad * 2.0;
+        let cfg = &st.config;
+        let mut cur_y = 38.0;
 
         // 0. CPU Utilization progress row
-        let cpu_y = 38.0;
-        let cpu_load_col = load_color(snap.cpu_usage_pct);
-        draw_metric_bar(
-            canvas,
-            Rect::new(pad, cpu_y, inner_w, 30.0),
-            "CPU 利用率",
-            &format!("{:.1}%", snap.cpu_usage_pct),
-            snap.cpu_usage_pct / 100.0,
-            cpu_load_col,
-            track,
-            text_pri,
-            text_mut,
-        );
+        if cfg.show_cpu_usage {
+            let cpu_load_col = load_color(snap.cpu_usage_pct);
+            draw_metric_bar(
+                canvas,
+                Rect::new(pad, cur_y, inner_w, 30.0),
+                "CPU 利用率",
+                &format!("{:.1}%", snap.cpu_usage_pct),
+                snap.cpu_usage_pct / 100.0,
+                cpu_load_col,
+                track,
+                text_pri,
+                text_mut,
+            );
+            cur_y += 36.0;
+        }
 
         // 1. RAM usage progress row
-        let ram_y = 74.0;
-        let ram_col = load_color(snap.ram_usage_pct);
-        draw_metric_bar(
-            canvas,
-            Rect::new(pad, ram_y, inner_w, 30.0),
-            "内存占用",
-            &format!(
-                "{}  ({:.0}%)",
-                format_gb_pair(snap.ram_used_bytes, snap.ram_total_bytes),
-                snap.ram_usage_pct
-            ),
-            snap.ram_usage_pct / 100.0,
-            ram_col,
-            track,
-            text_pri,
-            text_mut,
-        );
+        if cfg.show_ram {
+            let ram_col = load_color(snap.ram_usage_pct);
+            draw_metric_bar(
+                canvas,
+                Rect::new(pad, cur_y, inner_w, 30.0),
+                "内存占用",
+                &format!(
+                    "{}  ({:.0}%)",
+                    format_gb_pair(snap.ram_used_bytes, snap.ram_total_bytes),
+                    snap.ram_usage_pct
+                ),
+                snap.ram_usage_pct / 100.0,
+                ram_col,
+                track,
+                text_pri,
+                text_mut,
+            );
+            cur_y += 36.0;
+        }
 
         // 2. VRAM usage progress row
-        let vram_y = 110.0;
-        let vram_col = if snap.vram_usage_pct >= 85.0 {
-            Color::from_hex(0xEF4444)
-        } else if snap.vram_usage_pct >= 70.0 {
-            Color::from_hex(0xF59E0B)
-        } else {
-            Color::from_hex(0xA855F7)
-        };
-        let vram_right = if snap.vram_total_bytes > 0 {
-            format!(
-                "{}  ({:.0}%)",
-                format_gb_pair(snap.vram_used_bytes, snap.vram_total_bytes),
-                snap.vram_usage_pct
-            )
-        } else {
-            "未检测到独立显存".into()
-        };
-        draw_metric_bar(
-            canvas,
-            Rect::new(pad, vram_y, inner_w, 30.0),
-            "显存占用",
-            &vram_right,
-            snap.vram_usage_pct / 100.0,
-            vram_col,
-            track,
-            text_pri,
-            text_mut,
-        );
+        if cfg.show_vram {
+            let vram_col = if snap.vram_usage_pct >= 85.0 {
+                Color::from_hex(0xEF4444)
+            } else if snap.vram_usage_pct >= 70.0 {
+                Color::from_hex(0xF59E0B)
+            } else {
+                Color::from_hex(0xA855F7)
+            };
+            let vram_right = if snap.vram_total_bytes > 0 {
+                format!(
+                    "{}  ({:.0}%)",
+                    format_gb_pair(snap.vram_used_bytes, snap.vram_total_bytes),
+                    snap.vram_usage_pct
+                )
+            } else {
+                "未检测到独立显存".into()
+            };
+            draw_metric_bar(
+                canvas,
+                Rect::new(pad, cur_y, inner_w, 30.0),
+                "显存占用",
+                &vram_right,
+                snap.vram_usage_pct / 100.0,
+                vram_col,
+                track,
+                text_pri,
+                text_mut,
+            );
+            cur_y += 36.0;
+        }
 
         // 3. Network Upload & Download card with live sparkline
-        let net_r = Rect::new(pad, 148.0, inner_w, 50.0);
-        canvas.fill_rounded_rect(net_r, CornerRadius::uniform(9.0), sub_bg);
-        canvas.draw_text(
-            &format!("↓ 下载  {}", format_net_speed(snap.net_down_bps)),
-            Rect::new(net_r.x + 10.0, net_r.y + 5.0, net_r.width * 0.52, 18.0),
-            &TextStyle {
-                font_family: "Consolas".into(),
-                font_size: 11.2,
-                weight: FontWeight::Bold,
-                color: Color::from_hex(0x10B981),
-                ..Default::default()
-            },
-        );
-        canvas.draw_text(
-            &format!("↑ 上传  {}", format_net_speed(snap.net_up_bps)),
-            Rect::new(
-                net_r.x + net_r.width * 0.50,
-                net_r.y + 5.0,
-                net_r.width * 0.48 - 6.0,
-                18.0,
-            ),
-            &TextStyle {
-                font_family: "Consolas".into(),
-                font_size: 11.2,
-                weight: FontWeight::Bold,
-                color: Color::from_hex(0x38BDF8),
-                align: TextAlign::Trailing,
-                ..Default::default()
-            },
-        );
-        let spark_r = Rect::new(net_r.x + 8.0, net_r.y + 26.0, net_r.width - 16.0, 19.0);
-        let max_net = st
-            .history_down_kbs
-            .iter()
-            .chain(st.history_up_kbs.iter())
-            .copied()
-            .fold(64.0_f32, f32::max);
-        paint_sparkline(canvas, spark_r, &st.history_down_kbs, max_net, Color::from_hex(0x10B981));
-        paint_sparkline(canvas, spark_r, &st.history_up_kbs, max_net, Color::from_hex(0x38BDF8));
+        if cfg.show_net {
+            let net_r = Rect::new(pad, cur_y, inner_w, 50.0);
+            canvas.fill_rounded_rect(net_r, CornerRadius::uniform(9.0), sub_bg);
+            canvas.draw_text(
+                &format!("↓ 下载  {}", format_net_speed(snap.net_down_bps)),
+                Rect::new(net_r.x + 10.0, net_r.y + 5.0, net_r.width * 0.52, 18.0),
+                &TextStyle {
+                    font_family: "Consolas".into(),
+                    font_size: 11.2,
+                    weight: FontWeight::Bold,
+                    color: Color::from_hex(0x10B981),
+                    ..Default::default()
+                },
+            );
+            canvas.draw_text(
+                &format!("↑ 上传  {}", format_net_speed(snap.net_up_bps)),
+                Rect::new(
+                    net_r.x + net_r.width * 0.50,
+                    net_r.y + 5.0,
+                    net_r.width * 0.48 - 6.0,
+                    18.0,
+                ),
+                &TextStyle {
+                    font_family: "Consolas".into(),
+                    font_size: 11.2,
+                    weight: FontWeight::Bold,
+                    color: Color::from_hex(0x38BDF8),
+                    align: TextAlign::Trailing,
+                    ..Default::default()
+                },
+            );
+            let spark_r = Rect::new(net_r.x + 8.0, net_r.y + 26.0, net_r.width - 16.0, 19.0);
+            let max_net = st
+                .history_down_kbs
+                .iter()
+                .chain(st.history_up_kbs.iter())
+                .copied()
+                .fold(64.0_f32, f32::max);
+            paint_sparkline(canvas, spark_r, &st.history_down_kbs, max_net, Color::from_hex(0x10B981));
+            paint_sparkline(canvas, spark_r, &st.history_up_kbs, max_net, Color::from_hex(0x38BDF8));
+            cur_y += 58.0;
+        }
 
-        // 4. Dual Thermal Cards (CPU Temp + GPU Temp)
-        let therm_y = 206.0;
-        let gap = 8.0;
-        let half_w = (inner_w - gap) * 0.5;
-        let cpu_tile = Rect::new(pad, therm_y, half_w, 46.0);
-        let gpu_tile = Rect::new(pad + half_w + gap, therm_y, half_w, 46.0);
-
-        let cpu_sub = if !snap.cpu_temp_source.is_empty() {
-            format!("CPU · {:.0}% ({})", snap.cpu_usage_pct, snap.cpu_temp_source)
-        } else {
-            format!("CPU · {:.0}%", snap.cpu_usage_pct)
-        };
-        draw_thermal_tile(
-            canvas,
-            cpu_tile,
-            &cpu_sub,
-            &format_temp_short(snap.cpu_temp_c),
-            temp_color(snap.cpu_temp_c),
-            sub_bg,
-            text_mut,
-        );
-
-        let gpu_sub = match snap.gpu_usage_pct {
-            Some(u) => format!("GPU · {u:.0}%"),
-            None => "GPU 温度".into(),
-        };
-        draw_thermal_tile(
-            canvas,
-            gpu_tile,
-            &gpu_sub,
-            &format_temp_short(snap.gpu_temp_c),
-            temp_color(snap.gpu_temp_c),
-            sub_bg,
-            text_mut,
-        );
+        // 4. Thermal Cards (CPU Temp / GPU Temp; single enabled tile spans full width)
+        if cfg.show_cpu_temp || cfg.show_gpu_temp {
+            let gap = 8.0;
+            let both = cfg.show_cpu_temp && cfg.show_gpu_temp;
+            let tile_w = if both { (inner_w - gap) * 0.5 } else { inner_w };
+            let mut tx = pad;
+            if cfg.show_cpu_temp {
+                let cpu_sub = if !snap.cpu_temp_source.is_empty() {
+                    format!("CPU 温度 ({})", snap.cpu_temp_source)
+                } else {
+                    "CPU 温度".into()
+                };
+                draw_thermal_tile(
+                    canvas,
+                    Rect::new(tx, cur_y, tile_w, 46.0),
+                    &cpu_sub,
+                    &format_temp_short(snap.cpu_temp_c),
+                    temp_color(snap.cpu_temp_c),
+                    sub_bg,
+                    text_mut,
+                );
+                tx += tile_w + gap;
+            }
+            if cfg.show_gpu_temp {
+                let gpu_sub = match snap.gpu_usage_pct {
+                    Some(u) => format!("GPU · {u:.0}%"),
+                    None => "GPU 温度".into(),
+                };
+                draw_thermal_tile(
+                    canvas,
+                    Rect::new(tx, cur_y, tile_w, 46.0),
+                    &gpu_sub,
+                    &format_temp_short(snap.gpu_temp_c),
+                    temp_color(snap.gpu_temp_c),
+                    sub_bg,
+                    text_mut,
+                );
+            }
+        }
 
         // Subtle footer interaction hint
         canvas.draw_text(

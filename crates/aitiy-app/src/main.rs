@@ -107,6 +107,7 @@ const TIMER_RACK_EDGE: usize = 5;
 const TIMER_CONFIG_SAVE: usize = 6;
 const TIMER_IDLE_TRIM: usize = 7;
 const TIMER_UI_ANIM: usize = 8;
+const TIMER_CLEAR_CONFIRM: usize = 9;
 const HOTKEY_SCREENSHOT: i32 = 1;
 const HOTKEY_SELECTION: i32 = 2;
 const HOTKEY_CLIPBOARD: i32 = 3;
@@ -1727,6 +1728,7 @@ enum RightTab {
 struct MonitorTabRects {
     btn_toggle: Rect,
     btn_layout: Rect,
+    metric_pills: [Rect; 6],
     cards: [Rect; 4],
     opts: [Rect; 4],
 }
@@ -1738,10 +1740,26 @@ fn build_monitor_tab_rects(area: Rect) -> MonitorTabRects {
     let btn_toggle = Rect::new(x, hero_y, (w - 156.0).max(200.0), 40.0);
     let btn_layout = Rect::new(btn_toggle.right() + 12.0, hero_y, 144.0, 40.0);
 
-    let grid_y = hero_y + 56.0;
-    let gap = 14.0;
+    // 6-pill customizable metric visibility bar
+    let pill_y = hero_y + 52.0;
+    let pill_h = 30.0;
+    let label_w = 88.0;
+    let pill_gap = 8.0;
+    let pills_x = x + label_w;
+    let pill_w = ((w - label_w - pill_gap * 5.0) / 6.0).max(60.0);
+    let metric_pills = [
+        Rect::new(pills_x, pill_y, pill_w, pill_h),
+        Rect::new(pills_x + (pill_w + pill_gap), pill_y, pill_w, pill_h),
+        Rect::new(pills_x + (pill_w + pill_gap) * 2.0, pill_y, pill_w, pill_h),
+        Rect::new(pills_x + (pill_w + pill_gap) * 3.0, pill_y, pill_w, pill_h),
+        Rect::new(pills_x + (pill_w + pill_gap) * 4.0, pill_y, pill_w, pill_h),
+        Rect::new(pills_x + (pill_w + pill_gap) * 5.0, pill_y, pill_w, pill_h),
+    ];
+
+    let grid_y = pill_y + pill_h + 12.0;
+    let gap = 12.0;
     let cw = (w - gap) * 0.5;
-    let ch = 208.0;
+    let ch = 196.0;
     let cards = [
         Rect::new(x, grid_y, cw, ch),
         Rect::new(x + cw + gap, grid_y, cw, ch),
@@ -1749,7 +1767,7 @@ fn build_monitor_tab_rects(area: Rect) -> MonitorTabRects {
         Rect::new(x + cw + gap, grid_y + ch + gap, cw, ch),
     ];
 
-    let opt_y = grid_y + ch * 2.0 + gap + 18.0;
+    let opt_y = grid_y + ch * 2.0 + gap + 14.0;
     let opt_gap = 12.0;
     let ow = (w - opt_gap * 3.0) / 4.0;
     let oh = 54.0;
@@ -1763,6 +1781,7 @@ fn build_monitor_tab_rects(area: Rect) -> MonitorTabRects {
     MonitorTabRects {
         btn_toggle,
         btn_layout,
+        metric_pills,
         cards,
         opts,
     }
@@ -1823,15 +1842,14 @@ fn paint_monitor_settings(
     text_muted: Color,
 ) {
     let mr = build_monitor_tab_rects(area);
-    let accent = Color::from_hex(0x0284C7);
-    let accent_hi = Color::from_hex(0x38BDF8);
+    let t = ThemeTokens::for_mode(dark);
     let snap = &st.latest;
 
     // 1. Hero Toggle + Layout Switch Row
     let tog_hov = cursor_pos.is_some_and(|p| mr.btn_toggle.contains(p));
     canvas.fill_rounded_rect(
         mr.btn_toggle,
-        CornerRadius::uniform(10.0),
+        CornerRadius::uniform(ThemeRadii::CONTROL),
         if st.config.enabled {
             if tog_hov {
                 Color::from_hex(0x047857)
@@ -1839,9 +1857,9 @@ fn paint_monitor_settings(
                 Color::from_hex(0x059669)
             }
         } else if tog_hov {
-            Color::from_hex(0x0369A1)
+            t.accent_fill_hover
         } else {
-            accent
+            t.accent_fill
         },
     );
     canvas.draw_text(
@@ -1852,8 +1870,8 @@ fn paint_monitor_settings(
         },
         mr.btn_toggle,
         &TextStyle {
-            font_family: "Microsoft YaHei UI".into(),
-            font_size: 12.8,
+            font_family: ThemeFonts::UI.into(),
+            font_size: TypeScale::BODY,
             weight: FontWeight::Regular,
             color: Color::WHITE,
             align: TextAlign::Center,
@@ -1864,17 +1882,13 @@ fn paint_monitor_settings(
     let lay_hov = cursor_pos.is_some_and(|p| mr.btn_layout.contains(p));
     canvas.fill_rounded_rect(
         mr.btn_layout,
-        CornerRadius::uniform(10.0),
-        if lay_hov {
-            accent.with_alpha(0.24)
-        } else {
-            row_bg
-        },
+        CornerRadius::uniform(ThemeRadii::CONTROL),
+        if lay_hov { t.accent_tint } else { row_bg },
     );
     canvas.stroke_rounded_rect(
         mr.btn_layout,
-        CornerRadius::uniform(10.0),
-        accent_hi.with_alpha(0.65),
+        CornerRadius::uniform(ThemeRadii::CONTROL),
+        t.accent_border,
         1.0,
     );
     canvas.draw_text(
@@ -1885,14 +1899,65 @@ fn paint_monitor_settings(
         },
         mr.btn_layout,
         &TextStyle {
-            font_family: "Microsoft YaHei UI".into(),
-            font_size: 12.0,
+            font_family: ThemeFonts::UI.into(),
+            font_size: TypeScale::LABEL,
             weight: FontWeight::Regular,
-            color: accent_hi,
+            color: t.accent_text,
             align: TextAlign::Center,
             ..Default::default()
         },
     );
+
+    // 1.5. Customizable display metrics toggle pills
+    canvas.draw_text(
+        "显示指标",
+        Rect::new(area.x + 20.0, mr.metric_pills[0].y, 82.0, mr.metric_pills[0].height),
+        &TextStyle {
+            font_family: ThemeFonts::UI.into(),
+            font_size: TypeScale::LABEL,
+            weight: FontWeight::Regular,
+            color: text_muted,
+            ..Default::default()
+        },
+    );
+    let metric_meta = [
+        ("CPU 利用率", st.config.show_cpu_usage),
+        ("内存", st.config.show_ram),
+        ("显存", st.config.show_vram),
+        ("网速", st.config.show_net),
+        ("CPU 温度", st.config.show_cpu_temp),
+        ("GPU 温度", st.config.show_gpu_temp),
+    ];
+    for (idx, (label, on)) in metric_meta.iter().enumerate() {
+        let pr = mr.metric_pills[idx];
+        let hov = cursor_pos.is_some_and(|p| pr.contains(p));
+        let fill = if *on {
+            if hov { t.accent_fill_hover } else { t.accent_fill }
+        } else if hov {
+            t.accent_tint
+        } else {
+            row_bg
+        };
+        let stroke = if *on || hov { t.accent_border } else { border };
+        canvas.fill_rounded_rect(pr, CornerRadius::uniform(ThemeRadii::CONTROL), fill);
+        canvas.stroke_rounded_rect(pr, CornerRadius::uniform(ThemeRadii::CONTROL), stroke, 0.9);
+        canvas.draw_text(
+            label,
+            pr,
+            &TextStyle {
+                font_family: ThemeFonts::UI.into(),
+                font_size: TypeScale::LABEL,
+                weight: if *on {
+                    FontWeight::SemiBold
+                } else {
+                    FontWeight::Regular
+                },
+                color: if *on { Color::WHITE } else { text_muted },
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+    }
 
     let chart_bg = if dark {
         Color::from_hex(0x020617).with_alpha(0.55)
@@ -2234,9 +2299,9 @@ fn paint_monitor_settings(
             rc,
             CornerRadius::uniform(9.0),
             if hov {
-                accent_hi
+                t.accent_border
             } else if *active && i < 2 {
-                Color::from_hex(0x10B981).with_alpha(0.6)
+                t.status_ok_dot.with_alpha(0.6)
             } else {
                 border.with_alpha(0.6)
             },
@@ -2260,7 +2325,7 @@ fn paint_monitor_settings(
                 font_family: "Microsoft YaHei UI".into(),
                 font_size: 10.2,
                 color: if *active && i < 2 {
-                    Color::from_hex(0x10B981)
+                    t.status_ok_text
                 } else {
                     text_muted
                 },
@@ -3413,18 +3478,41 @@ impl SettingsWindowDelegate {
 }
 
 /// Formats the Control Center title-bar hardware mini-pill string (shared between paint and dirty-check).
-fn format_title_mon_pill(sn: &HardwareSnapshot) -> String {
-    let ram_s = if sn.ram_total_bytes > 0 {
-        format_gb_pair(sn.ram_used_bytes, sn.ram_total_bytes)
+fn format_title_mon_pill(sn: &HardwareSnapshot, cfg: &aitiy_config::MonitorConfig) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if cfg.show_cpu_usage {
+        parts.push(format!("CPU {:.0}%", sn.cpu_usage_pct));
+    }
+    if cfg.show_ram {
+        let ram_s = if sn.ram_total_bytes > 0 {
+            format_gb_pair(sn.ram_used_bytes, sn.ram_total_bytes)
+        } else {
+            "--".into()
+        };
+        parts.push(format!("内存 {ram_s}"));
+    }
+    if cfg.show_vram && parts.len() < 3 {
+        let vram_s = if sn.vram_total_bytes > 0 {
+            format_gb_pair(sn.vram_used_bytes, sn.vram_total_bytes)
+        } else {
+            "--".into()
+        };
+        parts.push(format!("显存 {vram_s}"));
+    }
+    if cfg.show_net && parts.len() < 3 {
+        parts.push(format!("↓{}", format_net_speed(sn.net_down_bps)));
+    }
+    if cfg.show_cpu_temp && parts.len() < 3 {
+        parts.push(format!("CPU {}", format_temp_short(sn.cpu_temp_c)));
+    }
+    if cfg.show_gpu_temp && parts.len() < 3 {
+        parts.push(format!("GPU {}", format_temp_short(sn.gpu_temp_c)));
+    }
+    if parts.is_empty() {
+        format!("CPU {:.0}%", sn.cpu_usage_pct)
     } else {
-        "--".into()
-    };
-    format!(
-        "CPU {:.0}% · 内存 {} · GPU {}",
-        sn.cpu_usage_pct,
-        ram_s,
-        format_temp_short(sn.gpu_temp_c),
-    )
+        parts.join(" · ")
+    }
 }
 
 /// Draws a crisp Direct2D vector folder icon (`with_plus = true` adds a small `+` badge for changing folder).
@@ -3759,7 +3847,7 @@ impl WindowDelegate for SettingsWindowDelegate {
         let (mon_summary, mon_cpu_col) = {
             let ms = state.monitor_state.borrow();
             let sn = &ms.latest;
-            (format_title_mon_pill(sn), temp_color(sn.cpu_temp_c))
+            (format_title_mon_pill(sn, &state.config.monitor), temp_color(sn.cpu_temp_c))
         };
         self.last_title_mon_summary.clone_from(&mon_summary);
         canvas.fill_rounded_rect(
@@ -4242,23 +4330,23 @@ impl WindowDelegate for SettingsWindowDelegate {
             );
         }
 
-        // Keyboard focus ring for primary controls & tabs when navigating via Tab / Shift+Tab
+        // Keyboard focus ring matching top-to-bottom visual App Shell rail order
         if !self.drawer_open {
             if let Some(fidx) = self.kbd_focus {
                 let (frect, frad) = match fidx {
-                    0 => (r.sw_rows[0], ThemeRadii::CONTROL),
-                    1 => (r.sw_rows[1], ThemeRadii::CONTROL),
-                    2 => (r.sw_rows[2], ThemeRadii::CONTROL),
-                    3 => (r.sw_rows[3], ThemeRadii::CONTROL),
-                    4 => (r.btn_screenshot, 10.0),
-                    5 => (r.btn_drawer_toggle, 10.0),
-                    6 => (r.btn_theme, 9.0),
-                    7 => (r.btn_quit, 9.0),
-                    8 => (r.tab_gestures, ThemeRadii::CONTROL),
-                    9 => (r.tab_rack, ThemeRadii::CONTROL),
-                    10 => (r.tab_monitor, ThemeRadii::CONTROL),
-                    11 => (r.tab_ruler, ThemeRadii::CONTROL),
-                    _ => (r.tab_history, ThemeRadii::CONTROL),
+                    0 => (r.btn_screenshot, ThemeRadii::CONTROL),
+                    1 => (r.tab_gestures, ThemeRadii::CONTROL),
+                    2 => (r.tab_rack, ThemeRadii::CONTROL),
+                    3 => (r.tab_monitor, ThemeRadii::CONTROL),
+                    4 => (r.tab_ruler, ThemeRadii::CONTROL),
+                    5 => (r.tab_history, ThemeRadii::CONTROL),
+                    6 => (r.sw_rows[0], ThemeRadii::CONTROL),
+                    7 => (r.sw_rows[1], ThemeRadii::CONTROL),
+                    8 => (r.sw_rows[2], ThemeRadii::CONTROL),
+                    9 => (r.sw_rows[3], ThemeRadii::CONTROL),
+                    10 => (r.btn_drawer_toggle, ThemeRadii::CONTROL),
+                    11 => (r.btn_theme, 9.0),
+                    _ => (r.btn_quit, 9.0),
                 };
                 paint_focus_ring(canvas, &t, frect, frad);
             }
@@ -5242,7 +5330,25 @@ impl WindowDelegate for SettingsWindowDelegate {
                         if let Some(fidx) = self.kbd_focus {
                             let hwnd = *self.self_hwnd.borrow();
                             match fidx {
-                                0 => {
+                                0 => launch_screenshot(Rc::clone(&self.shared), hwnd),
+                                1..=5 => {
+                                    let target_tab = match fidx {
+                                        1 => RightTab::Gestures,
+                                        2 => RightTab::Rack,
+                                        3 => RightTab::Monitor,
+                                        4 => RightTab::Ruler,
+                                        _ => RightTab::History,
+                                    };
+                                    if self.right_tab == RightTab::History
+                                        && target_tab != RightTab::History
+                                    {
+                                        let mut s = self.shared.borrow_mut();
+                                        s.history.clear_thumbnails();
+                                        s.clipboard_history.clear_thumbnails();
+                                    }
+                                    self.right_tab = target_tab;
+                                }
+                                6 => {
                                     let mut s = self.shared.borrow_mut();
                                     s.config.gesture.enabled = !s.config.gesture.enabled;
                                     self.sw_gesture.checked = s.config.gesture.enabled;
@@ -5251,7 +5357,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                                     drop(s);
                                     self.sync_ui_anim_timer(hwnd);
                                 }
-                                1 => {
+                                7 => {
                                     let mut s = self.shared.borrow_mut();
                                     s.config.key_echo_enabled = !s.config.key_echo_enabled;
                                     self.sw_keyecho.checked = s.config.key_echo_enabled;
@@ -5260,7 +5366,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                                     drop(s);
                                     self.sync_ui_anim_timer(hwnd);
                                 }
-                                2 => {
+                                8 => {
                                     let mut s = self.shared.borrow_mut();
                                     s.config.find_mouse_enabled = !s.config.find_mouse_enabled;
                                     self.sw_findmouse.checked = s.config.find_mouse_enabled;
@@ -5269,7 +5375,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                                     drop(s);
                                     self.sync_ui_anim_timer(hwnd);
                                 }
-                                3 => {
+                                9 => {
                                     let mut s = self.shared.borrow_mut();
                                     s.config.paused = !s.config.paused;
                                     self.sw_paused.checked = s.config.paused;
@@ -5282,13 +5388,12 @@ impl WindowDelegate for SettingsWindowDelegate {
                                     drop(s);
                                     self.sync_ui_anim_timer(hwnd);
                                 }
-                                4 => launch_screenshot(Rc::clone(&self.shared), hwnd),
-                                5 => {
+                                10 => {
                                     self.drawer_open = true;
                                     self.refresh_data_dir_size(hwnd);
                                     self.sync_ui_anim_timer(hwnd);
                                 }
-                                6 => {
+                                11 => {
                                     let mut s = self.shared.borrow_mut();
                                     s.config.dark_mode = !s.config.dark_mode;
                                     let dm = s.config.dark_mode;
@@ -5302,12 +5407,7 @@ impl WindowDelegate for SettingsWindowDelegate {
                                     }
                                     s.save_config();
                                 }
-                                7 => post_quit(),
-                                8 => self.right_tab = RightTab::Gestures,
-                                9 => self.right_tab = RightTab::Rack,
-                                10 => self.right_tab = RightTab::Monitor,
-                                11 => self.right_tab = RightTab::Ruler,
-                                _ => self.right_tab = RightTab::History,
+                                _ => post_quit(),
                             }
                             self.clear_confirm_until = None;
                             return EventResponse::HANDLED;
@@ -5558,6 +5658,8 @@ impl WindowDelegate for SettingsWindowDelegate {
                         1
                     } else if mr.btn_layout.contains(m.position) {
                         2
+                    } else if let Some(i) = mr.metric_pills.iter().position(|x| x.contains(m.position)) {
+                        20 + i as u64
                     } else {
                         mr.opts
                             .iter()
@@ -5829,9 +5931,34 @@ impl WindowDelegate for SettingsWindowDelegate {
                 if self.right_tab == RightTab::Monitor && r.right_card.contains(m.position) {
                     let mr = build_monitor_tab_rects(r.right_card);
                     let mut changed = false;
+                    let mut warn_min_one = false;
                     {
                         let mut s = self.shared.borrow_mut();
-                        if mr.btn_toggle.contains(m.position) {
+                        if let Some(m_idx) =
+                            mr.metric_pills.iter().position(|x| x.contains(m.position))
+                        {
+                            let cur_val = match m_idx {
+                                0 => s.config.monitor.show_cpu_usage,
+                                1 => s.config.monitor.show_ram,
+                                2 => s.config.monitor.show_vram,
+                                3 => s.config.monitor.show_net,
+                                4 => s.config.monitor.show_cpu_temp,
+                                _ => s.config.monitor.show_gpu_temp,
+                            };
+                            if cur_val && s.config.monitor.visible_metric_count() <= 1 {
+                                warn_min_one = true;
+                            } else {
+                                match m_idx {
+                                    0 => s.config.monitor.show_cpu_usage = !cur_val,
+                                    1 => s.config.monitor.show_ram = !cur_val,
+                                    2 => s.config.monitor.show_vram = !cur_val,
+                                    3 => s.config.monitor.show_net = !cur_val,
+                                    4 => s.config.monitor.show_cpu_temp = !cur_val,
+                                    _ => s.config.monitor.show_gpu_temp = !cur_val,
+                                }
+                                changed = true;
+                            }
+                        } else if mr.btn_toggle.contains(m.position) {
                             s.config.monitor.enabled = !s.config.monitor.enabled;
                             changed = true;
                         } else if mr.btn_layout.contains(m.position) {
@@ -5881,6 +6008,11 @@ impl WindowDelegate for SettingsWindowDelegate {
                             }
                             s.save_config();
                         }
+                    }
+                    if warn_min_one {
+                        let hwnd = *self.self_hwnd.borrow();
+                        show_toast(&self.shared, hwnd, "至少保留 1 项监控指标");
+                        return EventResponse::HANDLED;
                     }
                     if changed {
                         return EventResponse::HANDLED;
@@ -6036,6 +6168,9 @@ impl WindowDelegate for SettingsWindowDelegate {
                                 } else {
                                     self.clear_confirm_until =
                                         Some(now + Duration::from_secs(4));
+                                    unsafe {
+                                        let _ = SetTimer(Some(hwnd), TIMER_CLEAR_CONFIRM, 4100, None);
+                                    }
                                     show_toast(
                                         &self.shared,
                                         hwnd,
@@ -6403,6 +6538,15 @@ impl WindowDelegate for SettingsWindowDelegate {
             self.shared.borrow_mut().flush_config_if_dirty();
             return false;
         }
+        if timer_id == TIMER_CLEAR_CONFIRM {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_CLEAR_CONFIRM);
+            }
+            if self.clear_confirm_until.take().is_some() {
+                return true;
+            }
+            return false;
+        }
         if timer_id == TIMER_UI_ANIM {
             let now = Instant::now();
             let dt = (now - self.ui_anim_last_tick).as_secs_f32().clamp(0.004, 0.05);
@@ -6626,10 +6770,10 @@ impl WindowDelegate for SettingsWindowDelegate {
                         need_repaint = true;
                     }
                     BgCompletion::HardwareSample(snap) => {
-                        let new_summary = format_title_mon_pill(&snap);
-                        let (mstate, mwin_opt, mon_enabled) = {
+                        let (new_summary, mstate, mwin_opt, mon_enabled) = {
                             let s = self.shared.borrow();
                             (
+                                format_title_mon_pill(&snap, &s.config.monitor),
                                 Rc::clone(&s.monitor_state),
                                 s.monitor_win.clone(),
                                 s.config.monitor.enabled,
@@ -7457,6 +7601,7 @@ fn main() {
     settings_win.kill_timer(TIMER_CONFIG_SAVE);
     settings_win.kill_timer(TIMER_IDLE_TRIM);
     settings_win.kill_timer(TIMER_UI_ANIM);
+    settings_win.kill_timer(TIMER_CLEAR_CONFIRM);
     shared.borrow_mut().flush_config_if_dirty();
     remove_clipboard_listener(settings_win.hwnd());
     unsafe {
